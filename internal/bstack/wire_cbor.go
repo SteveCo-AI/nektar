@@ -570,7 +570,7 @@ func decodePackRefSkillExt(m map[uint64]cbor.Value, pk *PackRef) error {
 
 // --- AttestationAd CBOR ---
 
-var attestationKnownKeys = core.KnownKeyRange(1, 12)
+var attestationKnownKeys = core.KnownKeyRange(1, 13)
 
 func (a AttestationAd) DomainTag() []byte { return attestationDomainTag }
 
@@ -592,6 +592,9 @@ func (a AttestationAd) EncodeCanonicalCBOR() ([]byte, error) {
 	}
 	if a.OntologyID != "" {
 		m = append(m, cbor.Pair{Key: uint64(7), Val: a.OntologyID})
+	}
+	if a.CounterProofToken != "" {
+		m = append(m, cbor.Pair{Key: uint64(13), Val: a.CounterProofToken})
 	}
 	var err error
 	m, err = core.AppendExtraPairs(m, attestationKnownKeys, a.Extra)
@@ -647,6 +650,9 @@ func decodeAttestationCBOR(raw []byte) (AttestationAd, []cbor.Pair, error) {
 		return AttestationAd{}, nil, err
 	}
 	if a.Exp, err = core.CBORInt(m, 12); err != nil {
+		return AttestationAd{}, nil, err
+	}
+	if a.CounterProofToken, err = core.CBORText(m, 13); err != nil {
 		return AttestationAd{}, nil, err
 	}
 	return a, extra, nil

@@ -59,9 +59,13 @@ type ExecutionReceipt struct {
 }
 
 // SignableDigest returns the domain-separated DSHA-256 digest over the unsigned receipt.
+// PayeePubHex and PayeeSigDERHex are excluded (just like DealReceiptDigest) so the seller can attach
+// a derived BRC-29 payee proof-of-control over the signed digest without mutating the digest.
 func (r ExecutionReceipt) SignableDigest() ([]byte, error) {
 	unsigned := r
 	unsigned.SignatureDERHex = ""
+	unsigned.PayeePubHex = ""
+	unsigned.PayeeSigDERHex = ""
 	canon, err := core.CanonicalJSON(unsigned)
 	if err != nil {
 		return nil, err

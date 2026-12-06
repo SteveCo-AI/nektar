@@ -358,8 +358,15 @@ collectLoop:
 	}
 
 	offers := make([]bstack.OfferAd, 0, len(seenOffers))
+	sellerPubs := make([]string, 0, len(seenOffers))
 	for _, o := range seenOffers {
 		offers = append(offers, o)
+		if o.Pub != "" {
+			sellerPubs = append(sellerPubs, o.Pub)
+		}
+	}
+	if len(sellerPubs) > 0 {
+		b.SyncAttestationsForSubjects(ctx, hosts, sellerPubs)
 	}
 	return offers, firstOfferMs, nil
 }
@@ -550,6 +557,9 @@ func (b *Broker) decodeVerifiedOfferEvent(ctx context.Context, ev bstack.MarketE
 	}
 	if bstack.VerifyArtifactRaw(so.Offer.Pub, so.Sig, so.Offer.DomainTag(), so.RawCBOR) != nil {
 		return bstack.OfferAd{}, false
+	}
+	if b.mem != nil && b.mem.DB() != nil && so.Offer.OfferID != "" && so.Sig != "" {
+		_ = b.mem.DB().SetKV("offer_sig:"+so.Offer.OfferID, so.Sig) //nolint:contextcheck // KV has no ctx
 	}
 	return so.Offer, true
 }

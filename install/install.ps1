@@ -1,4 +1,4 @@
-﻿# nektar v0.1 zero-Docker native Windows installer:
+# nektar v0.1 zero-Docker native Windows installer (pure 7-bit ASCII for Windows PowerShell 5.1 & PowerShell 7):
 #   irm https://nektar.run/install.ps1 | iex
 #   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
 #   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -NoUp
@@ -8,6 +8,7 @@ param(
   [switch]$BinaryOnly,
   [switch]$Embed,
   [switch]$Mainnet,
+  [Alias('MainnetConfirm')]
   [string]$Confirm = '',
   [string]$Wallet = '',
   [switch]$InstallService,
@@ -28,7 +29,7 @@ if ($Mainnet) {
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
-Write-Output "`n== nektar v0.1 install (native single static Go binary — zero Docker, zero Node.js) =="
+Write-Output "`n== nektar v0.1 install (native single static Go binary -- zero Docker, zero Node.js) =="
 $zip = Join-Path $env:TEMP 'nektar-windows-amd64.zip'
 $sums = Join-Path $env:TEMP 'nektar-SHA256SUMS'
 $baseDl = 'https://github.com/kryptokrates/nektar/releases/latest/download'
@@ -38,17 +39,17 @@ try {
   Invoke-WebRequest -UseBasicParsing -Uri "$baseDl/SHA256SUMS" -OutFile $sums
   $line = Get-Content $sums | Where-Object { $_ -match 'nektar-windows-amd64\.zip$' } | Select-Object -First 1
   if (-not $line) {
-    throw 'nektar-windows-amd64.zip missing from SHA256SUMS — refusing unverified binary'
+    throw 'nektar-windows-amd64.zip missing from SHA256SUMS -- refusing unverified binary'
   }
   $want = ($line -split '\s+')[0].ToLowerInvariant()
   if (-not $want -or $want.Length -ne 64) {
-    throw 'Invalid SHA-256 entry in SHA256SUMS — refusing unverified binary'
+    throw 'Invalid SHA-256 entry in SHA256SUMS -- refusing unverified binary'
   }
   $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
   if ($got -ne $want) {
     throw "SHA-256 mismatch for nektar-windows-amd64.zip (got $got, want $want)"
   }
-  Write-Output '✓ verified SHA-256 checksum for nektar-windows-amd64.zip'
+  Write-Output '[OK] verified SHA-256 checksum for nektar-windows-amd64.zip'
   $extractTmp = Join-Path $env:TEMP ("nektar-extract-" + [Guid]::NewGuid().ToString('N'))
   New-Item -ItemType Directory -Force -Path $extractTmp | Out-Null
   Expand-Archive -Path $zip -DestinationPath $extractTmp -Force
@@ -94,14 +95,18 @@ try {
   Remove-Item $sums -Force -ErrorAction SilentlyContinue
   Remove-Item $zip -Force -ErrorAction SilentlyContinue
 }
-Write-Output "✓ installed native nektar.exe -> $InstallDir\nektar.exe"
+Write-Output "[OK] installed native nektar.exe -> $InstallDir\nektar.exe"
 
+$pathAdded = $false
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
 if (-not $userPath -or ($userPath -split ';' | Where-Object { $_ -ieq $InstallDir }).Count -eq 0) {
   $newPath = if ($userPath) { "$userPath;$InstallDir" } else { $InstallDir }
   [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
+  $pathAdded = $true
+  Write-Output "[OK] added $InstallDir to User PATH"
+}
+if (($env:Path -split ';' | Where-Object { $_ -ieq $InstallDir }).Count -eq 0) {
   $env:Path = "$env:Path;$InstallDir"
-  Write-Output "Added $InstallDir to User PATH"
 }
 
 $exe = Join-Path $InstallDir 'nektar.exe'
@@ -135,4 +140,11 @@ if ($shouldUp) {
   Write-Output "`nNext:"
   Write-Output "  nektar up                                  # start Testnet daemon (:18430), auto-dock AI apps & open Dashboard"
   Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND # start BSV Mainnet daemon (:18420, isolated ~/.nektar/main)`n"
+}
+
+Write-Output "`nInstallation complete."
+Write-Output "  Binary: $exe"
+if ($pathAdded) {
+  Write-Output "  Note: Open a new terminal (or restart your IDE) before running 'nektar', or invoke directly:"
+  Write-Output "        $exe status"
 }

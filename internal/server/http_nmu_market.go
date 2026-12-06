@@ -122,12 +122,41 @@ func (a *App) sellerMarketPub() string {
 	return sellerPub
 }
 
-func (a *App) signMarketDealReceipt(ctx context.Context, receipt market.DealReceipt) (*market.DealReceipt, string) {
+func (a *App) signMarketDealReceiptWithPayment(ctx context.Context, receipt market.DealReceipt, prep *preparedBRC105Payment) (*market.DealReceipt, string) {
 	if a.mkt == nil {
 		return nil, ""
 	}
+	if receipt.Version < market.DealReceiptVersion {
+		receipt.Version = market.DealReceiptVersion
+	}
+	if receipt.Net == "" && a.mem != nil && a.mem.Chain() != nil {
+		receipt.Net = a.mem.Chain().Network()
+	}
+	var derivSuffix string
+	var canSignPayee bool
+	if prep != nil {
+		vout, _, suf, canSign := preparedPaymentProofMeta(prep)
+		receipt.PaymentOutputIndex = vout
+		if len(prep.rawBeef) > 0 {
+			receipt.PaymentBEEF = append([]byte(nil), prep.rawBeef...)
+		}
+		derivSuffix = suf
+		canSignPayee = canSign
+	}
 	if err := a.mkt.SignSellerDealReceipt(ctx, &receipt); err != nil {
 		return nil, ""
+	}
+	if prep != nil && canSignPayee && a.mem != nil && a.mem.Chain() != nil && prep.pay.DerivationPrefix != "" && derivSuffix != "" {
+		senderKey := strings.TrimSpace(prep.pay.SenderIdentityKey)
+		if senderKey == "" {
+			senderKey = strings.TrimSpace(receipt.BuyerPub)
+		}
+		if digest, dErr := market.DealReceiptDigest(receipt); dErr == nil && senderKey != "" {
+			if pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, prep.pay.DerivationPrefix, derivSuffix, digest); pErr == nil {
+				receipt.PayeePub = pPub
+				receipt.PayeeSig = pSig
+			}
+		}
 	}
 	tok, _ := market.EncodeDealReceiptToken(receipt)
 	return &receipt, tok
@@ -241,12 +270,16 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	txid, paid, senderPub, ok := a.verifyBRC105Payment(w, r, "market_query:"+shard, listing.QueryPriceSats, map[string]any{
+	prep, ok := a.prepareBRC105PaymentWithSplits(w, r, "market_query:"+shard, listing.QueryPriceSats, nil, map[string]any{
 		"shard":       shard,
 		"pricingMode": string(nmu.ModePerQuery),
 		"usageRights": string(nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights))),
 		"sellerPub":   a.sellerMarketPub(),
 	})
+	if !ok {
+		return
+	}
+	txid, paid, senderPub, ok := a.commitPreparedBRC105Payment(w, r, prep)
 	if !ok {
 		return
 	}
@@ -288,8 +321,9 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 	if buyerPub == "" {
 		buyerPub = senderPub
 	}
-	dr, drTok := a.signMarketDealReceipt(r.Context(), market.DealReceipt{
-		Version:       1,
+	dr, drTok := a.signMarketDealReceiptWithPayment(r.Context(), market.DealReceipt{
+		Version:       market.DealReceiptVersion,
+		Net:           a.mem.Chain().Network(),
 		DealID:        "qry-" + shortRandHex(6),
 		OfferID:       "per-query:" + shard,
 		BuyerPub:      buyerPub,
@@ -309,7 +343,7 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 			AdvisoryNote:   nmu.AdvisoryNMUNote,
 		},
 		SettledAt: now,
-	})
+	}, prep)
 	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB has no ctx
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),
@@ -369,13 +403,17 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 
 	sellerPub := a.sellerMarketPub()
 	durSec := listing.EffectiveSubscriptionDurationSec()
-	txid, paid, _, ok := a.verifyBRC105Payment(w, r, "market_subscription:"+shard, listing.SubscriptionPriceSats, map[string]any{
+	prep, ok := a.prepareBRC105PaymentWithSplits(w, r, "market_subscription:"+shard, listing.SubscriptionPriceSats, nil, map[string]any{
 		"shard":           shard,
 		"pricingMode":     string(nmu.ModeSubscription),
 		"subscriptionSec": durSec,
 		"usageRights":     string(nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights))),
 		"sellerPub":       sellerPub,
 	})
+	if !ok {
+		return
+	}
+	txid, paid, _, ok := a.commitPreparedBRC105Payment(w, r, prep)
 	if !ok {
 		return
 	}
@@ -406,8 +444,9 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 	if a.mem != nil && a.mem.Chain() != nil {
 		feedTopic = bstack.FeedTopic(a.mem.Chain().Network(), sellerPub, shard)
 	}
-	dr, drTok := a.signMarketDealReceipt(r.Context(), market.DealReceipt{
-		Version:       1,
+	dr, drTok := a.signMarketDealReceiptWithPayment(r.Context(), market.DealReceipt{
+		Version:       market.DealReceiptVersion,
+		Net:           a.mem.Chain().Network(),
 		DealID:        subID,
 		OfferID:       "subscription:" + shard,
 		BuyerPub:      buyerPub,
@@ -427,7 +466,7 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 			AdvisoryNote:    nmu.AdvisoryNMUNote,
 		},
 		SettledAt: now,
-	})
+	}, prep)
 	if err := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{ //nolint:contextcheck // store.DB has no ctx
 		Kind:       "deal_sell",
 		SatsDelta:  int64(paid),

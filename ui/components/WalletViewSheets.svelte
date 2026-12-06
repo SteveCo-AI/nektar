@@ -457,6 +457,8 @@
   .dt-warn { color: var(--amber); font-weight: 500; }
   .dt-off { color: var(--mut); }
   .dt-opt { display: grid; gap: 0.4rem; }
+  .dt-presets { display: flex; gap: 0.35rem; flex-wrap: wrap; }
+  .dt-mismatch-cta { display: flex; justify-content: flex-start; }
   .dt-opt-sep { padding-top: 0.6rem; border-top: 1px solid var(--line); }
   .dt-opt-lbl { font-size: 12px; color: var(--mut); font-weight: 500; }
   .import-row { display: flex; gap: 0.5rem; align-items: center; padding-top: 0.45rem; border-top: 1px solid var(--line); }

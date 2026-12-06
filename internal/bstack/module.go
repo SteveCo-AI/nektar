@@ -19,6 +19,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/reputation"
 )
 
 const (
@@ -386,6 +387,33 @@ func validateAttestationFields(att AttestationAd, expectedNet string, nowMs, max
 	}
 	if att.Exp <= 0 || att.Exp < nowMs || att.Exp > maxExp {
 		return errors.New("attestation missing exp, expired, or lifetime too long")
+	}
+	inner, err := reputation.DecodeAttestationToken(att.Token)
+	if err != nil {
+		return fmt.Errorf("attestation inner token invalid: %w", err)
+	}
+	if err := reputation.VerifyAttestationEnvelope(inner, expectedNet, nowMs/1000); err != nil {
+		return fmt.Errorf("attestation inner verification failed: %w", err)
+	}
+	if !strings.EqualFold(inner.AttestHash, att.AttestHash) ||
+		inner.Role != att.Role ||
+		!strings.EqualFold(inner.IssuerPub, att.Pub) ||
+		!strings.EqualFold(inner.SubjectPub, att.SubjectPub) ||
+		!strings.EqualFold(inner.DealID, att.DealID) ||
+		!strings.EqualFold(inner.DealReceiptHash, att.DealReceiptHash) ||
+		inner.Scores.CompositeBP != att.CompositeBP ||
+		!netsCompatible(att.Net, inner.Net) ||
+		reputation.NormalizeOntologyID(inner.OntologyID) != reputation.NormalizeOntologyID(att.OntologyID) {
+		return errors.New("attestation outer metadata mismatches signed inner nektarrep2 token")
+	}
+	if strings.TrimSpace(att.CounterProofToken) != "" {
+		cp, cpErr := reputation.DecodeSellerCounterProofToken(att.CounterProofToken)
+		if cpErr != nil {
+			return fmt.Errorf("attestation counterProofToken invalid: %w", cpErr)
+		}
+		if !netsCompatible(att.Net, cp.Net) || !strings.EqualFold(cp.SellerPub, att.Pub) || !strings.EqualFold(cp.DealID, att.DealID) {
+			return errors.New("attestation counterProofToken mismatches outer seller/deal/net")
+		}
 	}
 	return nil
 }

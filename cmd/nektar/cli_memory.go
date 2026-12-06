@@ -325,24 +325,56 @@ func cmdVerify(args []string) error {
 		vr := market.VerifyDealReceiptForNetwork(*rcp, *netName, false)
 		return printJSON(map[string]any{"verification": vr, "receipt": rcp})
 	}
-	// 2b. Reputation attestation token (nektarrep2.*)
+	// 2b. Reputation attestation token (nektarrep2.*), unilateral fault (nektarfault1.*), or seller counter-proof (nektarcounter1.*)
 	if strings.HasPrefix(target, reputation.TokenPrefix) {
 		att, dErr := reputation.DecodeAttestationToken(target)
 		if dErr != nil {
 			return dErr
 		}
+		evFn := func(tok string) (*reputation.DealReceiptBinding, error) {
+			return market.VerifyEvidenceForReputation(context.Background(), tok, nil, *netName, false)
+		}
 		binding, vErr := reputation.VerifyAttestationAt(att, reputation.VerifyOpts{
 			ExpectedNet: *netName,
-			VerifyDeal:  market.VerifyDealReceiptForReputation,
+			NowUnix:     time.Now().Unix(),
+			VerifyDeal:  evFn,
+			VerifyBox:   evFn,
+			VerifyFault: evFn,
 		})
 		if vErr != nil {
 			return vErr
 		}
 		return printJSON(map[string]any{"ok": true, "attestation": att, "settlementBinding": binding})
 	}
+	if strings.HasPrefix(target, reputation.FaultTokenPrefix) {
+		fb, digestHex, dErr := reputation.DecodeUnilateralFaultToken(target)
+		if dErr != nil {
+			return dErr
+		}
+		binding, vErr := market.VerifyEvidenceForReputation(context.Background(), target, nil, *netName, false)
+		if vErr != nil {
+			return vErr
+		}
+		return printJSON(map[string]any{"ok": true, "kind": "unilateral_fault", "digest": digestHex, "fault": fb, "settlementBinding": binding})
+	}
+	if strings.HasPrefix(target, reputation.CounterProofTokenPrefix) {
+		cp, dErr := reputation.DecodeSellerCounterProofToken(target)
+		if dErr != nil {
+			return dErr
+		}
+		dr, drErr := market.DecodeDealReceiptToken(cp.DealReceiptToken)
+		if drErr != nil {
+			return drErr
+		}
+		vr := market.VerifyDealReceiptForNetwork(*dr, *netName, true)
+		if !vr.OK || !vr.Bilateral {
+			return fmt.Errorf("counter-proof bilateral receipt invalid: %s", vr.Error)
+		}
+		return printJSON(map[string]any{"ok": true, "kind": "seller_counter_proof", "counterProof": cp, "receiptVerification": vr})
+	}
 	// 3. Grounding receipt token (nektarr1.* or explicit -token)
 	if strings.TrimSpace(*token) != "" || strings.HasPrefix(target, "nektarr1.") {
-		return verifyReceiptCLI(target, *dataDir)
+		return verifyReceiptCLI(target, *dataDir, *netName)
 	}
 	// 3. Portable .nkt Memory Capsule file
 	if strings.HasSuffix(strings.ToLower(target), ".nkt") || isCapsuleFileOnDisk(target) {
@@ -405,16 +437,50 @@ func isCapsuleFileOnDisk(p string) bool {
 	return n == len(memrepo.CapsuleMagicHeader) && string(magic[:]) == memrepo.CapsuleMagicHeader
 }
 
-func verifyReceiptCLI(tok, dataDir string) error {
-	if info, ok := detectDaemon(dataDir, ""); ok {
+func verifyReceiptCLI(tok, dataDir, netName string) error {
+	if info, ok := detectDaemon(dataDir, netName); ok && info != nil {
 		out, err := callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
+		used := info
+		explicitScope := strings.TrimSpace(dataDir) != "" || strings.TrimSpace(netName) != ""
+		allLive := detectAllLiveDaemons()
+		if !explicitScope && (err != nil || !verifyResultOK(out)) {
+			for _, alt := range allLive {
+				if alt == nil || strings.EqualFold(strings.TrimRight(alt.URL, "/"), strings.TrimRight(info.URL, "/")) {
+					continue
+				}
+				if altOut, altErr := callLiveTool(alt, "verifyReceipt", map[string]any{"token": tok}); altErr == nil && verifyResultOK(altOut) {
+					out, err, used = altOut, nil, alt
+					break
+				}
+			}
+		}
 		if err != nil {
 			return err
+		}
+		if m, isMap := out.(map[string]any); isMap {
+			m["verifiedBy"] = map[string]any{
+				"network":   used.Network,
+				"daemonUrl": used.URL,
+				"dataDir":   used.DataDir,
+			}
+			var others []map[string]any
+			for _, d := range allLive {
+				if d != nil && !strings.EqualFold(strings.TrimRight(d.URL, "/"), strings.TrimRight(used.URL, "/")) {
+					others = append(others, map[string]any{
+						"network":   d.Network,
+						"daemonUrl": d.URL,
+						"dataDir":   d.DataDir,
+					})
+				}
+			}
+			if len(others) > 0 {
+				m["otherRunningDaemons"] = others
+			}
 		}
 		return printJSON(out)
 	}
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, netName, dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}
@@ -424,6 +490,15 @@ func verifyReceiptCLI(tok, dataDir string) error {
 		return err
 	}
 	return printJSON(res)
+}
+
+func verifyResultOK(raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	v, _ := m["ok"].(bool)
+	return v
 }
 
 func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) error {

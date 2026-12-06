@@ -174,20 +174,25 @@
   const claimable = $derived(s.claimable ?? [])
   const filteredBoxes = $derived(boxes.filter((b) => !q || `${b.name} ${(b.domains ?? []).join(' ')}`.toLowerCase().includes(q)))
 
-  function sellerBadge(pubHex?: string): { label: string; tone: 'green' | 'amber' | 'red' } {
+  function sellerBadge(pubHex?: string): { label: string; tone: 'green' | 'amber' | 'red'; tip: string } {
     const p = (pubHex ?? '').trim().toLowerCase()
     const rep = s.reputation
-    if (!p || !rep) return { label: 'Sandbox ≤50 sats', tone: 'amber' }
-    if ((rep.sybilOrSlashed ?? []).includes(p)) return { label: 'Slashed', tone: 'red' }
+    const baseNote = rep?.advisoryNote ?? 'Settlement-bound peer reputation (advisory, never objective truth)'
+    if (!p || !rep) return { label: 'Sandbox ≤50 sats', tone: 'amber', tip: baseNote }
     const v = (rep.vectors ?? []).find((r) => r.subjectPub?.toLowerCase() === p)
+    const pct = (bp?: number) => `${Math.round((bp ?? 0) / 100)}%`
+    const tip6d = v
+      ? `EigenTrust ${pct(v.eigenTrustBp)} · Composite ${pct(v.compositeBp)}\nAcc ${pct(v.accBp)} · Cons ${pct(v.consBp)} · Disp ${pct(v.dispBp)} · Pred ${pct(v.predBp)} · Collab ${pct(v.collabBp)} · Prov ${pct(v.provBp)}\nDeals: ${v.directDeals ?? 0} direct / ${v.attestCount ?? 0} attests · Vol: ${fmtCompactSats(v.settledVolumeSats ?? 0)} sats\n${baseNote}`
+      : baseNote
+    if ((rep.sybilOrSlashed ?? []).includes(p)) return { label: 'Slashed', tone: 'red', tip: tip6d }
     if ((rep.trustedSellers ?? []).includes(p)) {
       const bp = v?.eigenTrustBp ? ` · ${Math.round(v.eigenTrustBp / 100)}%` : ''
-      return { label: `Trusted${bp}`, tone: 'green' }
+      return { label: `Trusted${bp}`, tone: 'green', tip: tip6d }
     }
     if (v && v.settledVolumeSats && v.settledVolumeSats > 0) {
-      return { label: `${fmtCompactSats(v.settledVolumeSats)} sats vol`, tone: 'amber' }
+      return { label: `${fmtCompactSats(v.settledVolumeSats)} sats vol`, tone: 'amber', tip: tip6d }
     }
-    return { label: 'Sandbox ≤50 sats', tone: 'amber' }
+    return { label: 'Sandbox ≤50 sats', tone: 'amber', tip: tip6d }
   }
 
   async function runBuy(e?: Event) {
@@ -483,7 +488,7 @@
             <div class="row-item">
               <button type="button" class="row-main" onclick={() => onInspectPeer(p)}>
                 <div class="row-top">
-                  <span class="row-title">{peerDisplay(p)} <span class={`pill-trust ${badge.tone}`} title={s.reputation?.advisoryNote ?? 'Settlement-bound peer reputation (advisory, never objective truth)'}>{badge.label}</span></span>
+                  <span class="row-title">{peerDisplay(p)} <span class={`pill-trust ${badge.tone}`} title={badge.tip}>{badge.label}</span></span>
                   <span class="row-meta">
                     {#if p.sellDomains?.length}{(p.sellDomains ?? []).slice(0, 3).map((d) => `#${d}`).join(' ')}{/if}
                     {p.publicUrl ? ' · direct' : ' · hub relay'}
@@ -510,7 +515,7 @@
             <div class="row-item">
               <div class="row-main">
                 <div class="row-top">
-                  <span class="row-title">{b.name} <span class="mut">v{b.version}</span> <span class={`pill-trust ${badge.tone}`} title={s.reputation?.advisoryNote ?? 'Settlement-bound peer reputation (advisory, never objective truth)'}>{badge.label}</span></span>
+                  <span class="row-title">{b.name} <span class="mut">v{b.version}</span> <span class={`pill-trust ${badge.tone}`} title={badge.tip}>{badge.label}</span></span>
                   <span class="row-meta"><span class="amber num">{fmtSats(b.callPriceSats)} sats/call</span> · {b.executionMode}</span>
                 </div>
               </div>

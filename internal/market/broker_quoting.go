@@ -547,15 +547,16 @@ func (b *Broker) lookupBuyerTrustBonus(want bstack.WantAd) (bool, int64) {
 	if b.mem == nil || b.mem.DB() == nil || want.Pub == "" {
 		return false, 0
 	}
+	netName := activeMarketNet(b.mem.Chain())
 	evalOnt := reputation.NormalizeOntologyID(want.OntologyID)
-	tEval, vecs, tErr := EvaluateTrustForOntology(b.mem.DB(), b.PubHex(), evalOnt, b.engine.Policy(), nil, nil)
+	tEval, _, tErr := EvaluateTrustForNetOntology(b.mem.DB(), netName, b.PubHex(), evalOnt, b.engine.Policy(), nil, nil)
 	if tErr != nil || tEval == nil {
 		return false, 0
 	}
 	bPub := strings.ToLower(strings.TrimSpace(want.Pub))
 	var collabBP int64
-	if v, ok := vecs[bPub]; ok {
-		collabBP = v.CollabBP
+	if row, err := b.mem.DB().GetReputation6DForRole(netName, bPub, evalOnt, store.RepSubjectBuyer); err == nil {
+		collabBP = row.CollabBP
 	}
 	return tEval.PriorityBuyers[bPub], collabBP
 }

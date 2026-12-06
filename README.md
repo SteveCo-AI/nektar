@@ -66,7 +66,7 @@ docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0
 
 Local Memories, AI docking, and verifiable `nektarr1.*` Receipts work immediately at **0 sats** on Testnet (`:18430`). Open the Dashboard anytime with `nektar open` — fund your deposit address only when you want to anchor on-chain or trade Capsules/Boxes.
 
-**Go live on BSV Mainnet** (isolated `~/.nektar/main` on `:18420`, supports **BSV Desktop** on `:3321` or a tiny QR float — 100 sats is less than a penny):
+**Go live on BSV Mainnet** (isolated `~/.nektar/main` on `:18420`, supports **BSV Desktop** on `:3321` with 1-click top-up or QR — 10,000 sats is a few cents):
 ```sh
 # macOS / Linux:
 curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
@@ -100,9 +100,9 @@ nektar verify -token "nektarr1.<token>"
 nektar box publish --wasm ./med-check.wasm --name med-check --price 25 \
   --input-schema ./med.input.schema.json --output-schema ./med.output.schema.json
 
-# Or try the built-in deterministic demo Box immediately:
+# Or try the built-in deterministic demo Box immediately (zero --url needed — auto-discovers active profile!):
 nektar box publish --demo --name decision-box --price 10
-nektar box call decision-box --url http://127.0.0.1:18420 --input '{"score":88}'
+nektar box call decision-box --input '{"score":88}'
 ```
 *(Pass `--allow-measurement <96-hex>` for strict Mode 3 AMD SEV-SNP enclave execution or `--mode both` for hybrid.)*
 

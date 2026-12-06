@@ -422,38 +422,54 @@ func VerifyAttestation(a *Attestation, verifyDeal DealReceiptVerifier, knownBind
 	})
 }
 
-// VerifyAttestationAt cryptographically verifies an attestation's signature, strict clock-skew bounds,
-// cross-network isolation, and on-chain settlement binding (`nektardr2.*`, `nektarx1.*`, or `nektarfault1.*`).
-func VerifyAttestationAt(a *Attestation, opts VerifyOpts) (*DealReceiptBinding, error) {
+// VerifyAttestationEnvelope verifies an attestation's structural invariants, non-zero settled volume,
+// unilateral fault score bounds, clock skew, network isolation, and low-S DER issuer signature
+// (used by both Hub admission and full SPV-backed VerifyAttestationAt).
+func VerifyAttestationEnvelope(a *Attestation, expectedNet string, nowUnix int64) error {
 	if err := validateAttestationBody(a); err != nil {
-		return nil, err
+		return err
+	}
+	if a.SettledSats == 0 {
+		return errors.New("reputation: attestation requires settledSats > 0")
+	}
+	if a.Role == RoleBuyerUnilateralFault && (a.Scores.DispBP > 2500 || a.Scores.CompositeBP > 3000) {
+		return errors.New("reputation: unilateral fault attestation scores exceed fault ceiling (disp<=2500, composite<=3000)")
 	}
 	if strings.TrimSpace(a.AdvisoryNote) == "" {
-		return nil, errors.New("reputation: missing honesty advisory note")
+		return errors.New("reputation: missing honesty advisory note")
 	}
-	if opts.ExpectedNet != "" && !netsMatchForRep(opts.ExpectedNet, a.Net) {
-		return nil, fmt.Errorf("%w: attestation net %q != expected %q", core.ErrCrossNetworkArtifact, a.Net, opts.ExpectedNet)
+	if expectedNet != "" && !netsMatchForRep(expectedNet, a.Net) {
+		return fmt.Errorf("%w: attestation net %q != expected %q", core.ErrCrossNetworkArtifact, a.Net, expectedNet)
 	}
-	if opts.NowUnix > 0 && a.Timestamp > opts.NowUnix+MaxClockSkewSec {
-		return nil, fmt.Errorf("reputation: future attestation timestamp %d exceeds now %d + skew %ds", a.Timestamp, opts.NowUnix, MaxClockSkewSec)
+	if nowUnix > 0 && a.Timestamp > nowUnix+MaxClockSkewSec {
+		return fmt.Errorf("reputation: future attestation timestamp %d exceeds now %d + skew %ds", a.Timestamp, nowUnix, MaxClockSkewSec)
 	}
 
 	pub, _, err := core.ParseStrictCompressedPubKey(a.IssuerPub)
 	if err != nil {
-		return nil, fmt.Errorf("reputation: invalid issuerPub: %w", err)
+		return fmt.Errorf("reputation: invalid issuerPub: %w", err)
 	}
 	sig, err := core.ParseStrictLowSDER(a.SigHex)
 	if err != nil {
-		return nil, fmt.Errorf("reputation: invalid low-S DER signature: %w", err)
+		return fmt.Errorf("reputation: invalid low-S DER signature: %w", err)
 	}
 	digest, err := AttestationDigest(*a)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if !sig.Verify(digest, pub) {
-		return nil, errors.New("reputation: attestation signature verification failed")
+		return errors.New("reputation: attestation signature verification failed")
 	}
 	a.AttestHash = hex.EncodeToString(digest)
+	return nil
+}
+
+// VerifyAttestationAt cryptographically verifies an attestation's signature, strict clock-skew bounds,
+// cross-network isolation, and on-chain settlement binding (`nektardr2.*`, `nektarx1.*`, or `nektarfault1.*`).
+func VerifyAttestationAt(a *Attestation, opts VerifyOpts) (*DealReceiptBinding, error) {
+	if err := VerifyAttestationEnvelope(a, opts.ExpectedNet, opts.NowUnix); err != nil {
+		return nil, err
+	}
 
 	binding, err := resolveEvidenceBinding(a, opts)
 	if err != nil {

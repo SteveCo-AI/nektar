@@ -17,7 +17,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/nmu"
-	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -535,11 +534,6 @@ func (e *Engine) awaitBuyerDirectClaim(ctx context.Context, a buyerDirectAttempt
 			if rErr != nil {
 				log.Printf("market: record claim expired for buyer deal %s: %v", a.dealID, rErr)
 			}
-			if a.st.PaymentTxID != "" {
-				if _, fErr := e.EmitAndBroadcastUnilateralFault(ctx, a.dealID, reputation.FaultNonDeliveryTimeout, []byte("claim_timeout")); fErr != nil {
-					log.Printf("market: unilateral fault emit (timeout) %s: %v", a.dealID, fErr)
-				}
-			}
 			a.st.Status = "expired"
 			a.st.Error = "timed out waiting for seller claim reveal"
 			a.st.UpdatedAt = expNow
@@ -597,11 +591,6 @@ func handleBuyerDirectVerifyFailure(ctx context.Context, a buyerDirectAttempt, v
 	}
 	if _, vfErr := a.acts.BuyerRecordVerifyFailure(ctx, a.dealID, a.chosen.Pub, verRes.FailedReason); vfErr != nil {
 		return true, a.st, vfErr
-	}
-	if a.st.PaymentTxID != "" {
-		if _, fErr := a.acts.eng.EmitAndBroadcastUnilateralFault(ctx, a.dealID, reputation.FaultCorruptPayload, []byte(verRes.FailedReason)); fErr != nil {
-			log.Printf("market: unilateral fault emit (corrupt) %s: %v", a.dealID, fErr)
-		}
 	}
 	a.st.Status = "failed"
 	a.st.Error = verRes.FailedReason

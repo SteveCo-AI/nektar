@@ -104,29 +104,37 @@ func evalBuyerCedarPostMatch(cedarPolicy string, want bstack.WantAd, topOffer bs
 	if len(want.Domains) > 0 {
 		dom = want.Domains[0]
 	}
-	var settled, failed int64
+	var settled, failed, domainTrustBP, accBP, dispBP, eigenBP int64
 	if rep6D != nil {
 		if v, ok := rep6D[strings.ToLower(strings.TrimSpace(topOffer.Pub))]; ok {
 			settled = max(v.DirectDeals, v.AttestCount)
+			domainTrustBP = v.CompositeBP
+			accBP = v.AccBP
+			dispBP = v.DispBP
+			eigenBP = v.EigenTrustBP
 			if v.AttestCount > 0 && v.CompositeBP > 0 && v.DispBP < reputation.DefaultSlashDisputeBP {
 				failed = 1
 			}
 		}
 	}
 	mctx := policy.MatchContext{
-		Role:         "buyer",
-		RelevanceBP:  audit.RelevanceBP,
-		ConfidenceBP: audit.ConfidenceBP,
-		AbuseProbBP:  audit.AbuseProbBP,
-		PolicyFitBP:  audit.PolicyFitBP,
-		PriceSats:    int64(topOffer.PriceSats),
-		MaxSats:      int64(want.MaxSats),
-		SettledDeals: settled,
-		FailedDeals:  failed,
-		IsHub:        topOffer.IsHub,
-		Direct:       topOffer.Direct,
-		RiskFlag:     audit.RiskFlag,
-		Domain:       dom,
+		Role:          "buyer",
+		RelevanceBP:   audit.RelevanceBP,
+		ConfidenceBP:  audit.ConfidenceBP,
+		AbuseProbBP:   audit.AbuseProbBP,
+		PolicyFitBP:   audit.PolicyFitBP,
+		PriceSats:     int64(topOffer.PriceSats),
+		MaxSats:       int64(want.MaxSats),
+		SettledDeals:  settled,
+		FailedDeals:   failed,
+		DomainTrustBP: domainTrustBP,
+		AccBP:         accBP,
+		DispBP:        dispBP,
+		EigenTrustBP:  eigenBP,
+		IsHub:         topOffer.IsHub,
+		Direct:        topOffer.Direct,
+		RiskFlag:      audit.RiskFlag,
+		Domain:        dom,
 	}
 	res := policy.Resource{
 		Type:  "Offer",

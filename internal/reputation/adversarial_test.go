@@ -330,3 +330,191 @@ func TestGauntlet_KeyRotationContinuityAndAntiSlashEvasion(t *testing.T) {
 		}
 	}
 }
+
+func TestGauntlet_NewcomerSandboxNotBlockedByStrangerAttestation(t *testing.T) {
+	self := newTestIdentity(t)
+	strangerBuyer := newTestIdentity(t)
+	honestNewcomer := newTestIdentity(t)
+	ontID := fakeDealHash("ont-sandbox")
+	now := time.Now().Unix()
+
+	// StrangerBuyer (0 EigenTrust in self's graph) posts a 10000 BP attestation for honestNewcomer.
+	// Previously, SybilOrUntrusted flagged honestNewcomer and EvaluateSellerAccess HARD-BLOCKED them
+	// even from the <= 50 sat sandbox corridor (enabling 1-sat newcomer griefing!).
+	vecs := ComputeOntologyVectors(self.pub, ontID, []Attestation{{
+		Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 25,
+		Role: RoleBuyerRatesSeller, IssuerPub: strangerBuyer.pub, SubjectPub: honestNewcomer.pub,
+		OntologyID: ontID, DealID: "stranger-1", DealReceiptHash: fakeDealHash("stranger-1"),
+		Scores:    Vector6D{AccBP: 9500, ConsBP: 9500, DispBP: 10000, PredBP: 9000, CollabBP: 9500, ProvBP: 9500},
+		Timestamp: now,
+	}}, nil, now, DefaultHalfLifeSeconds)
+
+	var list []Vector6D
+	for _, v := range vecs {
+		list = append(list, v)
+	}
+	eval, err := EvaluateMangleTrust(ontID, list, nil, nil, nil, nil, TrustThresholds{})
+	if err != nil {
+		t.Fatalf("EvaluateMangleTrust: %v", err)
+	}
+	if eval.SybilOrSlashed[honestNewcomer.pub] {
+		t.Fatal("unslashed newcomer must NOT be classified sybil_or_slashed")
+	}
+	tier, allowed, reason := eval.EvaluateSellerAccess(honestNewcomer.pub, 25, false, DefaultMaxSandboxDealSats)
+	if !allowed || tier != "sandbox" {
+		t.Fatalf("expected unslashed newcomer to enter 50-sat sandbox, got tier=%q allowed=%v reason=%q", tier, allowed, reason)
+	}
+	// Above sandbox ceiling without bond/ZK MUST still be blocked.
+	tierHi, allowedHi, _ := eval.EvaluateSellerAccess(honestNewcomer.pub, 500, false, DefaultMaxSandboxDealSats)
+	if allowedHi || tierHi != "blocked" {
+		t.Fatalf("expected unestablished newcomer above sandbox ceiling to be blocked, got tier=%q allowed=%v", tierHi, allowedHi)
+	}
+	// With bond or ZK covenant, allowed in sandbox even above 50 sats.
+	tierZK, allowedZK, _ := eval.EvaluateSellerAccess(honestNewcomer.pub, 500, true, DefaultMaxSandboxDealSats)
+	if !allowedZK || tierZK != "sandbox" {
+		t.Fatalf("expected unestablished newcomer with ZK/bond to be allowed, got tier=%q allowed=%v", tierZK, allowedZK)
+	}
+}
+
+func TestGauntlet_ExitScamSlashCannotBeDilutedByPriorCleanDeals(t *testing.T) {
+	self := newTestIdentity(t)
+	scammer := newTestIdentity(t)
+	accomplice := newTestIdentity(t)
+	ontID := fakeDealHash("ont-exit-scam")
+	now := time.Now().Unix()
+
+	// Scammer builds 5 clean 50,000-sat deals with self, then rug-pulls deal #6 (EvidenceUnilateralFault),
+	// while also vouching for an accomplice.
+	var atts []Attestation
+	for k := range 5 {
+		did := fmt.Sprintf("bait-%d", k)
+		atts = append(atts, Attestation{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 50_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: self.pub, SubjectPub: scammer.pub,
+			OntologyID: ontID, DealID: did, DealReceiptHash: fakeDealHash(did),
+			Scores:    Vector6D{AccBP: 9500, ConsBP: 9500, DispBP: 10000, PredBP: 9500, CollabBP: 9500, ProvBP: 9500},
+			Timestamp: now - int64(3600*(k+1)),
+		})
+	}
+	atts = append(atts,
+		Attestation{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 500_000,
+			EvidenceKind: EvidenceUnilateralFault, Role: RoleBuyerUnilateralFault,
+			IssuerPub: self.pub, SubjectPub: scammer.pub,
+			OntologyID: ontID, DealID: "rugpull-6", DealReceiptHash: fakeDealHash("rugpull-6"),
+			Scores:    EvaluateUnilateralFault(scammer.pub, ontID, FaultNonDeliveryTimeout),
+			Timestamp: now - 10,
+		},
+		Attestation{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 500_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: scammer.pub, SubjectPub: accomplice.pub,
+			OntologyID: ontID, DealID: "vouch-acc", DealReceiptHash: fakeDealHash("vouch-acc"),
+			Scores:    Vector6D{AccBP: 10000, ConsBP: 10000, DispBP: 10000, PredBP: 10000, CollabBP: 10000, ProvBP: 10000},
+			Timestamp: now - 5,
+		},
+	)
+
+	vecs := ComputeOntologyVectors(self.pub, ontID, atts, map[string]bool{scammer.pub: true}, now, DefaultHalfLifeSeconds)
+	vs := vecs[scammer.pub]
+	if vs.DispBP >= DefaultSlashDisputeBP {
+		t.Fatalf("exit-scam dilution bug: DispBP=%d stayed >= %d after direct rug-pull", vs.DispBP, DefaultSlashDisputeBP)
+	}
+	if vs.EigenTrustBP != 0 {
+		t.Fatalf("slashed scammer retained EigenTrustBP=%d (want 0)", vs.EigenTrustBP)
+	}
+	if vecs[accomplice.pub].EigenTrustBP != 0 {
+		t.Fatalf("slashed scammer leaked EigenTrustBP=%d to accomplice (want 0)", vecs[accomplice.pub].EigenTrustBP)
+	}
+	eval, err := EvaluateMangleTrust(ontID, []Vector6D{vs}, nil, nil, nil, nil, TrustThresholds{})
+	if err != nil {
+		t.Fatalf("EvaluateMangleTrust: %v", err)
+	}
+	if !eval.SybilOrSlashed[scammer.pub] || eval.TrustedSellers[scammer.pub] {
+		t.Fatalf("expected rug-puller in SybilOrSlashed, got trusted=%v slashed=%v", eval.TrustedSellers[scammer.pub], eval.SybilOrSlashed[scammer.pub])
+	}
+}
+
+func TestGauntlet_BipartiteCoPurchaseBridgingAndSeqDedup(t *testing.T) {
+	self := newTestIdentity(t)
+	seller1 := newTestIdentity(t)
+	seller2 := newTestIdentity(t)
+	seller3 := newTestIdentity(t)
+	pureBuyer := newTestIdentity(t) // Never sells anything; only buys!
+	sybilBuyer := newTestIdentity(t)
+	ontID := fakeDealHash("ont-bipartite")
+	now := time.Now().Unix()
+
+	cleanScores := Vector6D{AccBP: 9400, ConsBP: 9200, DispBP: 10000, PredBP: 9200, CollabBP: 9200, ProvBP: 9500}
+	atts := []Attestation{
+		// self buys from seller1 (with Seq=1 AND Seq=2 revision -> must dedup to 1 deal!) and seller2.
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 20_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: self.pub, SubjectPub: seller1.pub,
+			OntologyID: ontID, DealID: "s1-deal", DealReceiptHash: fakeDealHash("s1-deal"),
+			Scores:    Vector6D{AccBP: 9400, ConsBP: 9200, DispBP: 10000, PredBP: 7000, CollabBP: 9200, ProvBP: 9500},
+			Timestamp: now - 100,
+		},
+		{
+			Version: AttestationVersion, Net: "main", Seq: 2, SettledSats: 20_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: self.pub, SubjectPub: seller1.pub,
+			OntologyID: ontID, DealID: "s1-deal", DealReceiptHash: fakeDealHash("s1-deal"),
+			Scores:    cleanScores,
+			Timestamp: now - 50,
+		},
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 20_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: self.pub, SubjectPub: seller2.pub,
+			OntologyID: ontID, DealID: "s2-deal", DealReceiptHash: fakeDealHash("s2-deal"),
+			Scores:    cleanScores,
+			Timestamp: now - 90,
+		},
+		// pureBuyer ALSO bought >= 1000 sats from seller1 & seller2, AND rates seller3!
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 5_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: pureBuyer.pub, SubjectPub: seller1.pub,
+			OntologyID: ontID, DealID: "pb-1", DealReceiptHash: fakeDealHash("pb-1"),
+			Scores:    cleanScores,
+			Timestamp: now - 80,
+		},
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 5_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: pureBuyer.pub, SubjectPub: seller2.pub,
+			OntologyID: ontID, DealID: "pb-2", DealReceiptHash: fakeDealHash("pb-2"),
+			Scores:    cleanScores,
+			Timestamp: now - 70,
+		},
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 50_000,
+			Role: RoleBuyerRatesSeller, IssuerPub: pureBuyer.pub, SubjectPub: seller3.pub,
+			OntologyID: ontID, DealID: "pb-3", DealReceiptHash: fakeDealHash("pb-3"),
+			Scores:    cleanScores,
+			Timestamp: now - 60,
+		},
+		// sybilBuyer only spent 1 sat dust on seller1 & seller2 -> must get 0 co-purchase weight!
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 1,
+			Role: RoleBuyerRatesSeller, IssuerPub: sybilBuyer.pub, SubjectPub: seller1.pub,
+			OntologyID: ontID, DealID: "sb-1", DealReceiptHash: fakeDealHash("sb-1"),
+			Scores:    cleanScores,
+			Timestamp: now - 40,
+		},
+		{
+			Version: AttestationVersion, Net: "main", Seq: 1, SettledSats: 1,
+			Role: RoleBuyerRatesSeller, IssuerPub: sybilBuyer.pub, SubjectPub: seller2.pub,
+			OntologyID: ontID, DealID: "sb-2", DealReceiptHash: fakeDealHash("sb-2"),
+			Scores:    cleanScores,
+			Timestamp: now - 30,
+		},
+	}
+
+	vecs := ComputeOntologyVectors(self.pub, ontID, atts, nil, now, DefaultHalfLifeSeconds)
+	if vecs[seller1.pub].DirectDeals != 1 {
+		t.Fatalf("Seq=1 + Seq=2 on same deal double-counted DirectDeals=%d (want 1)", vecs[seller1.pub].DirectDeals)
+	}
+	if vecs[pureBuyer.pub].EigenTrustBP != 0 {
+		t.Fatalf("pureBuyer must NOT gain seller EigenTrustBP from co-purchasing, got %d", vecs[pureBuyer.pub].EigenTrustBP)
+	}
+	if vecs[seller3.pub].CompositeBP == 0 {
+		t.Fatalf("expected bipartite co-purchase bridge to surface seller3 6D score, got %+v", vecs[seller3.pub])
+	}
+}

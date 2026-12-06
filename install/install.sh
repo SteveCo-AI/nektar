@@ -61,6 +61,62 @@ if [ "$USE_MAINNET" = "1" ] && [ "$MAINNET_CONFIRM" != "I_UNDERSTAND" ]; then
   exit 2
 fi
 
+# Detect Windows POSIX shells (Git Bash / MSYS2 / MINGW / Cygwin) and delegate cleanly to the native Windows installer.
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    printf '\n== Windows environment (%s) detected — launching native PowerShell installer ==\n' "$(uname -s)"
+    ps_tmp="$(mktemp "${TMPDIR:-/tmp}/nektar-install.XXXXXX.ps1")"
+    trap 'rm -f "$ps_tmp"' EXIT
+    curl -fsSL https://nektar.run/install.ps1 -o "$ps_tmp"
+    if command -v cygpath >/dev/null 2>&1; then
+      ps_win="$(cygpath -w "$ps_tmp")"
+    else
+      ps_win="$ps_tmp"
+    fi
+    set -- -NoProfile -ExecutionPolicy Bypass -File "$ps_win"
+    if [ "$DO_UP" = "0" ]; then
+      set -- "$@" -NoUp
+    elif [ "$EXPLICIT_UP" = "1" ]; then
+      set -- "$@" -Up
+    fi
+    [ "$DO_DOCK" = "1" ] && set -- "$@" -Dock
+    [ "$DO_EMBED" = "1" ] && set -- "$@" -Embed
+    if [ "$USE_MAINNET" = "1" ]; then
+      set -- "$@" -Mainnet -Confirm "$MAINNET_CONFIRM"
+    fi
+    [ -n "$WALLET_MODE" ] && set -- "$@" -Wallet "$WALLET_MODE"
+    [ "$INSTALL_SERVICE" = "1" ] && set -- "$@" -InstallService
+    if command -v pwsh.exe >/dev/null 2>&1; then
+      pwsh.exe "$@"
+    elif command -v powershell.exe >/dev/null 2>&1; then
+      powershell.exe "$@"
+    else
+      printf 'ERROR: neither powershell.exe nor pwsh.exe found in PATH.\n' >&2
+      exit 1
+    fi
+    # Install a Git Bash shim in ~/.local/bin/nektar so `nektar` works smoothly from POSIX shells too.
+    win_exe="${NEKTAR_BIN_DIR:-${LOCALAPPDATA:-$HOME/AppData/Local}/nektar}/nektar.exe"
+    if command -v cygpath >/dev/null 2>&1; then
+      win_exe_posix="$(cygpath -u "$win_exe")"
+    else
+      win_exe_posix="$win_exe"
+    fi
+    mkdir -p "$BIN_DIR"
+    cat > "$BIN_DIR/nektar" <<EOF
+#!/usr/bin/env sh
+exec "$win_exe_posix" "\$@"
+EOF
+    chmod 755 "$BIN_DIR/nektar" 2>/dev/null || true
+    case ":${PATH}:" in
+      *":${BIN_DIR}:"*) ;;
+      *)
+        printf '\nNote: open a new Git Bash terminal or run:\n  export PATH="%s:$PATH"\n  (or invoke directly: "%s")\n' "$BIN_DIR" "$win_exe_posix"
+        ;;
+    esac
+    exit 0
+    ;;
+esac
+
 mkdir -p "$BIN_DIR"
 
 printf '\n== nektar v0.1 install (native single static Go binary — zero Docker, zero Node.js) ==\n'

@@ -125,6 +125,7 @@ func (e *Engine) buyerVerifyAndCommit(rctx context.Context, in buyerVerifyInput)
 
 	gEval := e.evaluateDeliveredGrade(rctx, in.Want, in.Chosen, in.Sig, payload.deliveredText, now)
 	if err := e.commitDeliveredKnowledge(rctx, buyerCommitKnowledgeInput{
+		dealID:      in.DealID,
 		want:        in.Want,
 		chosen:      in.Chosen,
 		sig:         in.Sig,
@@ -291,6 +292,7 @@ func (e *Engine) checkDeliveredTriplesConsistency(rctx context.Context, claimedO
 }
 
 type buyerCommitKnowledgeInput struct {
+	dealID      string
 	want        bstack.WantAd
 	chosen      bstack.OfferAd
 	sig         ClaimSignal
@@ -331,14 +333,21 @@ func (e *Engine) commitDeliveredKnowledge(rctx context.Context, in buyerCommitKn
 		})
 	}
 	targetOntology := e.resolveTargetCommitOntology(rctx, in.gEval.gradeVer.QuarantineEdges, in.chosen.OntologyID, in.want.OntologyID)
-	_, rErr := e.mem.Remember(rctx, memory.RememberInput{
+	dealRef := strings.TrimSpace(in.dealID)
+	if dealRef == "" {
+		dealRef = strings.TrimSpace(in.want.WantID)
+	}
+	if dealRef == "" {
+		dealRef = shortPub(in.chosen.Pub)
+	}
+	remRes, rErr := e.mem.Remember(rctx, memory.RememberInput{
 		Shard:           in.targetShard,
 		Path:            fmt.Sprintf("market/%s-%s-%d.md", dom, shortPub(in.chosen.Pub), in.now),
 		MediaType:       "text/markdown",
 		Text:            in.payload.deliveredText,
 		CommitMessage:   fmt.Sprintf("Market import (%s, %d sats from %s, grade %s)", dom, in.chosen.PriceSats, shortPub(in.chosen.Pub), in.gEval.gradeVer.AchievedGrade),
 		ExtraParents:    extraParents,
-		Source:          "market:" + shortPub(in.chosen.Pub),
+		Source:          "market:" + dealRef,
 		Class:           "market:" + dom,
 		Ontology:        targetOntology,
 		NMU:             storedNMU,
@@ -346,7 +355,20 @@ func (e *Engine) commitDeliveredKnowledge(rctx context.Context, in buyerCommitKn
 		QuarantineEdges: in.gEval.gradeVer.QuarantineEdges,
 		Tainted:         true, // F10: purchased external knowledge is ALWAYS marked tainted!
 		AutoAnchor:      autoAnchor,
+		Extra: map[string]string{
+			"deal_id":    dealRef,
+			"seller_pub": strings.ToLower(strings.TrimSpace(in.chosen.Pub)),
+		},
 	})
+	if rErr == nil && remRes != nil && e.mem.DB() != nil {
+		fragKey := fmt.Sprintf("%s:%d", in.targetShard, remRes.Seq)
+		if dealRef != "" {
+			_ = e.mem.DB().SetKV("frag_deal:"+fragKey, dealRef) //nolint:contextcheck // KV has no ctx
+		}
+		if sellerPub := strings.ToLower(strings.TrimSpace(in.chosen.Pub)); sellerPub != "" {
+			_ = e.mem.DB().SetKV("frag_seller:"+fragKey, sellerPub) //nolint:contextcheck // KV has no ctx
+		}
+	}
 	return rErr
 }
 
@@ -362,6 +384,20 @@ func (e *Engine) commitDeliveredCapsule(rctx context.Context, in buyerCommitKnow
 	}
 	if impErr != nil {
 		return fmt.Errorf("market: import delivered .nkt capsule into %s: %w", in.targetShard, impErr)
+	}
+	dealRef := strings.TrimSpace(in.dealID)
+	if dealRef == "" {
+		dealRef = strings.TrimSpace(in.want.WantID)
+	}
+	sellerPubLower := strings.ToLower(strings.TrimSpace(in.chosen.Pub))
+	if e.mem.DB() != nil && dealRef != "" {
+		for _, sq := range impRes.ImportedSeqs {
+			fragKey := fmt.Sprintf("%s:%d", in.targetShard, sq)
+			_ = e.mem.DB().SetKV("frag_deal:"+fragKey, dealRef) //nolint:contextcheck // KV has no ctx
+			if sellerPubLower != "" {
+				_ = e.mem.DB().SetKV("frag_seller:"+fragKey, sellerPubLower) //nolint:contextcheck // KV has no ctx
+			}
+		}
 	}
 	if e.mem.DB() != nil && storedNMU != nil {
 		for _, sq := range impRes.ImportedSeqs {

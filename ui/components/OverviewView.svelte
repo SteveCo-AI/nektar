@@ -47,6 +47,19 @@
   }: Props = $props()
 
   let copiedFundAddr = $state(false)
+  let hideSetupStrip = $state(false)
+
+  const setupSteps = $derived.by(() => {
+    const hasReceipt = (s.receipts?.count ?? 0) > 0 || (s.memory?.records ?? 0) > 0
+    const funded = isDesktopCustody || Boolean(s.treasury?.funded) || (s.treasury?.sats ?? 0) > 0
+    const docked = connectedApps.length > 0
+    return [
+      { id: 'recall', label: 'Grounded Recall', done: hasReceipt, tab: 'memories' as NavTab },
+      { id: 'fund', label: s.network === 'testnet' ? 'Fund / Free Testnet Sats' : 'Fund via BSV Desktop', done: funded, tab: 'wallet' as NavTab },
+      { id: 'dock', label: docked ? `${connectedApps.length} AI App${connectedApps.length === 1 ? '' : 's'} Docked` : 'Connect AI App', done: docked, tab: 'apps' as NavTab }
+    ]
+  })
+  const showSetupStrip = $derived(!hideSetupStrip && setupSteps.some((st) => !st.done))
 
   async function copyFundAddr() {
     if (!s.treasury.address) return
@@ -206,6 +219,18 @@
           <div class="big-unit">
             verified receipts across <span class="hi num">{memoryCount}</span> {memoryCount === 1 ? 'Memory' : 'Memories'}
           </div>
+        </div>
+      {/if}
+
+      {#if showSetupStrip}
+        <div class="setup-strip" aria-label="Quick start progress">
+          {#each setupSteps as st (st.id)}
+            <button type="button" class="setup-step" class:done={st.done} onclick={() => onNavigate(st.tab)}>
+              <span class="st-dot">{st.done ? '✓' : '○'}</span>
+              <span>{st.label}</span>
+            </button>
+          {/each}
+          <button type="button" class="setup-dismiss" onclick={() => (hideSetupStrip = true)} aria-label="Dismiss quick start">✕</button>
         </div>
       {/if}
 
@@ -839,6 +864,53 @@
   }
   .fund-copy:hover {
     border-color: var(--amber);
+    color: var(--ink);
+  }
+  .setup-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    padding: 0.42rem 0.55rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 9px;
+  }
+  .setup-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: transparent;
+    border: 1px solid var(--line2);
+    border-radius: 999px;
+    padding: 0.22rem 0.62rem;
+    color: var(--ink2);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .setup-step:hover {
+    border-color: var(--amber);
+    color: var(--ink);
+  }
+  .setup-step.done {
+    border-color: rgba(74, 222, 128, 0.38);
+    color: var(--ok);
+  }
+  .st-dot {
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .setup-dismiss {
+    margin-left: auto;
+    background: transparent;
+    border: 0;
+    color: var(--mut2);
+    font-size: 12px;
+    cursor: pointer;
+    padding: 0.15rem 0.35rem;
+  }
+  .setup-dismiss:hover {
     color: var(--ink);
   }
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -485,6 +486,28 @@ func (a *App) writeHostedSkillLoadError(w http.ResponseWriter, err error) {
 	}
 }
 
+func preparedPaymentProofMeta(prep *preparedBRC105Payment) (vout uint32, beefHex, derivSuffix string, canSignPayee bool) {
+	if prep == nil {
+		return 0, "", "", false
+	}
+	if len(prep.rawBeef) > 0 {
+		beefHex = hex.EncodeToString(prep.rawBeef)
+	}
+	if prep.isSplit {
+		return prep.sellerVout, beefHex, prep.sellerSuffix, prep.hasSellerShare
+	}
+	vout = prep.pay.OutputIndex
+	if prep.tx != nil && len(prep.wantScript) > 0 {
+		for i, out := range prep.tx.Outputs {
+			if out != nil && out.LockingScript != nil && bytes.Equal(*out.LockingScript, prep.wantScript) {
+				vout = uint32(i)
+				break
+			}
+		}
+	}
+	return vout, beefHex, prep.pay.DerivationSuffix, true
+}
+
 func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Request, p hostedExecParams) {
 	entry, wasmBytes, inputBytes, inputHash, txid, paidSats := p.entry, p.wasmBytes, p.inputBytes, p.inputHash, p.txid, p.paidSats
 	signPub, _, sErr := a.mem.SkillSignDigest(r.Context(), make([]byte, 32))
@@ -496,19 +519,22 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
+	payVout, payBeefHex, derivSuffix, canSignPayee := preparedPaymentProofMeta(p.prepPay)
 	execRes, err := a.mem.SandboxEngine().Execute(r.Context(), sandbox.ExecuteRequest{
-		CapsuleHash:  entry.CommitHash,
-		CommitHash:   entry.CommitHash,
-		Manifest:     entry.Manifest,
-		WasmBytes:    wasmBytes,
-		Input:        inputBytes,
-		Principal:    policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
-		Network:      a.mem.Chain().Network(),
-		BuyerPubHex:  p.buyerPubHex,
-		ExecutorPub:  signPub,
-		SellerPubHex: entry.Manifest.SellerPubHex,
-		PaymentTxID:  txid,
-		PaidSats:     paidSats,
+		CapsuleHash:    entry.CommitHash,
+		CommitHash:     entry.CommitHash,
+		Manifest:       entry.Manifest,
+		WasmBytes:      wasmBytes,
+		Input:          inputBytes,
+		Principal:      policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
+		Network:        a.mem.Chain().Network(),
+		BuyerPubHex:    p.buyerPubHex,
+		ExecutorPub:    signPub,
+		SellerPubHex:   entry.Manifest.SellerPubHex,
+		PaymentTxID:    txid,
+		PaymentVout:    payVout,
+		PaymentBEEFHex: payBeefHex,
+		PaidSats:       paidSats,
 		SignDigest: func(digest []byte) ([]byte, error) {
 			_, sig, err := a.mem.SkillSignDigest(r.Context(), digest)
 			return sig, err
@@ -529,6 +555,21 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 			"reason": reason,
 		})
 		return
+	}
+	if execRes.Receipt != nil && p.prepPay != nil && canSignPayee && p.prepPay.pay.DerivationPrefix != "" && derivSuffix != "" {
+		senderKey := strings.TrimSpace(p.prepPay.pay.SenderIdentityKey)
+		if senderKey == "" {
+			senderKey = strings.TrimSpace(p.buyerPubHex)
+		}
+		if digest, dErr := execRes.Receipt.SignableDigest(); dErr == nil && senderKey != "" {
+			if pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(r.Context(), senderKey, p.prepPay.pay.DerivationPrefix, derivSuffix, digest); pErr == nil {
+				execRes.Receipt.PayeePubHex = pPub
+				execRes.Receipt.PayeeSigDERHex = pSig
+				if tok, tErr := execRes.Receipt.EncodeToken(); tErr == nil {
+					execRes.ReceiptToken = tok
+				}
+			}
+		}
 	}
 	if p.prepPay != nil {
 		committedTxID, committedPaid, _, commitOK := a.commitPreparedBRC105Payment(w, r, p.prepPay)

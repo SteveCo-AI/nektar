@@ -375,6 +375,24 @@ func detectDaemon(dataDirFlag, networkFlag string) (*server.DaemonInfo, bool) {
 	return server.DetectAnyLiveDaemon(defaultDataDirForNetwork("testnet"))
 }
 
+// detectAllLiveDaemons enumerates all currently reachable local profile daemons (testnet, main, regtest)
+// deduplicated by URL so CLI commands like `verify` can auto-fallback and warn on multi-daemon hosts.
+func detectAllLiveDaemons() []*server.DaemonInfo {
+	seen := make(map[string]bool, 3)
+	var out []*server.DaemonInfo
+	for _, netName := range []string{"testnet", "main", "regtest"} {
+		if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(netName)); ok && info != nil {
+			key := strings.TrimRight(info.URL, "/")
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, info)
+		}
+	}
+	return out
+}
+
 type runtimeBundle struct {
 	mem     *memory.Service
 	mkt     *market.Engine

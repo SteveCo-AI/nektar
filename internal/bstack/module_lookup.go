@@ -26,6 +26,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/reputation"
 )
 
 // MarketLookupService implements lightwebinc/bcommon/module.LookupService + SpendListener + Restorer
@@ -40,8 +41,10 @@ type MarketLookupService struct {
 	byOfferID  map[string]map[string]struct{}
 	byBoxID    map[string]map[string]struct{}
 	byBoxName  map[string]map[string]struct{}
-	byDomain   map[string]map[string]struct{}
+	byDomain         map[string]map[string]struct{}
 	byPub            map[string]map[string]struct{}
+	bySubjectPub     map[string]map[string]struct{}
+	byAttestSlot     map[string]string // issuer|dealId|role -> opKey (keeps highest Seq)
 	byKind           map[ArtifactKind]map[string]struct{}
 	fundingToCarrier  map[string]string
 	fundingToTxid     map[string]string // persists retired/consumed slot locks even when not in s.records
@@ -83,6 +86,8 @@ type indexedRecord struct {
 	pub               string
 	buyerPub          string
 	subjectPub        string
+	attestSlot        string
+	attestSeq         uint32
 	domains           []string
 	ontologyIDs       []string
 	targetOntologyIDs []string
@@ -104,6 +109,8 @@ func NewMarketLookupService(host module.Host, onAdmit func(MarketEvent)) *Market
 		byBoxName:        make(map[string]map[string]struct{}),
 		byDomain:         make(map[string]map[string]struct{}),
 		byPub:            make(map[string]map[string]struct{}),
+		bySubjectPub:     make(map[string]map[string]struct{}),
+		byAttestSlot:     make(map[string]string),
 		byKind:           make(map[ArtifactKind]map[string]struct{}),
 		fundingToCarrier:  make(map[string]string),
 		fundingToTxid:     make(map[string]string),
@@ -254,6 +261,12 @@ func (s *MarketLookupService) addSecondaryLocked(opKey string, rec *indexedRecor
 	if rec.pub != "" {
 		addStrSet(s.byPub, rec.pub, opKey)
 	}
+	if rec.subjectPub != "" {
+		addStrSet(s.bySubjectPub, strings.ToLower(strings.TrimSpace(rec.subjectPub)), opKey)
+	}
+	if rec.attestSlot != "" {
+		s.byAttestSlot[rec.attestSlot] = opKey
+	}
 	for _, d := range rec.domains {
 		if dl := strings.ToLower(strings.TrimSpace(d)); dl != "" {
 			addStrSet(s.byDomain, dl, opKey)
@@ -285,6 +298,12 @@ func (s *MarketLookupService) removeRecordLocked(opKey string) {
 		delStrSet(s.byBoxName, strings.ToLower(strings.TrimSpace(rec.boxName)), opKey)
 	}
 	delStrSet(s.byPub, rec.pub, opKey)
+	if rec.subjectPub != "" {
+		delStrSet(s.bySubjectPub, strings.ToLower(strings.TrimSpace(rec.subjectPub)), opKey)
+	}
+	if rec.attestSlot != "" && s.byAttestSlot[rec.attestSlot] == opKey {
+		delete(s.byAttestSlot, rec.attestSlot)
+	}
 	for _, d := range rec.domains {
 		if dl := strings.ToLower(strings.TrimSpace(d)); dl != "" {
 			delStrSet(s.byDomain, dl, opKey)
@@ -635,6 +654,18 @@ func (s *MarketLookupService) upsertRecordLocked(key string, rec *indexedRecord)
 		rec.seq = existing.seq
 		s.removeRecordLocked(key)
 	} else {
+		// Deduplicate attestations by (issuer, dealId, role) keeping strictly monotonic Seq.
+		if rec.attestSlot != "" {
+			if prevKey, exists := s.byAttestSlot[rec.attestSlot]; exists {
+				if prevRec, ok := s.records[prevKey]; ok {
+					if rec.attestSeq < prevRec.attestSeq || (rec.attestSeq == prevRec.attestSeq && rec.admittedAt <= prevRec.admittedAt) {
+						return evicted
+					}
+					evicted = append(evicted, evictedRecordItem{op: prevRec.outpoint, topic: prevRec.topic})
+					s.removeRecordLocked(prevKey)
+				}
+			}
+		}
 		// Enforce per-pubkey fairness quota (`MaxActiveRecordsPerPubkey`) so 1 identity cannot evict honest peers.
 		if pubKey := strings.ToLower(rec.pub); pubKey != "" {
 			if pubSet := s.byPub[pubKey]; len(pubSet) >= MaxActiveRecordsPerPubkey {
@@ -792,8 +823,14 @@ func populateAttestationRecord(rec *indexedRecord, body []byte) error {
 	if err != nil {
 		return err
 	}
-	rec.pub = sat.Attestation.Pub
-	rec.subjectPub = sat.Attestation.SubjectPub
+	rec.pub = strings.ToLower(strings.TrimSpace(sat.Attestation.Pub))
+	rec.subjectPub = strings.ToLower(strings.TrimSpace(sat.Attestation.SubjectPub))
+	if rec.pub != "" && sat.Attestation.DealID != "" && sat.Attestation.Role != "" {
+		rec.attestSlot = rec.pub + "|" + strings.ToLower(strings.TrimSpace(sat.Attestation.DealID)) + "|" + sat.Attestation.Role
+	}
+	if inner, iErr := reputation.DecodeAttestationToken(sat.Attestation.Token); iErr == nil && inner != nil {
+		rec.attestSeq = inner.Seq
+	}
 	if len(sat.Attestation.Domains) > 0 {
 		rec.domains = append([]string(nil), sat.Attestation.Domains...)
 	} else {
@@ -1060,6 +1097,9 @@ func (s *MarketLookupService) selectCandidateSetLocked(f *compiledMarketFilter) 
 	}
 	if f.q.Pub != "" {
 		considerSet(s.byPub[f.q.Pub])
+	}
+	if f.q.SubjectPub != "" {
+		considerSet(s.bySubjectPub[strings.ToLower(strings.TrimSpace(f.q.SubjectPub))])
 	}
 	if f.domLower != "" {
 		considerSet(s.byDomain[f.domLower])

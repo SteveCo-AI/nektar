@@ -236,10 +236,11 @@ type AttestationAd struct {
 	OntologyID      string      `json:"ontologyId,omitempty"`
 	DealID          string      `json:"dealId"`
 	DealReceiptHash string      `json:"dealReceiptHash"`
-	Token           string      `json:"token"` // nektarrep1.<base64url>
-	CompositeBP     int64       `json:"compositeBp"`
-	Exp             int64       `json:"exp"` // unix ms
-	Extra           []cbor.Pair `json:"-"`   // preserved non-critical odd CBOR extension keys
+	Token             string      `json:"token"` // nektarrep2.<base64url>
+	CompositeBP       int64       `json:"compositeBp"`
+	Exp               int64       `json:"exp"`                         // unix ms
+	CounterProofToken string      `json:"counterProofToken,omitempty"` // optional nektarcounter1.* refuting false non-delivery
+	Extra             []cbor.Pair `json:"-"`                           // preserved non-critical odd CBOR extension keys
 }
 
 // SignedRetirement advertises a signed carrier retirement/revocation (`nkr\x01`) on the overlay.

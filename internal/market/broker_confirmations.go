@@ -364,6 +364,22 @@ func (b *Broker) buildSignedSellerConfirmReceipt(ctx context.Context, entry *pen
 	if sErr := SignDealReceiptSeller(ctx, sellerSignPub, b.engine.signSaleDigest, &dr); sErr != nil {
 		return nil, nil
 	}
+	if entry != nil && b.mem != nil && b.mem.Chain() != nil {
+		if !entry.IsEscrow && entry.DerivationPrefix != "" && entry.DerivationSuffix != "" {
+			senderKey := strings.TrimSpace(entry.SenderIdentityKey)
+			if senderKey == "" {
+				senderKey = strings.TrimSpace(buyerPub)
+			}
+			if digest, dErr := DealReceiptDigest(dr); dErr == nil && senderKey != "" {
+				if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, entry.DerivationPrefix, entry.DerivationSuffix, digest); pErr == nil {
+					dr.PayeePub = pPub
+					dr.PayeeSig = pSig
+				}
+			}
+		} else if entry.IsEscrow && entry.EscrowSellerPKH != "" {
+			b.attachEscrowPayeeProof(ctx, sellerSignPub, entry.EscrowSellerPKH, &dr)
+		}
+	}
 	raw, _ := json.Marshal(dr)
 	return &dr, raw
 }

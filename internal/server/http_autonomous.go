@@ -103,7 +103,11 @@ func (a *App) handleReputationRate(w http.ResponseWriter, r *http.Request) {
 		scores = reputation.Vector6D{AccBP: 8500, ConsBP: 8500, DispBP: 10000, PredBP: 8500, CollabBP: 8500, ProvBP: 8500}
 	}
 	scores.CompositeBP = reputation.ComputeComposite6D(scores.AccBP, scores.ConsBP, scores.DispBP, scores.PredBP, scores.CollabBP, scores.ProvBP)
-	tok, err := a.mkt.EmitPostDealAttestation(r.Context(), role, dr, in.OntologyID, scores, dr.Domains)
+	nextSeq := uint32(1)
+	if prev, pErr := a.mem.DB().GetOwnAttestationForDeal(a.mem.Chain().Network(), a.mkt.SalePubHex(), dr.DealID, role); pErr == nil && prev.Seq > 0 {
+		nextSeq = prev.Seq + 1
+	}
+	tok, err := a.mkt.EmitPostDealAttestationWithSeq(r.Context(), role, nextSeq, dr, in.OntologyID, scores, dr.Domains)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -156,7 +160,15 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 		selfPub = a.mem.Chain().IdentityPubHex()
 	}
 	ont := reputation.NormalizeOntologyID(ontologyID)
-	eval, _, _ := market.EvaluateTrustForOntology(a.mem.DB(), selfPub, ont, a.mkt.Policy(), nil, nil)
+	activeNet := ""
+	if a.mem != nil && a.mem.Chain() != nil {
+		activeNet = a.mem.Chain().Network()
+	}
+	var contradictions []reputation.ContradictionRecord
+	if a.mkt != nil {
+		contradictions = a.mkt.LoadPersistedContradictions()
+	}
+	eval, _, _ := market.EvaluateTrustForNetOntology(a.mem.DB(), activeNet, selfPub, ont, a.mkt.Policy(), nil, contradictions)
 	rows, _ := a.mem.DB().ListReputation6D(ontologyID, 100)
 	if rows == nil {
 		rows = []store.Reputation6DRow{}

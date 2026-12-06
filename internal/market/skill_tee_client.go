@@ -561,12 +561,30 @@ func (b *Broker) callHostedSkillHTTP402(
 		return nil, fmt.Errorf("market: 402 payee identity %s != signed manifest sellerPub %s", payMeta.ServerIdentity, wantSeller)
 	}
 
+	emitHostedFault := func(detail string) {
+		if b.engine != nil && payMeta.TxID != "" && len(payMeta.PaymentBEEF) > 0 && payMeta.PaidSats > 0 {
+			_, _ = b.engine.EmitBoxPostPayFault(ctx, BoxPostPayFaultInput{
+				Manifest:    man,
+				SellerPub:   wantSeller,
+				PaymentTxID: payMeta.TxID,
+				PaymentVout: payMeta.OutputIndex,
+				PaymentBEEF: payMeta.PaymentBEEF,
+				PaidSats:    payMeta.PaidSats,
+				DerivPrefix: payMeta.DerivationPrefix,
+				DerivSuffix: payMeta.DerivationSuffix,
+				FaultDetail: detail,
+			})
+		}
+	}
+
 	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
 	if paidResp.StatusCode != http.StatusOK {
+		emitHostedFault(fmt.Sprintf("http %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp))))
 		return nil, fmt.Errorf("market: paid /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
 	var parsed hostedSkillInvokeResp
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
+		emitHostedFault("malformed or ok=false response")
 		return nil, fmt.Errorf("market: decode /v1/boxes/invoke response: %w", err)
 	}
 
@@ -582,6 +600,7 @@ func (b *Broker) callHostedSkillHTTP402(
 	// Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash, network & payment tx!
 	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, paidSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
+		emitHostedFault("invalid box receipt: " + err.Error())
 		return nil, err
 	}
 
@@ -594,7 +613,7 @@ func (b *Broker) callHostedSkillHTTP402(
 			DeterministicMatch: true,
 			TEEAttested:        verRec != nil && verRec.TEEScheme != "",
 			ElapsedMs:          parsed.ElapsedMs,
-		}, nil)
+		}, []string{"boxes"})
 	}
 
 	outBytes := []byte(parsed.Output)
@@ -714,25 +733,58 @@ func (b *Broker) callHostedSkillMultiPayee402(
 	}
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("X-BSV-Payment", string(payHdr))
+	emitSplitFault := func(detail string) {
+		if b.engine != nil && sendRes != nil && sendRes.TxID != "" {
+			beefBytes := sendRes.BEEF
+			if len(beefBytes) == 0 && sendRes.BEEFHex != "" {
+				beefBytes, _ = hex.DecodeString(strings.TrimSpace(sendRes.BEEFHex))
+			}
+			_, _ = b.engine.EmitBoxPostPayFault(ctx, BoxPostPayFaultInput{
+				Manifest:    man,
+				SellerPub:   primaryPub,
+				PaymentTxID: sendRes.TxID,
+				PaymentVout: sellerVout,
+				PaymentBEEF: beefBytes,
+				PaidSats:    man.CallPriceSats,
+				DerivPrefix: prefixB64,
+				DerivSuffix: baseSuffixB64,
+				FaultDetail: detail,
+			})
+		}
+	}
 	paidResp, err := hc.Do(paidReq)
 	if err != nil {
+		emitSplitFault("multi-payee transport error: " + err.Error())
 		return nil, fmt.Errorf("market: paid multi-payee POST /v1/boxes/invoke: %w", err)
 	}
 	defer paidResp.Body.Close()
 	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
 	if paidResp.StatusCode != http.StatusOK {
+		emitSplitFault(fmt.Sprintf("multi-payee http %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp))))
 		return nil, fmt.Errorf("market: paid multi-payee /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
 	var parsed hostedSkillInvokeResp
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
+		emitSplitFault("multi-payee malformed or ok=false response")
 		return nil, fmt.Errorf("market: decode multi-payee /v1/boxes/invoke response: %w", err)
 	}
 	wantTxID := strings.ToLower(strings.TrimSpace(sendRes.TxID))
 	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, man.CallPriceSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
+		emitSplitFault("multi-payee invalid box receipt: " + err.Error())
 		return nil, err
 	}
 	b.recordBoxBuyerEconomics(man.CallPriceSats, wantTxID)
+	if b.engine != nil && parsed.ReceiptToken != "" {
+		_, _ = b.engine.EmitPostBoxAttestation(ctx, parsed.ReceiptToken, reputation.BoxEvalInput{
+			SellerPub:          primaryPub,
+			ReceiptVerified:    true,
+			SchemaValid:        true,
+			DeterministicMatch: true,
+			TEEAttested:        verRec != nil && verRec.TEEScheme != "",
+			ElapsedMs:          parsed.ElapsedMs,
+		}, []string{"boxes"})
+	}
 	outBytes := []byte(parsed.Output)
 	return &CallTEESkillResult{
 		OK:            true,
@@ -1063,8 +1115,22 @@ func (b *Broker) runAttestedEnclaveWasm(ctx context.Context, p enclaveExecParams
 	}
 
 	manHash, _ := p.man.ManifestSHA256Hex()
+	buyerPub := strings.ToLower(strings.TrimSpace(port.IdentityPubHex()))
+	if b.engine != nil && b.engine.salePubHex() != "" {
+		buyerPub = strings.ToLower(strings.TrimSpace(b.engine.salePubHex()))
+	}
+	payBeefHex := strings.ToLower(strings.TrimSpace(p.payRes.BEEFHex))
+	if payBeefHex == "" && len(p.payRes.BEEF) > 0 {
+		payBeefHex = hex.EncodeToString(p.payRes.BEEF)
+	}
+	if payBeefHex == "" && p.payRes.Tx != nil {
+		if ab, abErr := nwallet.SafeAtomicBEEF(p.payRes.Tx); abErr == nil {
+			payBeefHex = hex.EncodeToString(ab)
+		}
+	}
 	rec := sandbox.ExecutionReceipt{
 		Version:           2,
+		Network:           port.Network(),
 		CapsuleHash:       p.commitHash,
 		SkillName:         p.man.Name,
 		SkillVersion:      p.man.Version,
@@ -1075,8 +1141,11 @@ func (b *Broker) runAttestedEnclaveWasm(ctx context.Context, p enclaveExecParams
 		OutputSHA256:      outHex,
 		Tier:              0,
 		PaymentTxID:       strings.ToLower(p.payRes.TxID),
+		PaymentVout:       p.payRes.OutputIndex,
+		PaymentBEEFHex:    payBeefHex,
 		PaidSats:          p.man.CallPriceSats,
 		PaymentMined:      p.paymentMined,
+		BuyerPubHex:       buyerPub,
 		SellerPubHex:      strings.ToLower(sellerPub),
 		TEEScheme:         p.prov.Scheme(),
 		TEEMeasurementHex: measHex,
@@ -1101,6 +1170,16 @@ func (b *Broker) runAttestedEnclaveWasm(ctx context.Context, p enclaveExecParams
 	// Self-verify signed receipt token fail-closed before returning!
 	if _, err := sandbox.VerifyExecutionReceipt(tok); err != nil {
 		return nil, err
+	}
+	if b.engine != nil && tok != "" {
+		_, _ = b.engine.EmitPostBoxAttestation(ctx, tok, reputation.BoxEvalInput{
+			SellerPub:          sellerPub,
+			ReceiptVerified:    true,
+			SchemaValid:        true,
+			DeterministicMatch: true,
+			TEEAttested:        true,
+			ElapsedMs:          execRes.ElapsedMs,
+		}, []string{"boxes"})
 	}
 	return &CallTEESkillResult{
 		OK:                true,

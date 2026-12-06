@@ -727,6 +727,28 @@ func (s *Service) LookupFingerProfileOnHostsCtx(ctx context.Context, hosts []str
 				lastErr = vErr
 				continue
 			}
+			// Persist verified bfinger key-rotation lineage automatically so reputation slash/trust inheritance
+			// spans rotated pubkeys without requiring manual operator intervention.
+			if ver != nil && ver.Record != nil && ver.Record.Kind == bstack.BfingerKindRotate && ver.Record.Successor != nil && s.mem != nil && s.mem.DB() != nil {
+				succHex := strings.ToLower(hex.EncodeToString(ver.Record.Successor[:]))
+				oldHex := strings.ToLower(strings.TrimSpace(identityPubHex))
+				netName := "testnet"
+				if s.mem.Chain() != nil {
+					netName = s.mem.Chain().Network()
+				}
+				txRef := ver.TokenTxID
+				if txRef == "" {
+					txRef = ver.CarrierTxID
+				}
+				_ = s.mem.DB().SaveIdentityLineage(store.IdentityLineageRow{ //nolint:contextcheck // store.DB has no ctx
+					Net:       netName,
+					ChildPub:  succHex,
+					ParentPub: oldHex,
+					Handle:    strings.TrimSpace(ver.Fields["handle"]),
+					BfingerTx: txRef,
+					Seq:       ver.Seq,
+				})
+			}
 			return ver, h, nil
 		}
 	}

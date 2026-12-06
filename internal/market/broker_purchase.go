@@ -380,22 +380,25 @@ func (b *Broker) deferPurchaseAwaitingConfirm(ctx context.Context, in purchaseDe
 		confirmWantID = sale.WantID
 	}
 	entry := &pendingConfirmEntry{
-		OfferID:       sale.OfferID,
-		WantID:        confirmWantID,
-		BuyerPub:      req.BuyerPub,
-		TxID:          txid,
-		AmountSats:    in.paidSats,
-		RequiredDepth: settleDepth,
-		BboxOffice:    b.cfg.BboxOffice,
-		CreatedAt:     time.Now().Unix(),
+		OfferID:           sale.OfferID,
+		WantID:            confirmWantID,
+		BuyerPub:          req.BuyerPub,
+		TxID:              txid,
+		AmountSats:        in.paidSats,
+		RequiredDepth:     settleDepth,
+		BboxOffice:        b.cfg.BboxOffice,
+		CreatedAt:         time.Now().Unix(),
+		EscrowVout:        req.OutputIndex,
+		EscrowBEEFHex:     strings.TrimSpace(req.PaymentBEEFHex),
+		DerivationPrefix:  strings.TrimSpace(req.DerivationPrefix),
+		DerivationSuffix:  strings.TrimSpace(req.DerivationSuffix),
+		SenderIdentityKey: strings.TrimSpace(req.SenderIdentityKey),
+	}
+	if entry.EscrowBEEFHex == "" && len(in.beefBytes) > 0 {
+		entry.EscrowBEEFHex = hex.EncodeToString(in.beefBytes)
 	}
 	if in.isEscrow {
 		entry.IsEscrow = true
-		entry.EscrowVout = req.OutputIndex
-		entry.EscrowBEEFHex = strings.TrimSpace(req.PaymentBEEFHex)
-		if entry.EscrowBEEFHex == "" && len(in.beefBytes) > 0 {
-			entry.EscrowBEEFHex = hex.EncodeToString(in.beefBytes)
-		}
 		entry.EscrowSellerPKH = hex.EncodeToString(in.escrowParams.SellerPKH)
 		entry.DepositorPKH = hex.EncodeToString(in.escrowParams.DepositorPKH)
 		entry.EscrowRefundAfter = in.escrowParams.RefundAfter
@@ -572,20 +575,61 @@ func (b *Broker) buildSignedPurchaseReceipt(ctx context.Context, req PurchaseReq
 	if sErr := SignDealReceiptSeller(ctx, sellerSignPub, b.engine.signSaleDigest, &dr); sErr != nil {
 		return nil, nil
 	}
-	// Populate derived BRC-29 PayeePub + PayeeSig proof-of-control so third-party reputation
-	// verifiers can cryptographically bind Outputs[PaymentOutputIndex] to this seller.
-	if b.mem != nil && b.mem.Chain() != nil && req.DerivationPrefix != "" && req.DerivationSuffix != "" {
-		senderKey := strings.TrimSpace(req.SenderIdentityKey)
-		if senderKey == "" {
-			senderKey = strings.TrimSpace(req.BuyerPub)
-		}
-		if digest, dErr := DealReceiptDigest(dr); dErr == nil && senderKey != "" {
-			if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, req.DerivationPrefix, req.DerivationSuffix, digest); pErr == nil {
-				dr.PayeePub = pPub
-				dr.PayeeSig = pSig
+	// Populate derived BRC-29 (or Rúnar DisclosureSale escrow) PayeePub + PayeeSig proof-of-control so
+	// third-party reputation verifiers can cryptographically bind Outputs[PaymentOutputIndex] to this seller.
+	if b.mem != nil && b.mem.Chain() != nil {
+		if req.DerivationPrefix != "" && req.DerivationSuffix != "" {
+			senderKey := strings.TrimSpace(req.SenderIdentityKey)
+			if senderKey == "" {
+				senderKey = strings.TrimSpace(req.BuyerPub)
 			}
+			if digest, dErr := DealReceiptDigest(dr); dErr == nil && senderKey != "" {
+				if pPub, pSig, pErr := b.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, req.DerivationPrefix, req.DerivationSuffix, digest); pErr == nil {
+					dr.PayeePub = pPub
+					dr.PayeeSig = pSig
+				}
+			}
+		} else if req.EscrowMode && strings.TrimSpace(req.EscrowSellerPKH) != "" {
+			b.attachEscrowPayeeProof(ctx, sellerSignPub, req.EscrowSellerPKH, &dr)
 		}
 	}
 	raw, _ := json.Marshal(dr)
 	return &dr, raw
+}
+
+func (b *Broker) attachEscrowPayeeProof(ctx context.Context, sellerSignPub, escrowSellerPKH string, dr *DealReceipt) {
+	if b == nil || b.mem == nil || b.mem.Chain() == nil || dr == nil {
+		return
+	}
+	wantPKH := strings.ToLower(strings.TrimSpace(escrowSellerPKH))
+	if len(wantPKH) != 40 {
+		return
+	}
+	digest, err := DealReceiptDigest(*dr)
+	if err != nil {
+		return
+	}
+	matchesPKH := func(pubHex string) bool {
+		_, pubBytes, pErr := core.ParseStrictCompressedPubKey(pubHex)
+		if pErr != nil {
+			return false
+		}
+		return strings.EqualFold(hex.EncodeToString(core.Hash160(pubBytes)), wantPKH)
+	}
+	if matchesPKH(sellerSignPub) {
+		if sig, sErr := b.engine.signSaleDigest(ctx, digest); sErr == nil && len(sig) > 0 {
+			dr.PayeePub = strings.ToLower(strings.TrimSpace(sellerSignPub))
+			dr.PayeeSig = hex.EncodeToString(sig)
+			return
+		}
+	}
+	if sp, spErr := b.mem.Chain().SigningPubKey(ctx); spErr == nil && sp != nil {
+		spHex := strings.ToLower(hex.EncodeToString(sp.Compressed()))
+		if matchesPKH(spHex) {
+			if sig, sErr := b.mem.Chain().SignDigest(ctx, digest); sErr == nil && len(sig) > 0 {
+				dr.PayeePub = spHex
+				dr.PayeeSig = hex.EncodeToString(sig)
+			}
+		}
+	}
 }

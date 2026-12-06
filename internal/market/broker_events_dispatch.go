@@ -12,6 +12,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/reputation"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 // verifyMarketEventBEEF validates carried BEEF bytes on an incoming Hub MarketEvent before trusting its payload.
@@ -189,12 +190,7 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 		At:      nowMs,
 	})
 	if b.mem != nil && b.mem.DB() != nil && so.Offer.OfferID != "" && so.Sig != "" {
-		b.mu.RLock()
-		watching := b.offerInbox[so.Offer.WantID] != nil
-		b.mu.RUnlock()
-		if watching {
-			_ = b.mem.DB().SetKV("offer_sig:"+so.Offer.OfferID, so.Sig) //nolint:contextcheck // KV has no ctx
-		}
+		_ = b.mem.DB().SetKV("offer_sig:"+so.Offer.OfferID, so.Sig) //nolint:contextcheck // KV has no ctx
 	}
 	b.mu.RLock()
 	ch := b.offerInbox[so.Offer.WantID]
@@ -228,6 +224,9 @@ func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, m
 		return
 	}
 	if b.mem != nil && b.mem.DB() != nil {
+		if ad.CounterProofToken != "" {
+			b.ingestVerifiedCounterProof(myNet, ad.CounterProofToken, ad.OntologyID)
+		}
 		if ont, rErr := SaveVerifiedAttestationWithChain(context.Background(), b.mem.DB(), b.mem.Chain(), myNet, att, nil); rErr == nil {
 			b.scheduleReputationRecompute(ont)
 			b.notify("reputation_attestation", map[string]any{
@@ -238,7 +237,48 @@ func (b *Broker) dispatchVerifiedAttestation(body []byte, myNet string, nowMs, m
 				"ontologyId":  att.OntologyID,
 				"compositeBp": att.Scores.CompositeBP,
 			})
+			// Honest seller auto-defense: if a remote buyer publishes a unilateral fault targeting us
+			// on a deal for which we hold a bilaterally countersigned receipt, publish our counter-proof.
+			if att.Role == reputation.RoleBuyerUnilateralFault && strings.EqualFold(att.SubjectPub, b.PubHex()) && b.engine != nil && att.DealID != "" {
+				dealID := att.DealID
+				b.spawnTracked(10*time.Second, func(pCtx context.Context) {
+					_, _ = b.engine.EmitSellerCounterProofIfHonest(pCtx, dealID)
+				})
+			}
 		}
+	}
+}
+
+func (b *Broker) ingestVerifiedCounterProof(myNet, token, ontologyID string) {
+	if b == nil || b.mem == nil || b.mem.DB() == nil || strings.TrimSpace(token) == "" {
+		return
+	}
+	cp, err := reputation.DecodeSellerCounterProofToken(token)
+	if err != nil {
+		return
+	}
+	if !dealReceiptNetsMatch(myNet, cp.Net) {
+		return
+	}
+	dr, err := DecodeDealReceiptToken(cp.DealReceiptToken)
+	if err != nil {
+		return
+	}
+	vr := VerifyDealReceiptForNetwork(*dr, myNet, true)
+	if !vr.OK || !vr.Bilateral {
+		return
+	}
+	if !strings.EqualFold(dr.SellerPub, cp.SellerPub) || !strings.EqualFold(dr.BuyerPub, cp.BuyerPub) || dr.DealID != cp.DealID {
+		return
+	}
+	if err := b.mem.DB().SaveUnilateralCounterProof(store.UnilateralCounterProofRow{ //nolint:contextcheck // store.DB has no ctx
+		Net:        cp.Net,
+		DealID:     cp.DealID,
+		SellerPub:  cp.SellerPub,
+		ProofToken: token,
+		VerifiedAt: cp.Timestamp,
+	}); err == nil {
+		b.scheduleReputationRecompute(ontologyID)
 	}
 }
 

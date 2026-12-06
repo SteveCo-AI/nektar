@@ -180,10 +180,29 @@ func (b *Broker) SearchAndRankMarket(ctx context.Context, in SearchMarketInput) 
 		})
 	}
 
+	if len(hosts) > 0 && (len(offerPayloads) > 0 || len(boxPayloads) > 0) {
+		candPubs := make([]string, 0, len(offerPayloads)+len(boxPayloads))
+		for _, mp := range offerPayloads {
+			if mp.Kind == bstack.KindOffer {
+				if so, err := bstack.DecodeOfferPayload(mp.Body); err == nil && so.Offer.Pub != "" {
+					candPubs = append(candPubs, so.Offer.Pub)
+				}
+			}
+		}
+		for _, mp := range boxPayloads {
+			if mp.Kind == bstack.KindBox {
+				if sb, err := bstack.DecodeBoxPayload(mp.Body); err == nil && sb.Box.Pub != "" {
+					candPubs = append(candPubs, sb.Box.Pub)
+				}
+			}
+		}
+		b.SyncAttestationsForSubjects(ctx, hosts, candPubs)
+	}
+
 	netName := activeMarketNet(b.mem.Chain())
 	ontID := reputation.NormalizeOntologyID(in.OntologyID)
 	contradictions := b.engine.loadPersistedContradictions()
-	tEval, _, _ := EvaluateTrustForOntology(b.mem.DB(), b.engine.salePubHex(), ontID, b.engine.policy, nil, contradictions)
+	tEval, _, _ := EvaluateTrustForNetOntology(b.mem.DB(), netName, b.engine.salePubHex(), ontID, b.engine.policy, nil, contradictions)
 
 	offers := make([]RankedMarketOffer, 0, len(offerPayloads))
 	seenOffer := make(map[string]bool)

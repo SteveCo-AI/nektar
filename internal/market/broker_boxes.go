@@ -236,6 +236,11 @@ func (b *Broker) resolveBoxTarget(ctx context.Context, hc *http.Client, req Call
 	return nil, fmt.Errorf("market: box %q not discovered on active Overlay Hubs", skillName)
 }
 
+type discoveredBoxCand struct {
+	target *resolvedBoxTarget
+	exp    int64
+}
+
 func (b *Broker) lookupDiscoveredBox(
 	ctx context.Context,
 	hc *http.Client,
@@ -259,17 +264,67 @@ func (b *Broker) lookupDiscoveredBox(
 	if err != nil {
 		return nil, err
 	}
-	var best *resolvedBoxTarget
-	var bestExp int64
+	var allCands []discoveredBoxCand
 	for _, hubURL := range hosts {
-		found, foundExp := b.queryHubBoxes(ctx, hc, hubURL, reqBody, req)
-		if found != nil && foundExp >= bestExp {
-			best = found
-			bestExp = foundExp
+		allCands = append(allCands, b.queryHubBoxesAll(ctx, hc, hubURL, reqBody, req)...)
+	}
+	if len(allCands) == 0 {
+		return nil, fmt.Errorf("market: box %q not discovered on active Overlay Hubs", req.Skill)
+	}
+	sellerPubs := make([]string, 0, len(allCands))
+	for _, c := range allCands {
+		if c.target != nil && c.target.payIdentityPub != "" {
+			sellerPubs = append(sellerPubs, c.target.payIdentityPub)
+		}
+	}
+	b.SyncAttestationsForSubjects(ctx, hosts, sellerPubs)
+
+	var tEval *reputation.TrustEvaluation
+	var sellerVecs map[string]reputation.Vector6D
+	if b.mem != nil && b.mem.DB() != nil && b.engine != nil {
+		netName := activeMarketNet(b.mem.Chain())
+		tEval, sellerVecs, _ = EvaluateTrustForNetOntology(
+			b.mem.DB(), netName, b.PubHex(), reputation.GlobalOntologyID,
+			b.engine.Policy(), nil, b.engine.loadPersistedContradictions(),
+		)
+	}
+	var best *resolvedBoxTarget
+	var bestTrusted bool
+	var bestEigen int64
+	var bestPrice uint64
+	var bestExp int64
+	for _, c := range allCands {
+		if c.target == nil {
+			continue
+		}
+		pubLower := strings.ToLower(strings.TrimSpace(c.target.payIdentityPub))
+		if b.engine != nil && b.engine.Policy() != nil && b.engine.Policy().IsBlockedSeller(pubLower) {
+			continue
+		}
+		if tEval != nil && tEval.SybilOrSlashed[pubLower] {
+			continue
+		}
+		trusted := tEval != nil && tEval.TrustedSellers[pubLower]
+		var eigen int64
+		if sellerVecs != nil {
+			eigen = sellerVecs[pubLower].EigenTrustBP
+		}
+		price := c.target.man.CallPriceSats
+		better := best == nil ||
+			(trusted != bestTrusted && trusted) ||
+			(trusted == bestTrusted && eigen != bestEigen && eigen > bestEigen) ||
+			(trusted == bestTrusted && eigen == bestEigen && price != bestPrice && price < bestPrice) ||
+			(trusted == bestTrusted && eigen == bestEigen && price == bestPrice && c.exp > bestExp)
+		if better {
+			best = c.target
+			bestTrusted = trusted
+			bestEigen = eigen
+			bestPrice = price
+			bestExp = c.exp
 		}
 	}
 	if best == nil {
-		return nil, fmt.Errorf("market: box %q not discovered on active Overlay Hubs", req.Skill)
+		return nil, fmt.Errorf("market: all discovered providers for box %q are slashed or blocked by trust policy", req.Skill)
 	}
 	return best, nil
 }
@@ -295,36 +350,35 @@ func (b *Broker) collectBoxLookupHosts(explicit []string) []string {
 	return out
 }
 
-func (b *Broker) queryHubBoxes(
+func (b *Broker) queryHubBoxesAll(
 	ctx context.Context,
 	hc *http.Client,
 	hubURL string,
 	reqBody []byte,
 	req CallTEESkillRequest,
-) (*resolvedBoxTarget, int64) {
+) []discoveredBoxCand {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, hubURL+"/lookup", bytes.NewReader(reqBody))
 	if err != nil {
-		return nil, 0
+		return nil
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := hc.Do(httpReq)
 	if err != nil {
-		return nil, 0
+		return nil
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, 0
+		return nil
 	}
 	var wire struct {
 		Result  []bstack.MarketEvent     `json:"result"`
 		Outputs []*lookup.OutputListItem `json:"outputs"`
 	}
 	if json.Unmarshal(raw, &wire) != nil {
-		return nil, 0
+		return nil
 	}
-	var best *resolvedBoxTarget
-	var bestExp int64
+	var cands []discoveredBoxCand
 	consider := func(beef []byte, vout uint32, fallback *bstack.MarketPayload) {
 		var target *resolvedBoxTarget
 		var exp int64
@@ -334,9 +388,8 @@ func (b *Broker) queryHubBoxes(
 		} else if fallback != nil && fallback.Kind == bstack.KindBox {
 			target, exp, ok = parseVerifiedBoxPayload(*fallback, hubURL, req)
 		}
-		if ok && exp >= bestExp {
-			best = target
-			bestExp = exp
+		if ok && target != nil {
+			cands = append(cands, discoveredBoxCand{target: target, exp: exp})
 		}
 	}
 	for _, ev := range wire.Result {
@@ -349,7 +402,7 @@ func (b *Broker) queryHubBoxes(
 		}
 		consider(out.Beef, out.OutputIndex, nil)
 	}
-	return best, bestExp
+	return cands
 }
 
 func parseVerifiedBoxOutput(
@@ -564,8 +617,25 @@ func (b *Broker) callHostedSkillViaBbox(
 		return nil, err
 	}
 
+	emitFault := func(detail string) {
+		if b.engine != nil && sendRes != nil && sendRes.TxID != "" {
+			_, _ = b.engine.EmitBoxPostPayFault(ctx, BoxPostPayFaultInput{
+				Manifest:    man,
+				SellerPub:   target.payIdentityPub,
+				PaymentTxID: sendRes.TxID,
+				PaymentVout: sendRes.OutputIndex,
+				PaymentBEEF: atomicBEEF,
+				PaidSats:    man.CallPriceSats,
+				DerivPrefix: prefixB64,
+				DerivSuffix: suffixB64,
+				FaultDetail: detail,
+			})
+		}
+	}
+
 	resSpec, err := b.awaitNATBoxResult(ctx, replyCh)
 	if err != nil {
+		emitFault("nat box timeout: " + err.Error())
 		return nil, err
 	}
 	if !resSpec.OK {
@@ -573,6 +643,7 @@ func (b *Broker) callHostedSkillViaBbox(
 		if errText == "" {
 			errText = "remote NAT Box execution failed"
 		}
+		emitFault("nat box error: " + errText)
 		return nil, fmt.Errorf("market: NAT Box %q error: %s", man.Name, errText)
 	}
 
@@ -590,6 +661,7 @@ func (b *Broker) callHostedSkillViaBbox(
 	}
 	verRec, err := verifyHostedInvokeReceipt(man, target.commitHash, req.Input, sendRes.TxID, man.CallPriceSats, b.mem.Chain().Network(), parsed)
 	if err != nil {
+		emitFault("nat box invalid receipt: " + err.Error())
 		return nil, err
 	}
 	b.recordBoxBuyerEconomics(man.CallPriceSats, sendRes.TxID)
@@ -601,7 +673,7 @@ func (b *Broker) callHostedSkillViaBbox(
 			DeterministicMatch: true,
 			TEEAttested:        verRec != nil && verRec.TEEScheme != "",
 			ElapsedMs:          resSpec.ElapsedMs,
-		}, nil)
+		}, []string{"boxes"})
 	}
 
 	outBytes := []byte(resSpec.Output)
@@ -933,7 +1005,30 @@ func (b *Broker) executeIncomingNATBoxCall(
 		return failRes("internalize payment: " + err.Error())
 	}
 
-	return b.runAndSignNATBoxExec(ctx, entry, wasmBytes, callSpec, payTxID, paidSats, inHex, msg.Payment.MerklePath != nil)
+	var payProof natBoxPaymentProof
+	if len(intArgs.Tx) > 0 {
+		payProof.BEEFHex = hex.EncodeToString(intArgs.Tx)
+	}
+	if len(intArgs.Outputs) > 0 {
+		out0 := intArgs.Outputs[0]
+		payProof.Vout = out0.OutputIndex
+		if out0.PaymentRemittance != nil {
+			payProof.DerivPrefix = base64.StdEncoding.EncodeToString(out0.PaymentRemittance.DerivationPrefix)
+			payProof.DerivSuffix = base64.StdEncoding.EncodeToString(out0.PaymentRemittance.DerivationSuffix)
+			if out0.PaymentRemittance.SenderIdentityKey != nil {
+				payProof.SenderPub = strings.ToLower(hex.EncodeToString(out0.PaymentRemittance.SenderIdentityKey.Compressed()))
+			}
+		}
+	}
+	return b.runAndSignNATBoxExec(ctx, entry, wasmBytes, callSpec, payTxID, paidSats, inHex, msg.Payment.MerklePath != nil, payProof)
+}
+
+type natBoxPaymentProof struct {
+	Vout        uint32
+	BEEFHex     string
+	DerivPrefix string
+	DerivSuffix string
+	SenderPub   string
 }
 
 func (b *Broker) runAndSignNATBoxExec(
@@ -945,6 +1040,7 @@ func (b *Broker) runAndSignNATBoxExec(
 	paidSats uint64,
 	inHex string,
 	paymentMined bool,
+	payProof natBoxPaymentProof,
 ) bstack.BboxBoxResultSpec {
 	port := b.mem.Chain()
 	sellerPub := entry.Manifest.SellerPubHex
@@ -952,16 +1048,18 @@ func (b *Broker) runAndSignNATBoxExec(
 		sellerPub = port.IdentityPubHex()
 	}
 	execRes, err := b.mem.SandboxEngine().Execute(ctx, sandbox.ExecuteRequest{
-		CapsuleHash:  entry.CommitHash,
-		CommitHash:   entry.CommitHash,
-		Manifest:     entry.Manifest,
-		WasmBytes:    wasmBytes,
-		Input:        callSpec.Input,
-		Principal:    policy.Principal{Type: "Agent", ID: "bbox-box:" + entry.Name, Level: 0},
-		SellerPubHex: sellerPub,
-		PaymentTxID:  payTxID,
-		PaidSats:     paidSats,
-		PaymentMined: paymentMined,
+		CapsuleHash:    entry.CommitHash,
+		CommitHash:     entry.CommitHash,
+		Manifest:       entry.Manifest,
+		WasmBytes:      wasmBytes,
+		Input:          callSpec.Input,
+		Principal:      policy.Principal{Type: "Agent", ID: "bbox-box:" + entry.Name, Level: 0},
+		SellerPubHex:   sellerPub,
+		PaymentTxID:    payTxID,
+		PaymentVout:    payProof.Vout,
+		PaymentBEEFHex: payProof.BEEFHex,
+		PaidSats:       paidSats,
+		PaymentMined:   paymentMined,
 	})
 	if err != nil {
 		return bstack.BboxBoxResultSpec{CallID: callSpec.CallID, OK: false, BoxName: entry.Name, Error: err.Error()}
@@ -986,6 +1084,8 @@ func (b *Broker) runAndSignNATBoxExec(
 		OutputSHA256:   hex.EncodeToString(outSum[:]),
 		Tier:           0,
 		PaymentTxID:    payTxID,
+		PaymentVout:    payProof.Vout,
+		PaymentBEEFHex: payProof.BEEFHex,
 		PaidSats:       paidSats,
 		PaymentMined:   paymentMined,
 		BuyerPubHex:    strings.ToLower(strings.TrimSpace(callSpec.ReplyToPub)),
@@ -1003,6 +1103,18 @@ func (b *Broker) runAndSignNATBoxExec(
 		return bstack.BboxBoxResultSpec{CallID: callSpec.CallID, OK: false, BoxName: entry.Name, Error: err.Error()}
 	}
 	rec.SignatureDERHex = hex.EncodeToString(sigDER)
+	if payProof.DerivPrefix != "" && payProof.DerivSuffix != "" {
+		senderKey := payProof.SenderPub
+		if senderKey == "" {
+			senderKey = rec.BuyerPubHex
+		}
+		if senderKey != "" {
+			if pPub, pSig, pErr := port.SignBRC29PayeeDigest(ctx, senderKey, payProof.DerivPrefix, payProof.DerivSuffix, digest); pErr == nil {
+				rec.PayeePubHex = pPub
+				rec.PayeeSigDERHex = pSig
+			}
+		}
+	}
 	tok, err := rec.EncodeToken()
 	if err != nil {
 		return bstack.BboxBoxResultSpec{CallID: callSpec.CallID, OK: false, BoxName: entry.Name, Error: err.Error()}

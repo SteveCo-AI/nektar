@@ -507,24 +507,56 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 	if st.MaxTotalSats > 0 && st.SpentSats+off.PriceSats > st.MaxTotalSats {
 		return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
 	}
-	// Enforce SPV-settled deal count & volume predicates from verified seller attestations.
+	evalOnt := st.OntologyID
+	if evalOnt == "" {
+		evalOnt = off.OntologyID
+	}
+	if br := e.getBroker(); br != nil {
+		br.SyncAttestationsForSubjects(ctx, nil, []string{off.Pub})
+	}
+	// Enforce EigenTrust-backed SPV-settled counterparty & volume predicates (blocking 1-sat Sybil self-rings).
+	settledDeals, settledVol := e.countSellerSPVSettledStats(off.Pub, evalOnt)
 	if st.MinSettledDeals > 0 || st.MinSettledVolumeSats > 0 {
-		settledDeals, settledVol := e.countSellerSPVSettledStats(off.Pub, st.OntologyID)
 		if settledDeals < st.MinSettledDeals || settledVol < st.MinSettledVolumeSats {
 			return standingOfferEvalResult{Accepted: false, BuyerPub: buyerPub}, nil
 		}
 	}
-	// Optional Cedar policy predicate on standing-order offer admission.
+	// Optional Cedar policy predicate on standing-order offer admission (with full 6D reputation context).
 	if st.CedarPolicy != "" {
-		dec, cErr := policy.Authorize(st.CedarPolicy, policy.Principal{
+		normNet := activeMarketNet(e.mem.Chain())
+		normPub := strings.ToLower(strings.TrimSpace(off.Pub))
+		var domTrust, accBP, dispBP, eigenBP, failed int64
+		if row, rErr := e.mem.DB().GetReputation6DForRole(normNet, normPub, reputation.NormalizeOntologyID(evalOnt), store.RepSubjectSeller); rErr == nil { //nolint:contextcheck // store.DB has no ctx
+			domTrust = row.CompositeBP
+			accBP = row.AccBP
+			dispBP = row.DispBP
+			eigenBP = row.EigenTrustBP
+			if row.AttestCount > 0 && row.DispBP < reputation.DefaultSlashDisputeBP {
+				failed = 1
+			}
+		}
+		dec, cErr := policy.AuthorizeMatch(st.CedarPolicy, policy.Principal{
 			Type:  "Agent",
-			ID:    strings.ToLower(strings.TrimSpace(off.Pub)),
+			ID:    normPub,
 			Level: 1,
 		}, "buy", policy.Resource{
 			Type:  "Offer",
 			ID:    off.OfferID,
 			Shard: firstStandingDomain(off.Domains),
 			Class: off.OntologyID,
+		}, policy.MatchContext{
+			Role:          "buyer",
+			PriceSats:     int64(off.PriceSats),
+			MaxSats:       int64(st.MaxSats),
+			SettledDeals:  int64(settledDeals),
+			FailedDeals:   failed,
+			DomainTrustBP: domTrust,
+			AccBP:         accBP,
+			DispBP:        dispBP,
+			EigenTrustBP:  eigenBP,
+			IsHub:         off.IsHub,
+			Direct:        off.Direct,
+			Domain:        firstStandingDomain(off.Domains),
 		})
 		allowed := cErr == nil && dec.Allow
 		if !allowed {
@@ -538,10 +570,6 @@ func (a *workflowActivities) StandingOrderEvalOffer(ctx context.Context, st Stan
 				Pub: off.Pub, BondSats: bSats, Status: "active",
 			})
 		}
-	}
-	evalOnt := st.OntologyID
-	if evalOnt == "" {
-		evalOnt = off.OntologyID
 	}
 	hasZK := off.ZKScheme != "" && len(off.ZKProofCBOR) > 0
 	sandboxCap := reputation.DefaultMaxSandboxDealSats
@@ -567,51 +595,41 @@ func firstStandingDomain(doms []string) string {
 	return "ops"
 }
 
-// countSellerSPVSettledStats counts distinct payment-backed seller deals and total settled satoshis
-// for sellerPub on the active network (excluding unilateral fault records).
+// countSellerSPVSettledStats returns EigenTrust-backed settled deal count and volume for sellerPub
+// from `reputation_6d` (blocking 1-sat zero-EigenTrust Sybil rings from bypassing MinSettledDeals).
 func (e *Engine) countSellerSPVSettledStats(sellerPub, ontologyID string) (int, uint64) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
 		return 0, 0
 	}
 	netName := activeMarketNet(e.mem.Chain())
 	normPub := strings.ToLower(strings.TrimSpace(sellerPub))
-	normOnt := ""
-	if strings.TrimSpace(ontologyID) != "" {
-		normOnt = reputation.NormalizeOntologyID(ontologyID)
-	}
-	atts, err := e.mem.DB().ListReputationAttestations(normOnt, 2000)
+	normOnt := reputation.NormalizeOntologyID(ontologyID)
+	row, err := e.mem.DB().GetReputation6DForRole(netName, normPub, normOnt, store.RepSubjectSeller)
 	if err != nil {
+		var pinned map[string]bool
+		if e.policy != nil {
+			pinned = e.policy.PreferredSellersMap()
+		}
+		if vecs, rErr := RecomputeReputationForNetOntology(e.mem.DB(), netName, e.salePubHex(), normOnt, pinned); rErr == nil {
+			if v, ok := vecs[normPub]; ok {
+				if v.DispBP < reputation.DefaultSlashDisputeBP || (v.EigenTrustBP == 0 && v.DirectDeals == 0) {
+					return 0, 0
+				}
+				return int(max(v.DirectDeals, v.UniqueCounterparties)), v.SettledVolumeSats
+			}
+		}
 		return 0, 0
 	}
-	seenTx := make(map[string]uint64)
-	for _, a := range atts {
-		if a.Net != netName || !strings.EqualFold(a.SubjectPub, normPub) {
-			continue
-		}
-		if a.SubjectRole != store.RepSubjectSeller || a.Role == reputation.RoleBuyerUnilateralFault {
-			continue
-		}
-		if a.PaymentTxID == "" || a.SettledSats == 0 || a.DispBP < 4000 {
-			continue
-		}
-		if normOnt != "" && normOnt != "global" && a.OntologyID != normOnt {
-			continue
-		}
-		key := fmt.Sprintf("%s:%d", a.PaymentTxID, a.PaymentVout)
-		if prev, ok := seenTx[key]; !ok || a.SettledSats > prev {
-			seenTx[key] = a.SettledSats
-		}
+	if row.DispBP < reputation.DefaultSlashDisputeBP || (row.EigenTrustBP == 0 && row.DirectDeals == 0) {
+		return 0, 0
 	}
-	var vol uint64
-	for _, s := range seenTx {
-		vol += s
-	}
-	return len(seenTx), vol
+	return int(max(row.DirectDeals, row.UniqueCounterparties)), row.SettledVolumeSats
 }
 
 func (e *Engine) evalStandingOrderOfferTrust(evalOnt, sellerPub string, priceSats, sandboxCap uint64, requireTrustedOrBonded bool, bonds []reputation.PeerBondInfo, hasZK bool) bool {
 	contradictions := e.loadPersistedContradictions()
-	tEval, _, err := EvaluateTrustForOntology(e.mem.DB(), e.salePubHex(), evalOnt, e.policy, bonds, contradictions)
+	netName := activeMarketNet(e.mem.Chain())
+	tEval, _, err := EvaluateTrustForNetOntology(e.mem.DB(), netName, e.salePubHex(), evalOnt, e.policy, bonds, contradictions)
 	if err != nil || tEval == nil {
 		return !requireTrustedOrBonded
 	}

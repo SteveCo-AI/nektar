@@ -206,6 +206,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_rep_att_payment_unique
 	WHERE payment_txid != '';
 CREATE INDEX IF NOT EXISTS idx_rep_att_ont_role
 	ON reputation_attestations(net, ontology_id, subject_role, settled_sats DESC, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rep_att_compute
+	ON reputation_attestations(net, subject_role, ontology_id, issuer_lineage, settled_sats DESC, created_at DESC, attest_hash ASC);
 CREATE INDEX IF NOT EXISTS idx_rep_att_subj
 	ON reputation_attestations(net, subject_pub, ontology_id, subject_role);
 CREATE INDEX IF NOT EXISTS idx_rep_att_deal
@@ -416,6 +418,15 @@ const selectAttestationCols = `
 	token, evidence_hash, blogs_seq,
 	acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp, composite_bp, created_at`
 
+// selectAttestationComputeCols omits the up-to-64 KiB `token` blob (projecting '') so
+// EigenTrust recomputes never drag hundreds of MB of serialized BEEF tokens off disk.
+const selectAttestationComputeCols = `
+	net, attest_hash, seq, role, subject_role, evidence_kind,
+	issuer_pub, subject_pub, issuer_lineage, subject_lineage,
+	ontology_id, deal_id, deal_receipt_hash, payment_txid, payment_vout, settled_sats,
+	'' AS token, evidence_hash, blogs_seq,
+	acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp, composite_bp, created_at`
+
 func scanAttestationRow(s scanner) (ReputationAttestationRow, error) {
 	var r ReputationAttestationRow
 	err := s.Scan(
@@ -508,11 +519,12 @@ func (d *DB) ListReputationAttestationsForCompute(
 		err  error
 	)
 	// Per-issuer SQLite window ranking guarantees a single Sybil issuer flooding 50,000 rows
-	// never consumes more than 64 candidate slots before Go-side Tier 0/1/2 selection.
+	// never consumes more than 64 candidate slots before Go-side Tier 0/1/2 selection,
+	// without loading up-to-64 KiB raw `token` blobs into memory.
 	if ont != "" && ont != "global" {
 		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+selectAttestationCols+` FROM (
-				SELECT `+selectAttestationCols+`,
+				SELECT `+selectAttestationComputeCols+`,
 					ROW_NUMBER() OVER (
 						PARTITION BY issuer_lineage
 						ORDER BY settled_sats DESC, created_at DESC, attest_hash ASC
@@ -526,7 +538,7 @@ func (d *DB) ListReputationAttestationsForCompute(
 	} else {
 		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT `+selectAttestationCols+` FROM (
-				SELECT `+selectAttestationCols+`,
+				SELECT `+selectAttestationComputeCols+`,
 					ROW_NUMBER() OVER (
 						PARTITION BY issuer_lineage
 						ORDER BY settled_sats DESC, created_at DESC, attest_hash ASC
@@ -676,6 +688,96 @@ func (d *DB) UpsertReputation6DBatch(rows []Reputation6DRow) error {
 	}
 	d.trustEpoch.Add(1)
 	return nil
+}
+
+// ReplaceReputation6DForScope atomically replaces all computed reputation_6d rows for
+// (net, ontologyID, subjectRole) so decayed, refuted, or removed peers never retain stale scores.
+func (d *DB) ReplaceReputation6DForScope(net, ontologyID, subjectRole string, rows []Reputation6DRow) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	normNet := core.NormalizeNetworkDefault(net)
+	ont := strings.ToLower(strings.TrimSpace(ontologyID))
+	if ont == "" {
+		ont = "global"
+	}
+	sRole := NormalizeRepSubjectRole(subjectRole)
+	tx, err := d.sql.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(context.Background(),
+		`DELETE FROM reputation_6d WHERE net = ? AND ontology_id = ? AND subject_role = ?`,
+		normNet, ont, sRole,
+	); err != nil {
+		return err
+	}
+	if len(rows) > 0 {
+		stmt, err := tx.PrepareContext(context.Background(), `
+			INSERT OR REPLACE INTO reputation_6d (
+				net, subject_pub, ontology_id, subject_role,
+				acc_bp, cons_bp, disp_bp, pred_bp, collab_bp, prov_bp,
+				eigentrust_bp, composite_bp, direct_deals, attest_count,
+				unique_counterparties, settled_volume_sats, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		now := time.Now().Unix()
+		for _, r := range rows {
+			upd := r.UpdatedAt
+			if upd == 0 {
+				upd = now
+			}
+			if _, err := stmt.ExecContext(context.Background(),
+				normNet, strings.ToLower(strings.TrimSpace(r.SubjectPub)), ont, sRole,
+				r.AccBP, r.ConsBP, r.DispBP, r.PredBP, r.CollabBP, r.ProvBP,
+				r.EigenTrustBP, r.CompositeBP, r.DirectDeals, r.AttestCount,
+				r.UniqueCounterparties, r.SettledVolumeSats, upd,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	d.trustEpoch.Add(1)
+	return nil
+}
+
+// PruneReputationStorage compacts raw 64 KiB token blobs on fully-decayed attestations
+// (older than maxAgeSec, default 14*60d = 840d where DecayWeightBP == 0) and prunes expired
+// deal_outcomes rows to prevent unbounded SQLite bloat.
+func (d *DB) PruneReputationStorage(nowUnix, maxAgeSec int64, maxOutcomes int) (int64, error) {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	if maxAgeSec <= 0 {
+		maxAgeSec = 14 * 60 * 86400
+	}
+	if maxOutcomes <= 0 {
+		maxOutcomes = 10_000
+	}
+	cutoff := nowUnix - maxAgeSec
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	res, err := d.sql.ExecContext(context.Background(),
+		`UPDATE reputation_attestations SET token = '' WHERE created_at < ? AND token != ''`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	n1, _ := res.RowsAffected()
+	res2, err := d.sql.ExecContext(context.Background(), `
+		DELETE FROM deal_outcomes WHERE recorded_at < ? OR deal_id IN (
+			SELECT deal_id FROM deal_outcomes ORDER BY recorded_at DESC LIMIT -1 OFFSET ?
+		)`, cutoff, maxOutcomes)
+	if err != nil {
+		return n1, err
+	}
+	n2, _ := res2.RowsAffected()
+	return n1 + n2, nil
 }
 
 const selectRep6DCols = `
@@ -874,6 +976,22 @@ func (d *DB) SaveUnilateralCounterProof(row UnilateralCounterProofRow) error {
 		d.trustEpoch.Add(1)
 	}
 	return err
+}
+
+// GetUnilateralCounterProof loads one verified seller counter-proof for (net, dealID).
+func (d *DB) GetUnilateralCounterProof(net, dealID string) (*UnilateralCounterProofRow, error) {
+	rdb, unlock := d.rdb()
+	defer unlock()
+	normNet := core.NormalizeNetworkDefault(net)
+	var r UnilateralCounterProofRow
+	err := rdb.QueryRowContext(context.Background(), `
+		SELECT net, deal_id, seller_pub, proof_token, verified_at
+		FROM unilateral_fault_counterproofs WHERE net = ? AND deal_id = ?`,
+		normNet, strings.TrimSpace(dealID)).Scan(&r.Net, &r.DealID, &r.SellerPub, &r.ProofToken, &r.VerifiedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 // ListUnilateralCounterProofs returns verified seller delivery counter-proofs keyed by deal_id for net.

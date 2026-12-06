@@ -205,8 +205,10 @@ func (a *workflowActivities) BuyerConsumeResolvedApproval(_ context.Context, dea
 
 func (a *workflowActivities) BuyerRecordDeliveryFailure(ctx context.Context, dealID, sellerPub, errMsg string) (int64, error) {
 	now := time.Now().Unix()
-	if sellerPub != "" {
-		_, _ = a.eng.EmitUnilateralFaultAttestation(ctx, dealID, reputation.FaultNonDeliveryTimeout, "purchase delivery failed: "+errMsg)
+	if sellerPub != "" && a.eng != nil && a.eng.mem != nil && a.eng.mem.DB() != nil {
+		if rec, gErr := a.eng.mem.DB().GetDeal(dealID); gErr == nil && rec.PaymentTxID != "" { //nolint:contextcheck // store.DB has no ctx
+			_, _ = a.eng.EmitUnilateralFaultAttestation(ctx, dealID, reputation.FaultNonDeliveryTimeout, "purchase delivery failed: "+errMsg)
+		}
 	}
 	if err := a.eng.persistDealRecordChecked(store.DealRecord{ //nolint:contextcheck // external non-ctx dependency
 		DealID: dealID,

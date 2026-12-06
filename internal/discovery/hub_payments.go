@@ -65,9 +65,13 @@ func WaitPaymentMined(ctx context.Context, chainAPI nodeapi.Chain, tx *transacti
 
 // BRC105PaymentMeta summarizes any BRC-29 payment created locally during `FetchWithBRC104And105Detailed`.
 type BRC105PaymentMeta struct {
-	TxID           string
-	PaidSats       uint64
-	ServerIdentity string
+	TxID             string
+	PaidSats         uint64
+	ServerIdentity   string
+	OutputIndex      uint32
+	PaymentBEEF      []byte
+	DerivationPrefix string
+	DerivationSuffix string
 }
 
 // gatedPaymentWallet wraps a BRC-100 wallet.Interface so go-sdk's AuthFetch enforces Nektar's
@@ -83,19 +87,35 @@ type gatedPaymentWallet struct {
 	lastTxID       string
 	lastSats       uint64
 	serverIdentity string
+	outputIndex    uint32
+	paymentBEEF    []byte
+	derivPrefix    string
+	derivSuffix    string
 }
 
 func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
 	var totalOut uint64
-	var payeeHex string
-	for _, o := range args.Outputs {
+	var payeeHex, derivPrefix, derivSuffix string
+	var outIdx uint32
+	for i, o := range args.Outputs {
 		totalOut += o.Satoshis
 		if o.CustomInstructions != "" && payeeHex == "" {
 			var ci struct {
-				Payee string `json:"payee"`
+				Payee            string `json:"payee"`
+				DerivationPrefix string `json:"derivationPrefix"`
+				DerivationSuffix string `json:"derivationSuffix"`
 			}
-			if json.Unmarshal([]byte(o.CustomInstructions), &ci) == nil && ci.Payee != "" {
-				payeeHex = strings.ToLower(strings.TrimSpace(ci.Payee))
+			if json.Unmarshal([]byte(o.CustomInstructions), &ci) == nil {
+				if ci.Payee != "" {
+					payeeHex = strings.ToLower(strings.TrimSpace(ci.Payee))
+					outIdx = uint32(i)
+				}
+				if ci.DerivationPrefix != "" {
+					derivPrefix = strings.TrimSpace(ci.DerivationPrefix)
+				}
+				if ci.DerivationSuffix != "" {
+					derivSuffix = strings.TrimSpace(ci.DerivationSuffix)
+				}
 			}
 		}
 	}
@@ -118,6 +138,16 @@ func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.Cr
 	g.lastSats = totalOut
 	if payeeHex != "" {
 		g.serverIdentity = payeeHex
+		g.outputIndex = outIdx
+	}
+	if derivPrefix != "" {
+		g.derivPrefix = derivPrefix
+	}
+	if derivSuffix != "" {
+		g.derivSuffix = derivSuffix
+	}
+	if len(res.Tx) > 0 {
+		g.paymentBEEF = append([]byte(nil), res.Tx...)
 	}
 	g.mu.Unlock()
 	if g.recorder != nil && totalOut > 0 {
@@ -130,9 +160,13 @@ func (g *gatedPaymentWallet) meta() BRC105PaymentMeta {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return BRC105PaymentMeta{
-		TxID:           g.lastTxID,
-		PaidSats:       g.lastSats,
-		ServerIdentity: g.serverIdentity,
+		TxID:             g.lastTxID,
+		PaidSats:         g.lastSats,
+		ServerIdentity:   g.serverIdentity,
+		OutputIndex:      g.outputIndex,
+		PaymentBEEF:      append([]byte(nil), g.paymentBEEF...),
+		DerivationPrefix: g.derivPrefix,
+		DerivationSuffix: g.derivSuffix,
 	}
 }
 

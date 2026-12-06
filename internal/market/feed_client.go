@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -344,7 +345,13 @@ func (e *Engine) slashDeadSubscriptionFeed(ctx context.Context, cfg Subscription
 			HasPinnedOntology: cfg.OntologyID != "",
 			FeedDroppedEarly:  true,
 		})
-		_, _ = e.EmitPostDealAttestation(ctx, reputation.RoleBuyerRatesSeller, dr, cfg.OntologyID, scores, cfg.Domains)
+		nextSeq := uint32(1)
+		if prev, pErr := e.mem.DB().GetOwnAttestationForDeal(activeMarketNet(e.mem.Chain()), e.salePubHex(), dr.DealID, reputation.RoleBuyerRatesSeller); pErr == nil && prev.Seq > 0 {
+			nextSeq = prev.Seq + 1
+		}
+		if _, aErr := e.EmitPostDealAttestationWithSeq(ctx, reputation.RoleBuyerRatesSeller, nextSeq, dr, cfg.OntologyID, scores, cfg.Domains); aErr != nil {
+			log.Printf("market: emit feed-drop slash seq=%d for deal %s: %v", nextSeq, dr.DealID, aErr)
+		}
 	}
 	if cfg.OnSlash != nil {
 		cfg.OnSlash(sellerPub, reason)

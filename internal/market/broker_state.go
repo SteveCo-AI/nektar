@@ -170,6 +170,9 @@ type pendingConfirmEntry struct {
 	DepositorPKH      string `json:"depositorPkh,omitempty"`
 	EscrowRefundAfter uint64 `json:"escrowRefundAfter,omitempty"`
 	EscrowMaxFee      uint64 `json:"escrowMaxFee,omitempty"`
+	DerivationPrefix  string `json:"derivationPrefix,omitempty"`
+	DerivationSuffix  string `json:"derivationSuffix,omitempty"`
+	SenderIdentityKey string `json:"senderIdentityKey,omitempty"`
 }
 
 type pendingSale struct {

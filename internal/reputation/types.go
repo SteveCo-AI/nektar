@@ -235,7 +235,7 @@ func (e *TrustEvaluation) EvaluateSellerAccess(sellerPub string, priceSats uint6
 		}
 		return "blocked", false, "trust evaluation unavailable for high-value deal"
 	}
-	if e.SybilOrSlashed[pub] || e.SybilOrUntrusted[pub] {
+	if e.SybilOrSlashed[pub] {
 		return "blocked", false, "seller is slashed, contradicted, or operator-blocked"
 	}
 	if e.TrustedSellers[pub] {

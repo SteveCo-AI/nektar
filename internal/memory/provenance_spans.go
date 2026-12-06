@@ -10,6 +10,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/reasoning"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 // VerifiedSpan marks an exact byte range [Start:End] inside Answer whose words
@@ -45,6 +46,8 @@ type CitedSource struct {
 	SupersededBy   int64  `json:"supersededBy,omitempty"`
 	HistoryCount   int    `json:"historyCount,omitempty"`
 	VerifyAnchor   string `json:"verifyAnchor,omitempty"`
+	TrustTier      string `json:"trustTier,omitempty"`
+	EigenTrustBP   int64  `json:"eigenTrustBp,omitempty"`
 }
 
 type wordToken struct {
@@ -567,6 +570,16 @@ func (s *Service) buildCitedSources(
 						cs.AuthorPub = prov.SignerPub
 						cs.AuthorVerified = len(prov.Signature) > 0 && signerPub != ""
 					}
+					sellerPub := ""
+					if kvSeller, ok, _ := s.db.GetKV(fmt.Sprintf("frag_seller:%s:%d", ref.Shard, ref.Seq)); ok {
+						sellerPub = strings.ToLower(strings.TrimSpace(kvSeller))
+					}
+					if sellerPub == "" && isExternalSigner {
+						sellerPub = signerPub
+					}
+					if sellerPub != "" {
+						s.populateCitedSourceTrust(&cs, sellerPub, f.OntologyID)
+					}
 				}
 			}
 			if settledByRef != nil {
@@ -587,6 +600,39 @@ func (s *Service) buildCitedSources(
 		out = append(out, cs)
 	}
 	return out
+}
+
+func (s *Service) populateCitedSourceTrust(cs *CitedSource, sellerPub, ontologyID string) {
+	if s == nil || s.db == nil || cs == nil || sellerPub == "" {
+		return
+	}
+	netName := "testnet"
+	if s.port != nil {
+		if n := core.NormalizeNetwork(s.port.Network()); n != "" {
+			netName = n
+		}
+	}
+	ont := strings.ToLower(strings.TrimSpace(ontologyID))
+	if ont == "" {
+		ont = "global"
+	}
+	row, err := s.db.GetReputation6DForRole(netName, sellerPub, ont, store.RepSubjectSeller)
+	if err != nil && ont != "global" {
+		row, err = s.db.GetReputation6DForRole(netName, sellerPub, "global", store.RepSubjectSeller)
+	}
+	if err != nil {
+		cs.TrustTier = "sandbox"
+		return
+	}
+	cs.EigenTrustBP = row.EigenTrustBP
+	switch {
+	case row.AttestCount > 0 && row.DispBP < 4000:
+		cs.TrustTier = "slashed"
+	case row.EigenTrustBP >= 5000 || (row.DirectDeals > 0 && row.CompositeBP >= 7000):
+		cs.TrustTier = "trusted"
+	default:
+		cs.TrustTier = "sandbox"
+	}
 }
 
 func extractAuthorHandle(source string) string {

@@ -30,6 +30,15 @@ const (
 
 	// MaxPositiveDealsPerPair caps pairwise ping-pong wash-trading between any two identity lineages.
 	MaxPositiveDealsPerPair = 16
+
+	// Bipartite Co-Purchase Credibility Bridging parameters (SubjectRoleSeller only):
+	// A pure-buyer agent who has independently paid >= CoPurchaseMinSats to >= CoPurchaseMinSharedSellers
+	// distinct sellers that self directly trusts (with zero contradictions/slashes against self's trusted
+	// sellers) receives bounded observer weight (never seller EigenTrust!) up to MaxCoPurchaseObserverBP.
+	CoPurchaseMinSharedSellers = 2
+	CoPurchaseMinSats          uint64 = 1_000
+	CoPurchaseStepBP           int64  = 1_500
+	MaxCoPurchaseObserverBP    int64  = 3_500
 )
 
 var fracHalfLifeTable = [9]int64{
@@ -182,20 +191,26 @@ func ComputeRoleVectors(in RoleComputeInput) map[string]Vector6D {
 		return map[string]Vector6D{}
 	}
 
-	rawPos := buildPositiveTrustMatrix(edges, idx, n)
-	preTrust, preSum := buildPersonalizedPreTrust(selfRoot, in.PinnedPeers, in.Lineage, idx, rawPos, n)
+	rawPos, slashedPairs := buildPositiveTrustMatrix(edges, idx, n)
+	preTrust, preSum := buildPersonalizedPreTrust(selfRoot, in.PinnedPeers, in.Lineage, idx, rawPos, slashedPairs, n)
 	cMat := rowNormalizeTrustMatrix(selfRoot, idx, rawPos, n)
 	tVec := powerIterateEigenTrust(preTrust, preSum, cMat, n)
 	eigenBP := calibrateEigenTrustBP(selfRoot, roots, idx, tVec, preSum)
 
+	var coPurchaseBP map[string]int64
+	if in.TargetSubjectRole == SubjectRoleSeller && selfRoot != "" {
+		coPurchaseBP = computeCoPurchaseObserverWeights(selfRoot, edges, idx, rawPos, slashedPairs)
+	}
+
 	agg := eigenTrustAggregator{
-		selfRoot:    selfRoot,
-		targetOnt:   in.TargetOntology,
-		subjectRole: in.TargetSubjectRole,
-		pinnedPeers: in.PinnedPeers,
-		lineage:     in.Lineage,
-		idx:         idx,
-		eigenBP:     eigenBP,
+		selfRoot:     selfRoot,
+		targetOnt:    in.TargetOntology,
+		subjectRole:  in.TargetSubjectRole,
+		pinnedPeers:  in.PinnedPeers,
+		lineage:      in.Lineage,
+		idx:          idx,
+		eigenBP:      eigenBP,
+		coPurchaseBP: coPurchaseBP,
 	}
 	return agg.aggregate(edges)
 }
@@ -274,18 +289,51 @@ func toPreparedEdge(a Attestation, in RoleComputeInput) (preparedEdge, bool) {
 
 func prepareRoleEdges(in RoleComputeInput) ([]preparedEdge, []string, map[string]int) {
 	rootSet := seedRootSet(in.SelfPub, in.PinnedPeers, in.Lineage)
-	var candidates []preparedEdge
+	// Deduplicate monotonic Seq revisions per (issuerRoot, dealId, role) so Seq=1 + Seq=2
+	// updates (e.g. from `nektar hook outcome`) never double-count deals or volume.
+	type revKey struct{ iss, dealID, role string }
+	bestByDeal := make(map[revKey]preparedEdge, len(in.Attestations))
+	var unkeyed []preparedEdge
 	for _, a := range in.Attestations {
 		ed, ok := toPreparedEdge(a, in)
 		if !ok {
 			continue
 		}
+		dealID := strings.TrimSpace(ed.att.DealID)
+		if dealID == "" {
+			unkeyed = append(unkeyed, ed)
+			continue
+		}
+		rk := revKey{iss: ed.issuerRoot, dealID: dealID, role: ed.att.Role}
+		if prev, exists := bestByDeal[rk]; exists {
+			if ed.att.Seq < prev.att.Seq ||
+				(ed.att.Seq == prev.att.Seq && (ed.att.Timestamp < prev.att.Timestamp ||
+					(ed.att.Timestamp == prev.att.Timestamp && ed.att.AttestHash >= prev.att.AttestHash))) {
+				continue
+			}
+		}
+		bestByDeal[rk] = ed
+	}
+	candidates := make([]preparedEdge, 0, len(bestByDeal)+len(unkeyed))
+	for _, ed := range bestByDeal {
+		candidates = append(candidates, ed)
+		rootSet[ed.issuerRoot] = struct{}{}
+		rootSet[ed.subjectRoot] = struct{}{}
+	}
+	for _, ed := range unkeyed {
 		candidates = append(candidates, ed)
 		rootSet[ed.issuerRoot] = struct{}{}
 		rootSet[ed.subjectRoot] = struct{}{}
 	}
 
+	// Sort by decayed economic weight (volBP * decayBP) so ancient expired deals never steal rank=0
+	// from fresh deals under quadratic PairDampBP.
 	sort.Slice(candidates, func(i, j int) bool {
+		wi := candidates[i].volBP * candidates[i].decayBP
+		wj := candidates[j].volBP * candidates[j].decayBP
+		if wi != wj {
+			return wi > wj
+		}
 		if candidates[i].volBP != candidates[j].volBP {
 			return candidates[i].volBP > candidates[j].volBP
 		}
@@ -320,10 +368,25 @@ func prepareRoleEdges(in RoleComputeInput) ([]preparedEdge, []string, map[string
 	return candidates, roots, idx
 }
 
-func buildPositiveTrustMatrix(edges []preparedEdge, idx map[string]int, n int) []map[int]int64 {
+func buildPositiveTrustMatrix(edges []preparedEdge, idx map[string]int, n int) ([]map[int]int64, map[[2]int]bool) {
 	rawPos := make([]map[int]int64, n)
+	slashedPairs := make(map[[2]int]bool)
+	for _, e := range edges {
+		if e.isSlash {
+			i := idx[e.issuerRoot]
+			j := idx[e.subjectRoot]
+			slashedPairs[[2]int{i, j}] = true
+		}
+	}
 	for _, e := range edges {
 		if e.isSlash || e.pairDampBP <= 0 {
+			continue
+		}
+		i := idx[e.issuerRoot]
+		j := idx[e.subjectRoot]
+		// Exit-scam defense: any unrefuted slash from issuer -> subject revokes positive trust mass
+		// on that pair so a scammer cannot coast on prior clean deals to keep preTrust or propagate trust.
+		if slashedPairs[[2]int{i, j}] {
 			continue
 		}
 		pos := e.att.Scores.CompositeBP - 4000
@@ -336,14 +399,12 @@ func buildPositiveTrustMatrix(edges []preparedEdge, idx map[string]int, n int) [
 		if w <= 0 {
 			continue
 		}
-		i := idx[e.issuerRoot]
-		j := idx[e.subjectRoot]
 		if rawPos[i] == nil {
 			rawPos[i] = make(map[int]int64)
 		}
 		rawPos[i][j] += w
 	}
-	return rawPos
+	return rawPos, slashedPairs
 }
 
 func buildPersonalizedPreTrust(
@@ -352,15 +413,17 @@ func buildPersonalizedPreTrust(
 	lineage *LineageGraph,
 	idx map[string]int,
 	rawPos []map[int]int64,
+	slashedPairs map[[2]int]bool,
 	n int,
 ) ([]int64, int64) {
 	preRaw := make([]int64, n)
 	var preSum int64
-	if selfIdx, ok := idx[selfRoot]; ok && selfRoot != "" {
+	selfIdx, hasSelf := idx[selfRoot]
+	if hasSelf && selfRoot != "" {
 		preRaw[selfIdx] = AnchorSelfPriorMass
 		preSum += AnchorSelfPriorMass
 		for j, w := range rawPos[selfIdx] {
-			if j != selfIdx && w > 0 {
+			if j != selfIdx && w > 0 && !slashedPairs[[2]int{selfIdx, j}] {
 				preRaw[j] += w
 				preSum += w
 			}
@@ -376,6 +439,9 @@ func buildPersonalizedPreTrust(
 			lp = lineage.RootOf(lp)
 		}
 		if j, exists := idx[lp]; exists && lp != selfRoot && !pinnedAdded[j] {
+			if hasSelf && slashedPairs[[2]int{selfIdx, j}] {
+				continue
+			}
 			pinnedAdded[j] = true
 			preRaw[j] += PinnedPeerSeedMass
 			preSum += PinnedPeerSeedMass
@@ -491,6 +557,73 @@ func calibrateEigenTrustBP(selfRoot string, roots []string, idx map[string]int, 
 	return eigenBP
 }
 
+// computeCoPurchaseObserverWeights bridges bipartite Buyer -> Seller marketplaces where honest buyers
+// rarely sell capsules themselves. A third-party buyer who has independently paid >= CoPurchaseMinSats
+// to >= CoPurchaseMinSharedSellers distinct sellers that self directly trusts (and never slashed any of
+// self's trusted sellers) earns bounded observer weight (<= MaxCoPurchaseObserverBP) for 6D aggregation,
+// while NEVER gaining seller EigenTrustBP itself.
+func computeCoPurchaseObserverWeights(
+	selfRoot string,
+	edges []preparedEdge,
+	idx map[string]int,
+	rawPos []map[int]int64,
+	slashedPairs map[[2]int]bool,
+) map[string]int64 {
+	selfIdx, ok := idx[selfRoot]
+	if !ok || len(rawPos[selfIdx]) < CoPurchaseMinSharedSellers {
+		return nil
+	}
+	selfTrustedSellers := make(map[int]bool, len(rawPos[selfIdx]))
+	for j, w := range rawPos[selfIdx] {
+		if j != selfIdx && w > 0 && !slashedPairs[[2]int{selfIdx, j}] {
+			selfTrustedSellers[j] = true
+		}
+	}
+	if len(selfTrustedSellers) < CoPurchaseMinSharedSellers {
+		return nil
+	}
+	sharedByBuyer := make(map[string]map[int]bool)
+	disqualified := make(map[string]bool)
+	for _, ed := range edges {
+		if ed.issuerRoot == selfRoot {
+			continue
+		}
+		sIdx, exists := idx[ed.subjectRoot]
+		if !exists || !selfTrustedSellers[sIdx] {
+			continue
+		}
+		if ed.isSlash {
+			disqualified[ed.issuerRoot] = true
+			continue
+		}
+		if ed.att.SettledSats < CoPurchaseMinSats || ed.att.Scores.CompositeBP < DefaultMinCompositeBP || ed.att.Scores.DispBP < DefaultMinDisputeBP {
+			continue
+		}
+		bIdx := idx[ed.issuerRoot]
+		if slashedPairs[[2]int{bIdx, sIdx}] {
+			disqualified[ed.issuerRoot] = true
+			continue
+		}
+		m := sharedByBuyer[ed.issuerRoot]
+		if m == nil {
+			m = make(map[int]bool, 4)
+			sharedByBuyer[ed.issuerRoot] = m
+		}
+		m[sIdx] = true
+	}
+	out := make(map[string]int64)
+	for buyer, shared := range sharedByBuyer {
+		if disqualified[buyer] || len(shared) < CoPurchaseMinSharedSellers {
+			continue
+		}
+		w := min(MaxCoPurchaseObserverBP, int64(len(shared)-1)*CoPurchaseStepBP)
+		if w > 0 {
+			out[buyer] = w
+		}
+	}
+	return out
+}
+
 type vectorAccum struct {
 	accNum, consNum, dispNum, predNum, collabNum, provNum int64
 	weightSum                                             int64
@@ -499,16 +632,19 @@ type vectorAccum struct {
 	settledVolumeSats                                     uint64
 	uniqueIssuers                                         map[string]struct{}
 	latestTS                                              int64
+	directSlashed                                         bool
+	highTrustFaultSlashed                                 bool
 }
 
 type eigenTrustAggregator struct {
-	selfRoot    string
-	targetOnt   string
-	subjectRole string
-	pinnedPeers map[string]bool
-	lineage     *LineageGraph
-	idx         map[string]int
-	eigenBP     []int64
+	selfRoot     string
+	targetOnt    string
+	subjectRole  string
+	pinnedPeers  map[string]bool
+	lineage      *LineageGraph
+	idx          map[string]int
+	eigenBP      []int64
+	coPurchaseBP map[string]int64
 }
 
 func (e *eigenTrustAggregator) aggregate(edges []preparedEdge) map[string]Vector6D {
@@ -525,6 +661,13 @@ func (e *eigenTrustAggregator) aggregate(edges []preparedEdge) map[string]Vector
 		issuerWeight := e.resolveIssuerWeight(ed.issuerRoot, ac)
 		if issuerWeight <= 0 {
 			continue
+		}
+		if ed.isSlash {
+			if ed.issuerRoot == e.selfRoot {
+				ac.directSlashed = true
+			} else if ed.att.EvidenceKind == EvidenceUnilateralFault && issuerWeight >= 5000 {
+				ac.highTrustFaultSlashed = true
+			}
 		}
 		w := (issuerWeight * ed.decayBP) / MaxBP
 		if ed.isSlash && ed.issuerRoot == e.selfRoot {
@@ -558,10 +701,14 @@ func (e *eigenTrustAggregator) resolveIssuerWeight(issuerRoot string, ac *vector
 		ac.directDeals++
 		return MaxBP
 	}
+	var w int64
 	if iIdx, ok := e.idx[issuerRoot]; ok {
-		return e.eigenBP[iIdx]
+		w = e.eigenBP[iIdx]
 	}
-	return 0
+	if cpW := e.coPurchaseBP[issuerRoot]; cpW > w {
+		w = cpW
+	}
+	return w
 }
 
 func shrinkUpsideBP(num, weightSum int64) int64 {
@@ -601,6 +748,11 @@ func (e *eigenTrustAggregator) finalizeVectors(bySubjectRoot map[string]*vectorA
 			base.PredBP = shrinkUpsideBP(ac.predNum, ac.weightSum)
 			base.CollabBP = shrinkUpsideBP(ac.collabNum, ac.weightSum)
 			base.ProvBP = shrinkUpsideBP(ac.provNum, ac.weightSum)
+			if ac.directSlashed || ac.highTrustFaultSlashed {
+				// Exit-scam / baited-trust ceiling: prior clean deals cannot wash away a direct or
+				// high-trust verified fault above DefaultSlashDisputeBP (4000).
+				base.DispBP = min(base.DispBP, 2500)
+			}
 			base.CompositeBP = ComputeComposite6D(base.AccBP, base.ConsBP, base.DispBP, base.PredBP, base.CollabBP, base.ProvBP)
 		}
 		members := []string{subRoot}

@@ -178,8 +178,8 @@ func (f offerRankFilter) evalOffer(o bstack.OfferAd) (offerCand, bool, bool) {
 		}
 		tier, allowed, _ := f.trustEval.EvaluateSellerAccess(pubLower, o.PriceSats, hasBondOrZK, reputation.DefaultMaxSandboxDealSats)
 		trustTier = tier
-		// On Mainnet when operator policy is active (not bypassed), strictly enforce the Mangle Sandbox ceiling!
-		if f.want.Net == "main" && f.pol != nil && !o.IsHub && !allowed {
+		// On live networks (Mainnet & Testnet) when operator policy is active (not bypassed), strictly enforce the Mangle Sandbox ceiling!
+		if (f.want.Net == "main" || f.want.Net == "testnet") && f.pol != nil && !o.IsHub && !allowed {
 			return offerCand{}, false, false
 		}
 	}
@@ -266,26 +266,6 @@ func scoreCandidateOffer(c offerCand, sc offerScoreContext) int64 {
 	}
 	score += scoreOfferGrade(c.grade, o.FeedURL, hasActiveBond, feedPenalized)
 	return score
-}
-
-// ScoreOfferSellerStats computes a Day-1 cold-start quality adjustment (in basis points)
-// from ls_nektar non-self verified buyer receipts so honest sellers with repeat buyers outrank
-// 1-sat zero-history spam OfferAds even when a new buyer's personal EigenTrustBP is 0.
-func ScoreOfferSellerStats(stats bstack.SellerQualityStats) int64 {
-	if stats.VerifiedSlashes > stats.VerifiedSales {
-		return -2500
-	}
-	var bonus int64
-	if stats.UniqueBuyers >= 2 {
-		bonus += min(int64(stats.UniqueBuyers)*300, 900)
-	}
-	if stats.RepeatBuyers >= 1 {
-		bonus += min(int64(stats.RepeatBuyers)*450, 900)
-	}
-	if stats.VerifiedSlashes > 0 {
-		bonus -= int64(stats.VerifiedSlashes) * 600
-	}
-	return bonus
 }
 
 func scoreOfferPrice(c offerCand, want bstack.WantAd, useUnitPricing bool, rateCeiling uint64) int64 {

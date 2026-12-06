@@ -50,6 +50,8 @@ type ExecuteRequest struct {
 	ExecutorPub       string
 	SellerPubHex      string
 	PaymentTxID       string
+	PaymentVout       uint32
+	PaymentBEEFHex    string
 	PaidSats          uint64
 	PaymentMined      bool
 	TEEScheme         string
@@ -437,6 +439,8 @@ func attachExecutionReceipt(res *ExecuteResult, req ExecuteRequest, decisions []
 		Tier:                req.Manifest.Tier,
 		CedarDecisionHashes: decHashes,
 		PaymentTxID:         strings.ToLower(strings.TrimSpace(req.PaymentTxID)),
+		PaymentVout:         req.PaymentVout,
+		PaymentBEEFHex:      strings.ToLower(strings.TrimSpace(req.PaymentBEEFHex)),
 		PaidSats:            req.PaidSats,
 		PaymentMined:        req.PaymentMined,
 		BuyerPubHex:         strings.ToLower(strings.TrimSpace(req.BuyerPubHex)),

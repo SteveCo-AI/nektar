@@ -237,13 +237,35 @@ func (b *Broker) executePeerQuery402Once(
 		effPaid = wire.PaidSats
 	}
 	b.recordPeerQuerySpend(pol, wd, effPaid, req.OntologyID, targetShard, wire.PaymentTxID) //nolint:contextcheck // external non-ctx dependency
+	// Countersign seller's DealReceipt and emit buyer_rates_seller reputation attestation for paid per_query deals.
+	drTok := wire.DealReceiptToken
+	if effPaid > 0 && wire.DealReceipt != nil && b.engine != nil {
+		dr := *wire.DealReceipt
+		if bErr := SignDealReceiptBuyer(qCtx, b.engine.salePubHex(), b.engine.signSaleDigest, &dr); bErr == nil {
+			if tok, tErr := EncodeDealReceiptToken(dr); tErr == nil {
+				drTok = tok
+			}
+			sellerBase := strings.TrimSuffix(strings.TrimRight(endpoint, "/"), "/v1/market/query")
+			b.spawnTracked(8*time.Second, func(cCtx context.Context) {
+				b.engine.DeliverBuyerCountersig(cCtx, dr, sellerBase)
+			})
+			scores := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
+				SellerPub:         sellerPub,
+				OntologyID:        req.OntologyID,
+				SPVVerified:       spvCount > 0 || len(verifiedItems) > 0,
+				MPEVerified:       len(verifiedItems) > 0,
+				HasPinnedOntology: req.OntologyID != "",
+			})
+			_, _ = b.engine.EmitPostDealAttestation(qCtx, reputation.RoleBuyerRatesSeller, dr, req.OntologyID, scores, req.Domains)
+		}
+	}
 	return &PeerQueryResult{
 		SellerPub:        sellerPub,
 		Shard:            shard,
 		TargetShard:      targetShard,
 		PaidSats:         effPaid,
 		PaymentTxID:      wire.PaymentTxID,
-		DealReceiptToken: wire.DealReceiptToken,
+		DealReceiptToken: drTok,
 		Items:            verifiedItems,
 		StoredSeqs:       storedSeqs,
 		SPVVerifiedCount: spvCount,
@@ -423,13 +445,36 @@ func (b *Broker) recordPeerQuerySpend(pol *Policy, wd *autonomy.Watchdog, effPai
 	}
 }
 
-func (b *Broker) collectFallbackQueryCandidates(req FallbackRecallRequest, pol *Policy, wd *autonomy.Watchdog, capSats uint64) []queryCandidate {
+func (b *Broker) collectFallbackQueryCandidates(ctx context.Context, req FallbackRecallRequest, pol *Policy, wd *autonomy.Watchdog, capSats uint64) []queryCandidate {
 	selfPub := strings.ToLower(b.PubHex())
 	wantOnt := strings.ToLower(strings.TrimSpace(req.OntologyID))
 	wantMinGrade := nmu.NormalizeGrade(req.MinGrade)
 	wantDomSet := buildFallbackDomainSet(req)
+	peers := b.disc.Peers()
+	peerPubs := make([]string, 0, len(peers))
+	for _, p := range peers {
+		if pub := strings.ToLower(strings.TrimSpace(p.Pub)); pub != "" && pub != selfPub {
+			peerPubs = append(peerPubs, pub)
+		}
+	}
+	if len(peerPubs) > 0 {
+		b.SyncAttestationsForSubjects(ctx, nil, peerPubs)
+	}
+	var tEval *reputation.TrustEvaluation
+	var sellerVecs map[string]reputation.Vector6D
+	if b.mem != nil && b.mem.DB() != nil {
+		netName := activeMarketNet(b.mem.Chain())
+		var contradictions []reputation.ContradictionRecord
+		if b.engine != nil {
+			contradictions = b.engine.loadPersistedContradictions()
+		}
+		tEval, sellerVecs, _ = EvaluateTrustForNetOntology(
+			b.mem.DB(), netName, b.PubHex(), reputation.NormalizeOntologyID(wantOnt),
+			pol, nil, contradictions,
+		)
+	}
 	var cands []queryCandidate
-	for _, p := range b.disc.Peers() {
+	for _, p := range peers {
 		pub := strings.ToLower(strings.TrimSpace(p.Pub))
 		if pub == "" || pub == selfPub || pol.IsBlockedSeller(pub) {
 			continue
@@ -437,12 +482,22 @@ func (b *Broker) collectFallbackQueryCandidates(req FallbackRecallRequest, pol *
 		if wd != nil && wd.AllowPeerQuery(pub) != nil {
 			continue
 		}
+		if tEval != nil && tEval.SybilOrSlashed[pub] {
+			continue
+		}
 		preferred := pol.IsPreferredSeller(pub)
 		var repScore float64
-		if b.mem.DB() != nil {
-			if rec, err := b.mem.DB().GetReputation6D(pub, reputation.NormalizeOntologyID(wantOnt)); err == nil {
-				repScore = float64(rec.CompositeBP)
+		if sellerVecs != nil {
+			if v, ok := sellerVecs[pub]; ok {
+				if v.EigenTrustBP > 0 {
+					repScore = float64((v.CompositeBP * v.EigenTrustBP) / reputation.MaxBP)
+				} else if v.DirectDeals > 0 {
+					repScore = float64(v.CompositeBP)
+				}
 			}
+		}
+		if tEval != nil && tEval.TrustedSellers[pub] {
+			repScore += 2000
 		}
 		cands = appendPeerQueryCandidates(cands, p, fallbackPeerFilter{
 			pub: pub, repScore: repScore, preferred: preferred, capSats: capSats,
@@ -550,7 +605,7 @@ func (b *Broker) QueryFallbackOnRecallMiss(ctx context.Context, req FallbackReca
 		return nil, nil
 	}
 
-	cands := b.collectFallbackQueryCandidates(req, pol, wd, capSats) //nolint:contextcheck // external non-ctx dependency
+	cands := b.collectFallbackQueryCandidates(ctx, req, pol, wd, capSats)
 	if len(cands) == 0 {
 		return nil, nil
 	}

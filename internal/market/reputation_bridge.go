@@ -122,7 +122,10 @@ func verifyBoxReceiptEvidence(ctx context.Context, token string, port *chain.Por
 		return nil, errors.New("box execution receipt missing paid on-chain settlement")
 	}
 	buyerPub := strings.ToLower(strings.TrimSpace(rec.BuyerPubHex))
-	sellerPub := strings.ToLower(strings.TrimSpace(rec.AuthorOrExecutorPub()))
+	sellerPub := strings.ToLower(strings.TrimSpace(rec.SellerPubHex))
+	if sellerPub == "" {
+		sellerPub = strings.ToLower(strings.TrimSpace(rec.AuthorOrExecutorPub()))
+	}
 	if buyerPub == "" || sellerPub == "" || buyerPub == sellerPub {
 		return nil, errors.New("box execution receipt missing distinct buyerPubHex and sellerPubHex")
 	}
@@ -234,6 +237,24 @@ func verifySellerCommitmentBytes(fb *reputation.UnilateralFaultBundle) error {
 			return errors.New("fault bundle paid sats below KeyedSaleOffer price")
 		}
 		return contracts.VerifySaleOffer(&saleOff, fb.BuyerPub, strings.TrimSpace(fb.SellerCommitSig))
+	}
+	var man sandbox.SkillManifest
+	if json.Unmarshal(fb.SellerCommitment, &man) == nil && man.Name != "" && man.AuthorPubHex != "" {
+		man.Normalize()
+		if man.SignatureDERHex == "" && strings.TrimSpace(fb.SellerCommitSig) != "" {
+			man.SignatureDERHex = strings.TrimSpace(fb.SellerCommitSig)
+		}
+		manSeller := strings.ToLower(strings.TrimSpace(man.SellerPubHex))
+		if manSeller == "" {
+			manSeller = strings.ToLower(strings.TrimSpace(man.AuthorPubHex))
+		}
+		if !strings.EqualFold(manSeller, fb.SellerPub) {
+			return errors.New("fault bundle SkillManifest sellerPub mismatch")
+		}
+		if fb.PriceSats < man.CallPriceSats {
+			return errors.New("fault bundle paid sats below SkillManifest callPriceSats")
+		}
+		return sandbox.VerifyManifestSignatureOnly(man)
 	}
 	return errors.New("fault bundle carries unrecognized sellerCommitment format")
 }
@@ -403,10 +424,10 @@ func RecomputeReputationForNetOntology(
 		rowsToAttestations(buyerRows), nil, lineage, nil, now, reputation.DefaultHalfLifeSeconds,
 	)
 
-	batch := make([]store.Reputation6DRow, 0, len(sellerVecs)+len(buyerVecs))
-	appendBatch := func(vecs map[string]reputation.Vector6D, sRole string) {
+	buildBatch := func(vecs map[string]reputation.Vector6D, sRole string) []store.Reputation6DRow {
+		out := make([]store.Reputation6DRow, 0, len(vecs))
 		for _, v := range vecs {
-			batch = append(batch, store.Reputation6DRow{
+			out = append(out, store.Reputation6DRow{
 				Net:                  normNet,
 				SubjectPub:           v.SubjectPub,
 				OntologyID:           ont,
@@ -426,10 +447,12 @@ func RecomputeReputationForNetOntology(
 				UpdatedAt:            now,
 			})
 		}
+		return out
 	}
-	appendBatch(sellerVecs, store.RepSubjectSeller)
-	appendBatch(buyerVecs, store.RepSubjectBuyer)
-	if err := db.UpsertReputation6DBatch(batch); err != nil {
+	if err := db.ReplaceReputation6DForScope(normNet, ont, store.RepSubjectSeller, buildBatch(sellerVecs, store.RepSubjectSeller)); err != nil {
+		return nil, err
+	}
+	if err := db.ReplaceReputation6DForScope(normNet, ont, store.RepSubjectBuyer, buildBatch(buyerVecs, store.RepSubjectBuyer)); err != nil {
 		return nil, err
 	}
 	return sellerVecs, nil
@@ -628,8 +651,29 @@ func EvaluateTrustForOntology(
 	bonds []reputation.PeerBondInfo,
 	contradictions []reputation.ContradictionRecord,
 ) (*reputation.TrustEvaluation, map[string]reputation.Vector6D, error) {
+	normNet := ""
+	if db != nil {
+		normNet = detectActiveStoreNet(db)
+	}
+	return EvaluateTrustForNetOntology(db, normNet, selfPub, ontologyID, pol, bonds, contradictions)
+}
+
+// EvaluateTrustForNetOntology evaluates Mangle trust explicitly scoped to `net` (avoiding empty-DB network guessing).
+func EvaluateTrustForNetOntology(
+	db *store.DB,
+	net string,
+	selfPub string,
+	ontologyID string,
+	pol *Policy,
+	bonds []reputation.PeerBondInfo,
+	contradictions []reputation.ContradictionRecord,
+) (*reputation.TrustEvaluation, map[string]reputation.Vector6D, error) {
 	ont := reputation.NormalizeOntologyID(ontologyID)
 	preferred, blocked, pinnedMap := pol.SellerLists()
+	normNet := core.NormalizeNetwork(net)
+	if normNet == "" && db != nil {
+		normNet = detectActiveStoreNet(db)
+	}
 
 	canCache := db != nil && len(bonds) == 0 && len(contradictions) == 0
 	var cacheKey string
@@ -641,7 +685,7 @@ func EvaluateTrustForOntology(
 		bSorted := append([]string(nil), blocked...)
 		sort.Strings(pSorted)
 		sort.Strings(bSorted)
-		cacheKey = strings.Join([]string{selfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ",")}, "|")
+		cacheKey = strings.Join([]string{normNet, selfPub, ont, strings.Join(pSorted, ","), strings.Join(bSorted, ",")}, "|")
 		if rawHit, ok := db.GetCachedTrust(cacheKey, nowMs); ok {
 			if hit, valid := rawHit.(cachedTrustEvalEntry); valid && hit.eval != nil {
 				vecsCopy := make(map[string]reputation.Vector6D, len(hit.vecs))
@@ -654,7 +698,6 @@ func EvaluateTrustForOntology(
 	sellerVecs := make(map[string]reputation.Vector6D)
 	var allRoleVecs []reputation.Vector6D
 	if db != nil {
-		normNet := detectActiveStoreNet(db)
 		sRows, err := db.ListReputation6DForRole(normNet, ont, store.RepSubjectSeller, 500)
 		if err == nil && len(sRows) == 0 {
 			var rErr error
@@ -692,6 +735,84 @@ func EvaluateTrustForOntology(
 		db.SetCachedTrust(cacheKey, cachedTrustEvalEntry{eval: eval, vecs: vecsSnap}, curEpoch, nowMs+10_000)
 	}
 	return eval, sellerVecs, nil
+}
+
+// LoadPersistedContradictions exposes persisted contradiction records for server trust evaluation endpoints.
+func (e *Engine) LoadPersistedContradictions() []reputation.ContradictionRecord {
+	if e == nil {
+		return nil
+	}
+	return e.loadPersistedContradictions()
+}
+
+// SyncAttestationsForSubjects queries `ls_nektar` on active Hubs for all attestations targeting the
+// candidate subject pubkeys (bounded 2s budget, deduped), verifies & persists them locally, and
+// synchronously flushes EigenTrust recomputation so fresh/pure-buyer nodes never rank blind.
+func (b *Broker) SyncAttestationsForSubjects(ctx context.Context, hosts []string, subjectPubs []string) int {
+	if b == nil || b.mem == nil || b.mem.DB() == nil || b.httpClient == nil || len(subjectPubs) == 0 {
+		return 0
+	}
+	if len(hosts) == 0 && b.disc != nil {
+		hosts = b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	}
+	if len(hosts) == 0 {
+		return 0
+	}
+	unique := make([]string, 0, len(subjectPubs))
+	seen := make(map[string]bool, len(subjectPubs))
+	for _, p := range subjectPubs {
+		norm := strings.ToLower(strings.TrimSpace(p))
+		if len(norm) == 66 && !seen[norm] {
+			seen[norm] = true
+			unique = append(unique, norm)
+			if len(unique) >= 16 {
+				break
+			}
+		}
+	}
+	if len(unique) == 0 {
+		return 0
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	nowMs := time.Now().UnixMilli()
+	maxExpMs := nowMs + bstack.MaxLifetime.Milliseconds() + 60_000
+	myNet := b.mem.Chain().Network()
+
+	ingested := 0
+	for _, sub := range unique {
+		if syncCtx.Err() != nil {
+			break
+		}
+		q := bstack.MarketQuery{
+			Kind:       bstack.KindAttestation,
+			SubjectPub: sub,
+			Limit:      64,
+		}
+		for _, host := range hosts {
+			if syncCtx.Err() != nil {
+				break
+			}
+			payloads, err := b.lookupMarketPayloadsOnHost(syncCtx, host, q)
+			if err != nil {
+				continue
+			}
+			for _, mp := range payloads {
+				if mp.Kind != bstack.KindAttestation {
+					continue
+				}
+				b.dispatchVerifiedAttestation(mp.Body, myNet, nowMs, maxExpMs)
+				ingested++
+			}
+			if len(payloads) > 0 {
+				break
+			}
+		}
+	}
+	if ingested > 0 {
+		b.flushDirtyReputation()
+	}
+	return ingested
 }
 
 func rep6DRowToVector(r store.Reputation6DRow) reputation.Vector6D {
@@ -746,6 +867,11 @@ func (b *Broker) PublishAttestation(ctx context.Context, att reputation.Attestat
 		Token:           tok,
 		CompositeBP:     att.Scores.CompositeBP,
 		Exp:             time.Now().Add(bstack.MaxLifetime).UnixMilli(),
+	}
+	if att.Role == reputation.RoleSellerRatesBuyer && b.mem != nil && b.mem.DB() != nil && att.DealID != "" {
+		if cpRow, cpErr := b.mem.DB().GetUnilateralCounterProof(ad.Net, att.DealID); cpErr == nil && cpRow != nil && cpRow.ProofToken != "" { //nolint:contextcheck // store.DB has no ctx
+			ad.CounterProofToken = cpRow.ProofToken
+		}
 	}
 	sig, err := bstack.SignArtifactWithSigner(b.engine.signer, ad)
 	if err != nil {
@@ -911,7 +1037,8 @@ func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, err
 		}
 		return rec, nil
 	}
-	// Prefer deals whose purchased fragments were actually recalled in this agent session.
+	// Strictly attribute outcomes only to deals whose purchased fragments were actually recalled in
+	// this agent session (never falling back to arbitrary unrelated historical deals on Bash hooks).
 	if consumed, err := e.mem.DB().ListSessionConsumedDeals(16); err == nil {
 		for _, item := range consumed {
 			if rec, gErr := e.mem.DB().GetDeal(item.DealID); gErr == nil && rec.Role == "buyer" && rec.Status == "settled" {
@@ -919,16 +1046,7 @@ func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, err
 			}
 		}
 	}
-	deals, err := e.mem.DB().ListDeals(50)
-	if err != nil {
-		return store.DealRecord{}, err
-	}
-	for _, d := range deals {
-		if d.Role == "buyer" && d.Status == "settled" {
-			return d, nil
-		}
-	}
-	return store.DealRecord{}, errors.New("market: no settled buyer deal found to attribute task outcome")
+	return store.DealRecord{}, errors.New("market: no session-recalled settled buyer deal found to attribute task outcome (pass explicit dealId to rate a specific deal)")
 }
 
 // RecordTaskOutcomeAndReRate applies a downstream task pass/fail signal (`nektar hook outcome`) to

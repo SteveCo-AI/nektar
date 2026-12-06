@@ -189,151 +189,7 @@ func (e *Engine) EmitUnilateralFaultAttestation(
 	faultKind string,
 	faultDetail string,
 ) (string, error) {
-	if e == nil || e.mem == nil || e.mem.DB() == nil {
-		return "", errors.New("market: memory db unavailable")
-	}
-	rec, err := e.mem.DB().GetDeal(strings.TrimSpace(dealID)) //nolint:contextcheck // external non-ctx dependency
-	if err != nil {
-		return "", err
-	}
-	if rec.PaymentTxID == "" || len(rec.PaymentBEEF) == 0 || rec.PriceSats == 0 || len(rec.ChosenOfferJSON) == 0 {
-		return "", errors.New("market: unilateral fault requires SPV paymentBeef and signed seller offer")
-	}
-	var chosen bstack.OfferAd
-	if err := json.Unmarshal(rec.ChosenOfferJSON, &chosen); err != nil || chosen.OfferID == "" || chosen.Pub == "" {
-		return "", errors.New("market: chosen offer missing for unilateral fault proof")
-	}
-	// ChosenOfferSig may be persisted in MatchAudit or KV; if OfferAd signature isn't stored separately,
-	// persist local slashing vector and publish onto overlay whenever SellerCommitSig is available.
-	offerSig, _, _ := e.mem.DB().GetKV("offer_sig:" + chosen.OfferID) //nolint:contextcheck // KV has no ctx
-	netName := activeMarketNet(e.mem.Chain())
-	buyerPub := strings.ToLower(strings.TrimSpace(e.salePubHex()))
-	sellerPub := strings.ToLower(strings.TrimSpace(chosen.Pub))
-	if buyerPub == "" || sellerPub == "" || buyerPub == sellerPub {
-		return "", errors.New("market: invalid unilateral fault parties")
-	}
-
-	ont := reputation.NormalizeOntologyID(chosen.OntologyID)
-	var want bstack.WantAd
-	if len(rec.WantJSON) > 0 {
-		_ = json.Unmarshal(rec.WantJSON, &want)
-		if ont == reputation.GlobalOntologyID && want.OntologyID != "" {
-			ont = reputation.NormalizeOntologyID(want.OntologyID)
-		}
-	}
-
-	fb := reputation.UnilateralFaultBundle{
-		Version:          1,
-		Net:              netName,
-		FaultKind:        faultKind,
-		DealID:           rec.DealID,
-		OfferID:          chosen.OfferID,
-		BuyerPub:         buyerPub,
-		SellerPub:        sellerPub,
-		OntologyID:       ont,
-		PriceSats:        rec.PriceSats,
-		PaymentTxID:      rec.PaymentTxID,
-		PaymentVout:      rec.PaymentOutputIndex,
-		PaymentBEEF:      rec.PaymentBEEF,
-		SellerCommitment: rec.ChosenOfferJSON,
-		SellerCommitSig:  offerSig,
-		FaultEvidence:    []byte(strings.TrimSpace(faultDetail)),
-		ObservedAt:       time.Now().Unix(),
-	}
-	digestHex, err := reputation.SignUnilateralFault(&fb, func(d []byte) ([]byte, error) {
-		return e.signSaleDigest(ctx, d)
-	})
-	if err != nil {
-		return "", err
-	}
-	faultTok, err := reputation.EncodeUnilateralFaultToken(fb)
-	if err != nil {
-		return "", err
-	}
-
-	scores := reputation.EvaluateUnilateralFault(sellerPub, ont, faultKind)
-	att := reputation.Attestation{
-		Version:          reputation.AttestationVersion,
-		Net:              netName,
-		Seq:              1,
-		EvidenceKind:     reputation.EvidenceUnilateralFault,
-		Role:             reputation.RoleBuyerUnilateralFault,
-		IssuerPub:        buyerPub,
-		SubjectPub:       sellerPub,
-		OntologyID:       ont,
-		DealID:           rec.DealID,
-		DealReceiptHash:  digestHex,
-		DealReceiptToken: faultTok,
-		SettledSats:      rec.PriceSats,
-		Scores:           scores,
-		AdvisoryNote:     reputation.AdvisoryReputationNote,
-		Timestamp:        fb.ObservedAt,
-	}
-	if err := reputation.SignAttestation(&att, buyerPub, func(d []byte) ([]byte, error) {
-		return e.signSaleDigest(ctx, d)
-	}); err != nil {
-		return "", err
-	}
-	if blogsSeq, aErr := CommitAttestationAudit(ctx, e.mem, AttestationAuditEntry{
-		Net:             netName,
-		AttestHash:      att.AttestHash,
-		Seq:             1,
-		EvidenceKind:    att.EvidenceKind,
-		Role:            att.Role,
-		IssuerPub:       buyerPub,
-		SubjectPub:      sellerPub,
-		OntologyID:      ont,
-		DealID:          rec.DealID,
-		DealReceiptHash: digestHex,
-		SettledSats:     rec.PriceSats,
-		CompositeBP:     scores.CompositeBP,
-		DispBP:          scores.DispBP,
-		Timestamp:       att.Timestamp,
-	}); aErr == nil && blogsSeq > 0 {
-		att.BlogsSeq = blogsSeq
-		_ = reputation.SignAttestation(&att, buyerPub, func(d []byte) ([]byte, error) {
-			return e.signSaleDigest(ctx, d)
-		})
-	}
-
-	binding := &reputation.DealReceiptBinding{
-		Net:          netName,
-		EvidenceKind: reputation.EvidenceUnilateralFault,
-		DealID:       rec.DealID,
-		ReceiptHash:  digestHex,
-		BuyerPub:     buyerPub,
-		SellerPub:    sellerPub,
-		OntologyID:   ont,
-		PaymentTxID:  rec.PaymentTxID,
-		PaymentVout:  rec.PaymentOutputIndex,
-		PriceSats:    rec.PriceSats,
-		SettledAt:    fb.ObservedAt,
-	}
-	var pinned map[string]bool
-	if e.policy != nil {
-		pinned = e.policy.PreferredSellersMap()
-	}
-	if err := RecordAndRecomputeAttestation(e.mem.DB(), buyerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
-		return "", err
-	}
-	tok, err := reputation.EncodeAttestationToken(att)
-	if err != nil {
-		return "", err
-	}
-	if offerSig != "" {
-		if br := e.getBroker(); br != nil {
-			doms := chosen.Domains
-			if len(doms) == 0 {
-				doms = want.Domains
-			}
-			br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
-				if pErr := br.PublishAttestation(pCtx, att, doms); pErr != nil {
-					log.Printf("market: publish unilateral fault attestation %s: %v", att.AttestHash, pErr)
-				}
-			})
-		}
-	}
-	return tok, nil
+	return e.EmitAndBroadcastUnilateralFault(ctx, dealID, faultKind, []byte(strings.TrimSpace(faultDetail)))
 }
 
 // EmitPostBoxAttestation evaluates and persists (and broadcasts when BuyerPubHex is bound) a
@@ -356,7 +212,10 @@ func (e *Engine) EmitPostBoxAttestation(
 		return "", nil
 	}
 	buyerPub := strings.ToLower(strings.TrimSpace(e.salePubHex()))
-	sellerPub := strings.ToLower(strings.TrimSpace(rec.AuthorOrExecutorPub()))
+	sellerPub := strings.ToLower(strings.TrimSpace(rec.SellerPubHex))
+	if sellerPub == "" {
+		sellerPub = strings.ToLower(strings.TrimSpace(rec.AuthorOrExecutorPub()))
+	}
 	if evalIn.SellerPub != "" {
 		sellerPub = strings.ToLower(strings.TrimSpace(evalIn.SellerPub))
 	}
@@ -395,7 +254,7 @@ func (e *Engine) EmitPostBoxAttestation(
 	}); err != nil {
 		return "", err
 	}
-	_, _ = CommitAttestationAudit(ctx, e.mem, AttestationAuditEntry{
+	if blogsSeq, aErr := CommitAttestationAudit(ctx, e.mem, AttestationAuditEntry{
 		Net:             netName,
 		AttestHash:      att.AttestHash,
 		Seq:             1,
@@ -410,7 +269,12 @@ func (e *Engine) EmitPostBoxAttestation(
 		CompositeBP:     scores.CompositeBP,
 		DispBP:          scores.DispBP,
 		Timestamp:       att.Timestamp,
-	})
+	}); aErr == nil && blogsSeq > 0 {
+		att.BlogsSeq = blogsSeq
+		_ = reputation.SignAttestation(&att, buyerPub, func(d []byte) ([]byte, error) {
+			return e.signSaleDigest(ctx, d)
+		})
+	}
 	binding := &reputation.DealReceiptBinding{
 		Net:          netName,
 		EvidenceKind: reputation.EvidenceBilateralBox,
@@ -435,7 +299,7 @@ func (e *Engine) EmitPostBoxAttestation(
 	if err != nil {
 		return "", err
 	}
-	if strings.EqualFold(rec.BuyerPubHex, buyerPub) {
+	if strings.EqualFold(rec.BuyerPubHex, buyerPub) && (rec.TEEScheme == "" || rec.PayeePubHex != "") {
 		if br := e.getBroker(); br != nil {
 			br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 				_ = br.PublishAttestation(pCtx, att, domains)

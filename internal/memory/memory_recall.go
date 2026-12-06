@@ -805,18 +805,29 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 }
 
 func (s *Service) recordConsumedDealFromFragment(rec store.FragmentRecord) {
-	if s == nil || s.db == nil || len(rec.Provenance) == 0 {
-		return
-	}
-	prov, err := core.ParseProvenance(rec.Provenance)
-	if err != nil {
+	if s == nil || s.db == nil {
 		return
 	}
 	dealID := ""
-	if strings.HasPrefix(prov.Source, "market:") {
-		dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "market:"))
-	} else if strings.HasPrefix(prov.Source, "deal:") {
-		dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "deal:"))
+	sellerPub := ""
+	if len(rec.Provenance) > 0 {
+		if prov, err := core.ParseProvenance(rec.Provenance); err == nil {
+			sellerPub = prov.SignerPub
+			if strings.HasPrefix(prov.Source, "market:") {
+				dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "market:"))
+			} else if strings.HasPrefix(prov.Source, "deal:") {
+				dealID = strings.TrimSpace(strings.TrimPrefix(prov.Source, "deal:"))
+			}
+		}
+	}
+	fragKey := fmt.Sprintf("%s:%d", rec.Shard, rec.Seq)
+	if dealID == "" {
+		if kvDeal, ok, _ := s.db.GetKV("frag_deal:" + fragKey); ok && strings.TrimSpace(kvDeal) != "" {
+			dealID = strings.TrimSpace(kvDeal)
+		}
+	}
+	if kvSeller, ok, _ := s.db.GetKV("frag_seller:" + fragKey); ok && strings.TrimSpace(kvSeller) != "" {
+		sellerPub = strings.TrimSpace(kvSeller)
 	}
 	if dealID == "" {
 		return
@@ -825,7 +836,7 @@ func (s *Service) recordConsumedDealFromFragment(rec store.FragmentRecord) {
 		DealID:    dealID,
 		Shard:     rec.Shard,
 		Seq:       rec.Seq,
-		SellerPub: prov.SignerPub,
+		SellerPub: sellerPub,
 	}); recErr != nil {
 		slog.Debug("memory: record session consumed deal failed", "deal", dealID, "err", recErr)
 	}

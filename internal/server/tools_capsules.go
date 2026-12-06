@@ -61,9 +61,6 @@ type SellCapsuleInput struct {
 	Desc        string   `json:"desc,omitempty" jsonschema:"Alias for description"`
 	OntologyID  string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
 	ExportPath  string   `json:"exportPath,omitempty" jsonschema:"Optional local file path to export a shareable .nkt Capsule"`
-	BountyID    string   `json:"bountyId,omitempty" jsonschema:"Optional StandingOrder wantId to fulfill directly"`
-	HubURL      string   `json:"hubUrl,omitempty" jsonschema:"Optional explicit Hub origin URL"`
-	Seq         int64    `json:"seq,omitempty" jsonschema:"Optional specific fragment sequence number"`
 }
 
 // ImportCapsuleInput drives the 1-call `importCapsule` verb across MCP, REST, A2A, and CLI (`nektar import`).

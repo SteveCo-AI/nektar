@@ -20,15 +20,17 @@ import (
 
 // SwitchNetworkInput configures an atomic 1-toggle profile switch (`POST /v1/network/switch` or MCP `_app_switch_network`).
 type SwitchNetworkInput struct {
-	Network string `json:"network"`
-	Confirm string `json:"confirm,omitempty"`
-	Start   *bool  `json:"start,omitempty"` // default true outside isolated tests: spawn target daemon & re-dock
+	Network    string `json:"network"`
+	Confirm    string `json:"confirm,omitempty"`
+	Start      *bool  `json:"start,omitempty"` // default true outside isolated tests: spawn target daemon & re-dock
+	UICapToken string `json:"uiCapToken,omitempty"`
 }
 
 // UpdateSpendGuardInput updates live SpendGuard caps (`POST /v1/wallet/spendguard` or MCP `_app_update_spendguard`).
 type UpdateSpendGuardInput struct {
 	MaxPerDaySats   uint64 `json:"maxPerDaySats"`
 	MaxFeePerTxSats uint64 `json:"maxFeePerTxSats"`
+	UICapToken      string `json:"uiCapToken,omitempty"`
 }
 
 // FeedbackContradictsInput records a 1-click user contradiction edge (`RefinementContradicts`) via MCP `_app_contradict`.
@@ -176,6 +178,9 @@ func (tb *Toolbox) BuildNetworkProfile(ctx context.Context) map[string]any {
 }
 
 func (tb *Toolbox) ExecSwitchNetwork(ctx context.Context, in SwitchNetworkInput) (map[string]any, error) {
+	if err := tb.verifyUIOrOperatorAuth(ctx, in.UICapToken); err != nil {
+		return nil, err
+	}
 	raw := strings.ToLower(strings.TrimSpace(in.Network))
 	switch raw {
 	case "main", "mainnet":
@@ -286,7 +291,10 @@ func redockOnNetworkSwitch(targetDir, targetURL string) string {
 	return targetURL
 }
 
-func (tb *Toolbox) ExecUpdateSpendGuard(_ context.Context, in UpdateSpendGuardInput) (map[string]any, error) {
+func (tb *Toolbox) ExecUpdateSpendGuard(ctx context.Context, in UpdateSpendGuardInput) (map[string]any, error) {
+	if err := tb.verifyUIOrOperatorAuth(ctx, in.UICapToken); err != nil {
+		return nil, err
+	}
 	if tb.mem == nil || tb.mem.Chain() == nil || tb.mem.Chain().SpendGuard() == nil {
 		return nil, errors.New("spendguard unavailable")
 	}

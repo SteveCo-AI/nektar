@@ -56,24 +56,22 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 		},
 	}
 
-	for _, provURI := range []string{MCPAppProvenanceURI, MCPAppProvenanceLegacyURI} {
-		srv.AddResource(&mcp.Resource{
-			URI:         provURI,
-			Name:        "Nektar Provenance Inspector (MCP App)",
-			Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, Mangle proof tree, PrivateMode ZK badge, visual fragment history SVG + word diff, 1-click supersede/contradict, and arXiv:2506.13246 cryptographic proofs.",
-			MIMEType:    MCPAppMIMEType,
-			Meta:        appResourceMeta,
-		}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			return &mcp.ReadResourceResult{
-				Contents: []*mcp.ResourceContents{{
-					URI:      req.Params.URI,
-					MIMEType: MCPAppMIMEType,
-					Text:     buildMCPAppProvenanceHTML(),
-					Meta:     appResourceMeta,
-				}},
-			}, nil
-		})
-	}
+	srv.AddResource(&mcp.Resource{
+		URI:         MCPAppProvenanceURI,
+		Name:        "Nektar Provenance Inspector (MCP App)",
+		Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, Mangle proof tree, PrivateMode ZK badge, visual fragment history SVG + word diff, 1-click supersede/contradict, and arXiv:2506.13246 cryptographic proofs.",
+		MIMEType:    MCPAppMIMEType,
+		Meta:        appResourceMeta,
+	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		return &mcp.ReadResourceResult{
+			Contents: []*mcp.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: MCPAppMIMEType,
+				Text:     buildMCPAppProvenanceHTML(),
+				Meta:     appResourceMeta,
+			}},
+		}, nil
+	})
 
 	srv.AddResource(&mcp.Resource{
 		URI:         MCPAppWalletSwitchboardURI,
@@ -250,7 +248,7 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 			Messages: []*mcp.PromptMessage{{
 				Role: mcp.Role("user"),
 				Content: &mcp.TextContent{
-					Text: fmt.Sprintf("In Memory %q:\n1. Call memory {action:\"branch\", memory:%q, branch:%q} to create an isolated branch.\n2. Investigate %q and commit structured markdown notes via memory {action:\"commit\", memory:%q, branch:%q, path:\"notes/...\", text:..., message:...}.\n3. Call memory {action:\"diff\", memory:%q, from:\"main\", to:%q} to review exact line changes before proposing a 3-way merge.", memName, memName, br, goal, memName, br, memName, br),
+					Text: fmt.Sprintf("In Memory %q:\n1. Call memory {action:\"branch\", memory:%q, branch:%q} to create an isolated branch.\n2. Investigate %q and commit structured markdown notes via remember {memory:%q, branch:%q, path:\"notes/...\", text:..., commitMessage:...}.\n3. Call memory {action:\"diff\", memory:%q, from:\"main\", to:%q} to review exact line changes before proposing a 3-way merge.", memName, memName, br, goal, memName, br, memName, br),
 				},
 			}},
 		}, nil
@@ -275,7 +273,7 @@ func registerMCPWorkflowPrompts(srv *mcp.Server) {
 			Messages: []*mcp.PromptMessage{{
 				Role: mcp.Role("user"),
 				Content: &mcp.TextContent{
-					Text: fmt.Sprintf("Audit Memory %q:\n1. Call memory {action:\"verify\", memory:%q} to verify strict NektarAnchor UTXO spend lineage (tx_{n-1}:0 -> tx_n:0), Merkle Automaton StateHash Q_n, MMR accumulator, and unified TagLeaf commitments.\n2. Call memory {action:\"log\", memory:%q} to review commit ancestry and any external Market Forks.%s", memName, memName, memName, extra),
+					Text: fmt.Sprintf("Audit Memory %q:\n1. Call verify {action:\"spv\", memory:%q, seq:1} (or verify {action:\"consistency\", memory:%q}) to check strict NektarAnchor UTXO spend lineage and Merkle proofs.\n2. Call memory {action:\"log\", memory:%q} to review commit ancestry and any external Market Forks.%s", memName, memName, memName, memName, extra),
 				},
 			}},
 		}, nil

@@ -71,7 +71,7 @@ func (a *App) withMaxBodyGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		// Long-lived SSE & streaming LLM proxy routes clear any server-level ReadTimeout deadline.
-		if p == "/events" || strings.HasPrefix(p, "/v1/feeds/") || strings.HasPrefix(p, "/v1/proxy/") || p == "/mcp" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		if p == "/events" || strings.HasPrefix(p, "/v1/market/feeds/") || strings.HasPrefix(p, "/v1/proxy/") || p == "/mcp" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
 			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 			if strings.HasPrefix(p, "/v1/proxy/") {
 				next.ServeHTTP(w, r)
@@ -80,7 +80,9 @@ func (a *App) withMaxBodyGuard(next http.Handler) http.Handler {
 		}
 		if r.Body != nil && r.Body != http.NoBody {
 			maxBytes := int64(8 << 20) // 8 MiB default hard HTTP body ceiling
-			if p == "/v1/repos/inspect-capsule" || p == "/v1/repos/import-capsule" || strings.HasPrefix(p, "/chirp/v1/uploads/") {
+			if p == "/v1/capsules/inspect" || p == "/v1/capsules/import" ||
+				p == "/v1/memories/inspect-capsule" || p == "/v1/memories/import" ||
+				strings.HasPrefix(p, "/chirp/v1/uploads/") {
 				maxBytes = 68 << 20 // 68 MiB for 64 MiB .nkt capsule / CHIRP uploads
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)

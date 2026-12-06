@@ -8,8 +8,6 @@ import (
 const (
 	// MCPAppProvenanceURI is the official SEP-1865 MCP App UI resource URI for Nektar Provenance Inspector.
 	MCPAppProvenanceURI = "ui://nektar/provenance-inspector"
-	// MCPAppProvenanceLegacyURI preserves backwards-compatible reads of ui://nektar/provenance.html.
-	MCPAppProvenanceLegacyURI = "ui://nektar/provenance.html"
 	// MCPAppWalletSwitchboardURI is the SEP-1865 MCP App UI resource URI for 1-Toggle Mainnet/Testnet & SpendGuard control.
 	MCPAppWalletSwitchboardURI = "ui://nektar/wallet-switchboard"
 	// MCPAppMarketExplorerURI is the SEP-1865 MCP App UI resource URI for Capsule & WASM Box discovery and 1-click invocation.
@@ -272,10 +270,10 @@ const mcpAppProvenanceJS = `(function(){
       if (rwb){
         rwb.addEventListener('click', function(){
           rwb.disabled = true;
-          callTool('remember', { shard: cur.shard, text: cur.snippet, supersedes: latest.seq, commitMessage: 'rewind to ' + cur.shard + '#' + cur.seq })
+          callTool('remember', { memory: cur.shard, text: cur.snippet, supersedes: latest.seq, commitMessage: 'rewind to ' + cur.shard + '#' + cur.seq })
             .then(function(res){
               box.querySelector('#rw-toast').textContent = 'Rewound → saved ' + cur.shard + '#' + (res && res.seq ? res.seq : 'new');
-              return callTool('lineage', { shard: shard, seq: citedSeq, includeText: true });
+              return callTool('recall', { memory: shard, lineageSeq: citedSeq, includeText: true });
             })
             .then(function(fresh){ if (fresh) renderHistory(box, fresh, shard, citedSeq, idx); })
             .catch(function(err){ rwb.disabled = false; box.querySelector('#rw-toast').textContent = 'Rewind failed: ' + err; });
@@ -409,7 +407,7 @@ const mcpAppProvenanceJS = `(function(){
         box.style.display = 'block';
         box.innerHTML = '<span class="mut">Loading lineage…</span>';
         notifySize();
-        callTool('lineage', { shard: sh, seq: sq, includeText: true })
+        callTool('recall', { memory: sh, lineageSeq: sq, includeText: true })
           .then(function(rep){ renderHistory(box, rep, sh, sq, idx); })
           .catch(function(err){ box.innerHTML = '<span class="mut">Lineage error: ' + esc(err) + '</span>'; notifySize(); });
       });
@@ -427,11 +425,11 @@ const mcpAppProvenanceJS = `(function(){
         var idx = btn.dataset.idx, sh = btn.dataset.shard, sq = parseInt(btn.dataset.seq, 10);
         var ta = document.getElementById('ta-' + idx), toast = document.getElementById('toast-' + idx);
         if (!ta || !ta.value.trim()) return;
-        callTool('remember', { shard: sh, text: ta.value.trim(), supersedes: sq, commitMessage: 'feedback correction for ' + sh + '#' + sq })
+        callTool('remember', { memory: sh, text: ta.value.trim(), supersedes: sq, commitMessage: 'feedback correction for ' + sh + '#' + sq })
           .then(function(res){
             if (toast) toast.textContent = 'Superseded → saved ' + sh + '#' + (res && res.seq ? res.seq : 'new') + '!';
             var box = document.getElementById('hist-' + idx);
-            if (box){ box.style.display = 'block'; return callTool('lineage', { shard: sh, seq: sq, includeText: true }).then(function(rep){ renderHistory(box, rep, sh, sq, idx); }); }
+            if (box){ box.style.display = 'block'; return callTool('recall', { memory: sh, lineageSeq: sq, includeText: true }).then(function(rep){ renderHistory(box, rep, sh, sq, idx); }); }
           })
           .catch(function(err){ if (toast) toast.textContent = 'Supersede failed: ' + err; });
       });
@@ -442,7 +440,7 @@ const mcpAppProvenanceJS = `(function(){
         var idx = btn.dataset.idx, sh = btn.dataset.shard, sq = parseInt(btn.dataset.seq, 10);
         var toast = document.getElementById('toast-' + idx);
         btn.disabled = true;
-        callTool('_app_contradict', { shard: sh, seq: sq, reason: 'Operator flagged ' + sh + '#' + sq + ' as contradicted' })
+        callTool('remember', { memory: sh, contradicts: sq, text: 'Operator flagged ' + sh + '#' + sq + ' as contradicted' })
           .then(function(res){
             if (toast) toast.textContent = 'Recorded RefinementContradicts edge (' + sh + '#' + (res && res.seq ? res.seq : 'new') + ')';
           })

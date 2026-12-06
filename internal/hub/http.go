@@ -247,6 +247,11 @@ func (n *Node) buildHubMetricsPayload() []byte {
 	writeHubPromGauge(&b, "nektar_hub_gasp_lag_seconds", "Seconds elapsed since last clean BRC-88 GASP sync with configured peers.", netLbl, lagSec)
 	writeHubPromCounter(&b, "nektar_hub_gasp_errors_total", "Total failed BRC-88 GASP or Replayer sync rounds.", netLbl, float64(syncErrs))
 	writeHubPromGauge(&b, "nektar_hub_sse_subscribers", "Connected WAN/NAT topic stream SSE subscribers on this Hub.", netLbl, float64(sseSubs))
+	ps := n.PeerPushStats()
+	writeHubPromCounter(&b, "nektar_hub_push_sent_total", "Total admitted carriers pushed asynchronously to sibling Hubs.", netLbl, float64(ps.Sent))
+	writeHubPromCounter(&b, "nektar_hub_push_errors_total", "Total failed sibling Hub push deliveries (repaired by GASP).", netLbl, float64(ps.Errors))
+	writeHubPromCounter(&b, "nektar_hub_push_shed_total", "Total sibling Hub push records shed due to bounded queue saturation.", netLbl, float64(ps.Shed))
+	writeHubPromCounter(&b, "nektar_hub_uptunnel_sent_total", "Total BRC-149 records confirmed over overlay-bridge/uptunnel.", netLbl, float64(ps.UptunnelSent))
 
 	if n.dataDir != "" {
 		if ds, err := core.DiskUsage(n.dataDir); err == nil {
@@ -435,15 +440,19 @@ func (n *Node) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "X-Topics header with 1..15 topics is required"})
 		return
 	}
+	submitCtx := r.Context()
+	if strings.TrimSpace(r.Header.Get(PushHopHeader)) != "" {
+		submitCtx = withPushHop(submitCtx)
+	}
 	var steak overlay.Steak
 	if n.bridgeTrust != nil && n.bridgeTrust.Verify(r, raw) {
-		steak, err = n.SubmitBridgeVerified(r.Context(), raw, topics)
+		steak, err = n.SubmitBridgeVerified(submitCtx, raw, topics)
 	} else {
 		if n.submitLimiter != nil && !n.submitLimiter.AllowRequest(r) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": ErrRateLimited.Error()})
 			return
 		}
-		steak, err = n.Submit(r.Context(), raw, topics)
+		steak, err = n.Submit(submitCtx, raw, topics)
 	}
 	if err != nil {
 		if errors.Is(err, ErrHubTakedown) && n.denyList != nil {

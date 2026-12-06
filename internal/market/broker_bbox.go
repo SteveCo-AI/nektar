@@ -274,41 +274,94 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 	if err != nil {
 		return fmt.Errorf("market: seal native bbox envelope: %w", err)
 	}
-	carrierBEEF, err := b.mintBboxCarrierBEEF(ctx, protoWallet, envCBOR)
-	if err != nil {
-		// If bb\x02 funding tree is unmined or cold, fall back immediately (<300ms) to 0-conf ECIES relay on tm_nektar_<net>_<a..p>!
-		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
-			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
-			return nil
-		}
-		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
-		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
-		return fmt.Errorf("market: mint bbox carrier (queued in durable bbox_outbox): %w", err)
+	return b.deliverSealedBboxEnvelope(ctx, sealedBboxDelivery{
+		Hosts:         in.Hosts,
+		Office:        normOffice,
+		Box:           normBox,
+		Topic:         topic,
+		RecipientPub:  in.RecipientPub,
+		EnvelopeCBOR:  envCBOR,
+		ExpiresUnix:   expires,
+		MintWallet:    protoWallet,
+		RecordMetrics: true,
+		Start:         start,
+	})
+}
+
+type sealedBboxDelivery struct {
+	Hosts             []string
+	Office            string
+	Box               string
+	Topic             string
+	RecipientPub      string
+	EnvelopeCBOR      []byte
+	ExpiresUnix       uint64
+	MintWallet        sdkwallet.Interface
+	UseWalletPostage  bool
+	CheckTopicCarried bool
+	RecordMetrics     bool
+	WakeOnSuccess     bool
+	Start             time.Time
+}
+
+// deliverSealedBboxEnvelope is the single canonical LightBSV `bbox` carrier delivery pipeline
+// shared by market deals, `wallet_remit`, NAT `box_call`, and NAT `box_result`:
+//  1. Prefers stock `tm_bbox_<office>` carriers minted via `bcommon/producer.Trees` (`bb\x02`).
+//  2. Falls back seamlessly (<300ms) to 0-conf ECIES `KindBboxRelay` while a fresh node awaits
+//     its first mined `bb\x02` funding tree or when a Hub disables `tm_bbox`.
+//  3. Persists to the durable SQLite `bbox_outbox` on transient failure.
+func (b *Broker) deliverSealedBboxEnvelope(ctx context.Context, d sealedBboxDelivery) error {
+	start := d.Start
+	if start.IsZero() {
+		start = time.Now()
 	}
-	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:"+normBox, in.Hosts, carrierBEEF, []string{topic})
-	if err != nil {
-		// Seamless 0-conf ECIES carrier fallback when tm_bbox_<office> awaits its first block confirmation!
-		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
-			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
+	observe := func(outcome string) {
+		if d.RecordMetrics {
+			b.Telemetry().ObserveBBoxRelay(time.Since(start), outcome)
+		}
+	}
+	fallbackOrQueue := func(cause error) error {
+		if rErr := b.sendBboxRelayFallback(ctx, d.Hosts, d.Office, d.Box, d.RecipientPub, d.EnvelopeCBOR, d.ExpiresUnix); rErr == nil {
+			observe("fallback")
+			if d.WakeOnSuccess {
+				b.WakeBbox()
+			}
 			return nil
 		}
-		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
-		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
+		observe("failed")
+		b.enqueueBboxOutbox(d.Hosts, d.Office, d.Box, d.RecipientPub, d.EnvelopeCBOR, d.ExpiresUnix)
+		return cause
+	}
+
+	if d.CheckTopicCarried && len(b.disc.CarriedTopicsWithPrefix(ctx, d.Hosts, "tm_bbox_")) == 0 {
+		return fallbackOrQueue(fmt.Errorf("market: no tm_bbox hub and 0-conf %s relay fallback failed", d.Box))
+	}
+	var (
+		carrierBEEF []byte
+		err         error
+	)
+	if d.UseWalletPostage {
+		carrierBEEF, err = b.mintWalletBboxCarrierBEEF(ctx, d.MintWallet, d.EnvelopeCBOR)
+	} else {
+		carrierBEEF, err = b.mintBboxCarrierBEEF(ctx, d.MintWallet, d.EnvelopeCBOR)
+	}
+	if err != nil {
+		return fallbackOrQueue(fmt.Errorf("market: mint bbox carrier (queued in durable bbox_outbox): %w", err))
+	}
+	n, err := b.disc.SubmitTopicBEEF(ctx, "bbox:"+d.Box, d.Hosts, carrierBEEF, []string{d.Topic})
+	if err != nil {
 		if strings.Contains(err.Error(), "not exactly the carrier and its proven funding tree") {
-			return fmt.Errorf("%w: %w", ErrBboxTreeAwaitingBlock, err)
+			err = fmt.Errorf("%w: %w", ErrBboxTreeAwaitingBlock, err)
 		}
-		return err
+		return fallbackOrQueue(err)
 	}
 	if n == 0 {
-		if rErr := b.sendBboxRelayFallback(ctx, in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires); rErr == nil {
-			b.Telemetry().ObserveBBoxRelay(time.Since(start), "fallback")
-			return nil
-		}
-		b.Telemetry().ObserveBBoxRelay(time.Since(start), "failed")
-		b.enqueueBboxOutbox(in.Hosts, normOffice, normBox, in.RecipientPub, envCBOR, expires)
-		return fmt.Errorf("bbox %s send failed: no reachable hubs for %s", normBox, topic)
+		return fallbackOrQueue(fmt.Errorf("bbox %s send failed: no reachable hubs for %s", d.Box, d.Topic))
 	}
-	b.Telemetry().ObserveBBoxRelay(time.Since(start), "ok")
+	observe("ok")
+	if d.WakeOnSuccess {
+		b.WakeBbox()
+	}
 	return nil
 }
 

@@ -77,9 +77,9 @@ input[type=range]{width:100%;accent-color:var(--amber)}
 
   function refreshAll(){
     Promise.all([
-      callTool('_app_network_profile', {}).catch(function(){ return null; }),
-      callTool('fund', {}).catch(function(){ return null; }),
-      callTool('_app_list_approvals', {}).catch(function(){ return null; })
+      callTool('node', {action: 'status'}).catch(function(){ return null; }),
+      callTool('node', {action: 'fund'}).catch(function(){ return null; }),
+      callTool('node', {action: 'approvals'}).catch(function(){ return null; })
     ]).then(function(arr){
       if (arr[0]) state.prof = arr[0];
       if (arr[1]) state.fund = arr[1];
@@ -154,7 +154,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
       btn.addEventListener('click', function(){
         var id = btn.dataset.id, ok = btn.dataset.ok === '1';
         btn.disabled = true;
-        callTool('_app_decide_approval', {approvalId: id, approve: ok, uiCapToken: UI_CAP_TOKEN}).then(function(){
+        callTool('node', {action: 'decideApproval', approvalId: id, approve: ok, uiCapToken: UI_CAP_TOKEN}).then(function(){
           document.getElementById('toast').textContent = (ok ? 'Approved ' : 'Denied ') + id;
           refreshAll();
         }).catch(function(e){ btn.disabled = false; document.getElementById('toast').textContent = String(e); });
@@ -164,7 +164,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var bKill = document.getElementById('btn-kill');
     if (bKill) bKill.addEventListener('click', function(){
       var next = !state.killSwitch;
-      callTool('_app_decide_approval', {setKillSwitch: next, uiCapToken: UI_CAP_TOKEN}).then(function(){
+      callTool('node', {action: 'decideApproval', setKillSwitch: next, uiCapToken: UI_CAP_TOKEN}).then(function(){
         state.killSwitch = next;
         render();
         document.getElementById('toast').textContent = next ? 'KILL switch ARMED — autonomous spend halted.' : 'KILL switch cleared.';
@@ -174,7 +174,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var bTest = document.getElementById('btn-to-test');
     if (bTest) bTest.addEventListener('click', function(){
       bTest.disabled = true;
-      callTool('_app_switch_network', {network:'test'}).then(function(r){
+      callTool('node', {action: 'switchNetwork', network:'test', uiCapToken: UI_CAP_TOKEN}).then(function(r){
         state.prof = Object.assign({}, state.prof || {}, r);
         render();
         document.getElementById('toast').textContent = 'Switched active profile to TESTNET (:' + (r.port || 18430) + ')';
@@ -185,7 +185,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     if (bMain) bMain.addEventListener('click', function(){
       if (!state.confirmMain) { document.getElementById('toast').textContent = 'Tick I_UNDERSTAND before switching to Mainnet.'; return; }
       bMain.disabled = true;
-      callTool('_app_switch_network', {network:'main', confirm:'I_UNDERSTAND'}).then(function(r){
+      callTool('node', {action: 'switchNetwork', network:'main', confirm:'I_UNDERSTAND', uiCapToken: UI_CAP_TOKEN}).then(function(r){
         state.prof = Object.assign({}, state.prof || {}, r);
         render();
         document.getElementById('toast').textContent = 'Switched active profile to MAINNET (:' + (r.port || 18420) + ')';
@@ -195,7 +195,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var bSG = document.getElementById('btn-sg');
     if (bSG) bSG.addEventListener('click', function(){
       var v = parseInt(document.getElementById('rng-day').value, 10) || maxDay;
-      callTool('_app_update_spendguard', {maxPerDaySats: v, maxFeePerTxSats: maxFee}).then(function(r){
+      callTool('node', {action: 'updateSpendGuard', maxPerDaySats: v, maxFeePerTxSats: maxFee, uiCapToken: UI_CAP_TOKEN}).then(function(r){
         if (state.prof) state.prof.spendGuard = r;
         document.getElementById('toast').textContent = 'Updated SpendGuard daily cap to ' + v + ' sats.';
       }).catch(function(e){ document.getElementById('toast').textContent = String(e); });
@@ -204,7 +204,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     var bFaucet = document.getElementById('btn-faucet');
     if (bFaucet) bFaucet.addEventListener('click', function(){
       bFaucet.disabled = true;
-      callTool('fund', {faucet: true}).then(function(r){
+      callTool('node', {action: 'fund', faucet: true}).then(function(r){
         state.fund = r;
         render();
         document.getElementById('toast').textContent = 'Testnet faucet claim processed.';
@@ -367,37 +367,36 @@ button.em{background:var(--emerald);border-color:var(--emerald);color:#062117}
     document.getElementById('btn-buy').addEventListener('click', function(){
       var qv = state.query.trim() || 'latest verified knowledge';
       state.lastOut = 'Settling best offer for "' + qv + '"…'; render();
-      callTool('buyCapsule', {question: qv, maxSats: 250}).then(function(r){
+      callTool('market', {action: 'buy', query: qv, maxSats: 250}).then(function(r){
         state.lastOut = JSON.stringify(r, null, 2); render();
-      }).catch(function(err){ state.lastOut = 'buyCapsule: ' + String(err); render(); });
+      }).catch(function(err){ state.lastOut = 'market buy: ' + String(err); render(); });
     });
     document.getElementById('btn-so').addEventListener('click', function(){
       var dom = (document.getElementById('so-dom').value || 'ops').trim();
       var maxS = parseInt(document.getElementById('so-max').value, 10) || 500;
       var maxTot = parseInt(document.getElementById('so-tot').value, 10) || 2000;
       var minD = parseInt(document.getElementById('so-min').value, 10) || 0;
-      callTool('watchKnowledge', {action:'create', domains:[dom], query: state.query.trim(), maxSats: maxS, maxTotalSats: maxTot, minSettledDeals: minD, requireTrustedOrBonded: true}).then(function(r){
+      callTool('market', {action:'orderCreate', domains:[dom], query: state.query.trim(), maxSats: maxS, maxTotalSats: maxTot, minSettledDeals: minD, requireTrustedOrBonded: true}).then(function(r){
         state.lastOut = 'Armed Standing Order: ' + JSON.stringify(r);
         refresh();
-      }).catch(function(err){ state.lastOut = 'watchKnowledge: ' + String(err); render(); });
+      }).catch(function(err){ state.lastOut = 'market orderCreate: ' + String(err); render(); });
     });
     document.querySelectorAll('.js-run').forEach(function(btn){
       btn.addEventListener('click', function(){
         var nm = btn.dataset.name, rawIn = document.getElementById('in-' + btn.dataset.idx).value;
-        var tool = btn.dataset.remote === '1' ? 'callBox' : 'runBox';
-        var args = {box: nm, input: rawIn};
-        if (btn.dataset.remote === '1' && btn.dataset.seller) args.seller = btn.dataset.seller;
-        state.lastOut = 'Executing ' + nm + ' via ' + tool + '…'; render();
-        callTool(tool, args).then(function(r){
+        var args = {action: 'call', box: nm, input: rawIn};
+        if (btn.dataset.remote === '1' && btn.dataset.seller) args.sellerUrl = btn.dataset.seller;
+        state.lastOut = 'Executing ' + nm + ' via box…'; render();
+        callTool('box', args).then(function(r){
           state.lastOut = 'Receipt: ' + (r.receiptToken || 'ok') + '\nOutput: ' + (r.output || JSON.stringify(r)); render();
-        }).catch(function(err){ state.lastOut = tool + ' error: ' + String(err); render(); });
+        }).catch(function(err){ state.lastOut = 'box call error: ' + String(err); render(); });
       });
     });
     notifySize();
   }
 
   function refresh(){
-    callTool('searchMarket', {query: state.query.trim(), limit: 20}).then(function(r){
+    callTool('market', {action: 'search', query: state.query.trim(), limit: 20}).then(function(r){
       if (r){
         if (Array.isArray(r.offers)) state.offers = r.offers;
         if (Array.isArray(r.boxes)) state.boxes = r.boxes;

@@ -210,8 +210,8 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 		t.Fatalf("RunStdioBridge failed: %v", err)
 	}
 	outStr := stdout.String()
-	if !strings.Contains(outStr, `"name":"want"`) || !strings.Contains(outStr, `"name":"doctor"`) {
-		t.Fatalf("expected MCP bridge tools/list to include want & doctor, got:\n%s", outStr)
+	if !strings.Contains(outStr, `"name":"market"`) || !strings.Contains(outStr, `"name":"node"`) {
+		t.Fatalf("expected MCP bridge tools/list to include MECE market & node, got:\n%s", outStr)
 	}
 	if !strings.Contains(outStr, "welcome") {
 		t.Fatalf("expected MCP bridge recall {} to return welcome shard, got:\n%s", outStr)

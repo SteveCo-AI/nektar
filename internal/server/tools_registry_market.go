@@ -141,10 +141,6 @@ type SellToolInput struct {
 	DynamicPricing          bool     `json:"dynamicPricing,omitempty"`
 	FloorSats               uint64   `json:"floorSats,omitempty"`
 	CeilingSats             uint64   `json:"ceilingSats,omitempty"`
-	// Optional: submit directly to a Hub knowledge bounty instead of listing!
-	BountyID string `json:"bountyId,omitempty"`
-	HubURL   string `json:"hubUrl,omitempty"`
-	Seq      int64  `json:"seq,omitempty"`
 }
 
 func (tb *Toolbox) ExecSell(ctx context.Context, in SellToolInput) (any, error) {

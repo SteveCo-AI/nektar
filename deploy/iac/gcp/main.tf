@@ -171,7 +171,7 @@ locals {
         NEKTAR_NETWORK                = "main"
         NEKTAR_OVERLAY_ORIGIN         = "https://overlay2.nektar.run"
         OVERLAY_GASP_PEERS            = "https://overlay.nektar.run"
-        OVERLAY_GASP_INTERVAL_SECONDS = "30"
+        OVERLAY_GASP_INTERVAL_SECONDS = "300"
         NEKTAR_HUB_TRANSPORT          = "unicast"
         NEKTAR_HUB_ROLE               = "spine"
         NEKTAR_HEADERS_SOURCE         = "woc:main,arcade:https://arcade-v2-us-1.bsvblockchain.tech,arcade:https://arcade-eu-1.bsvblockchain.tech"

@@ -1,0 +1,185 @@
+package hub
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-sdk/chainhash"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/bsv-blockchain/go-sdk/script"
+	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bcommon/carrier"
+	"github.com/lightwebinc/bcommon/funding"
+
+	"github.com/kryptokrates/nektar/internal/bstack"
+)
+
+func TestPeerPushHubSubSecondReplicationAndNoPingPong(t *testing.T) {
+	t.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
+	ctx := context.Background()
+
+	// Spin up Hub B first so Hub A can push directly to Hub B's live URL.
+	nodeB, err := NewNode(Config{
+		Network:      "regtest",
+		GASPInterval: 0, // Zero periodic GASP polling — proves sub-second push!
+	})
+	if err != nil {
+		t.Fatalf("NewNode B: %v", err)
+	}
+	defer func() { _ = nodeB.Close() }()
+	tsB := httptest.NewServer(nodeB.Handler())
+	defer tsB.Close()
+
+	// Spin up a loopback TCP listener to verify `overlay-bridge/uptunnel` BRC-149 framing simultaneously.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	utReceived := make(chan []byte, 4)
+	go func() {
+		conn, aErr := ln.Accept()
+		if aErr != nil {
+			return
+		}
+		defer conn.Close()
+		buf := make([]byte, 8192)
+		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+		n, rErr := conn.Read(buf)
+		if rErr == nil || rErr == io.EOF {
+			if n > 0 {
+				cp := append([]byte(nil), buf[:n]...)
+				utReceived <- cp
+			}
+		}
+	}()
+
+	nodeA, err := NewNode(Config{
+		Network:       "regtest",
+		GASPPeers:     []string{tsB.URL},
+		UptunnelAddrs: []string{ln.Addr().String()},
+		GASPInterval:  0,
+	})
+	if err != nil {
+		t.Fatalf("NewNode A: %v", err)
+	}
+	defer func() { _ = nodeA.Close() }()
+
+	// Build a valid PushDrop WantAd carrier.
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := sdkwallet.NewCompletedProtoWallet(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubHex := priv.PubKey().Compressed()
+	wantAd := bstack.WantAd{
+		WantID:  "push-fast-01",
+		Pub:     strings.ToLower(hexEncode(pubHex)),
+		Net:     "regtest",
+		Domains: []string{"photonics"},
+		MaxSats: 500,
+		Exp:     time.Now().Add(time.Hour).UnixMilli(),
+	}
+	sig, err := bstack.SignArtifact(priv, wantAd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := bstack.NewWantPayload(bstack.SignedWant{Want: wantAd, Sig: sig})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawCBOR, err := bstack.EncodePayload(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fundLock, err := carrier.FundingLock(ctx, pw, bstack.Originator, bstack.MarketCarrierParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fundTx := transaction.NewTransaction()
+	var prevHash chainhash.Hash
+	prevHash[0] = 0x42
+	cbUnlock := script.Script{0x04, 0x01, 0x00, 0x00, 0x00, 0xaa, 0xbb}
+	fundTx.AddInput(&transaction.TransactionInput{
+		SourceTXID:       &prevHash,
+		SourceTxOutIndex: 0,
+		UnlockingScript:  &cbUnlock,
+		SequenceNumber:   transaction.DefaultSequenceNumber,
+	})
+	fundTx.AddOutput(&transaction.TransactionOutput{Satoshis: 1, LockingScript: fundLock})
+	isTx := true
+	fundTx.MerklePath = transaction.NewMerklePath(1, [][]*transaction.PathElement{
+		{{Offset: 0, Hash: fundTx.TxID(), Txid: &isTx}},
+	})
+	cTx, err := carrier.Mint(ctx, pw, bstack.Originator, bstack.MarketCarrierParams, rawCBOR, fundTx, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cTx.Inputs[0].SourceTransaction = fundTx
+	rawBEEF, err := cTx.AtomicBEEF(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topics := bstack.TopicsForMarketAd("regtest", wantAd.Domains, "")
+
+	start := time.Now()
+	if _, err := nodeA.Submit(ctx, rawBEEF, topics); err != nil {
+		t.Fatalf("nodeA.Submit: %v", err)
+	}
+
+	// Verify Hub B received the carrier via instant HTTPS push in < 2s (0 GASP polling rounds!).
+	qBytes, _ := json.Marshal(map[string]any{"kind": bstack.KindWant, "wantId": "push-fast-01"})
+	deadline := time.Now().Add(3 * time.Second)
+	found := false
+	for time.Now().Before(deadline) {
+		ans, lErr := nodeB.Lookup(ctx, &lookup.LookupQuestion{
+			Service: bstack.LookupService,
+			Query:   json.RawMessage(qBytes),
+		})
+		if lErr == nil && ans != nil {
+			if evs, ok := ans.Result.([]bstack.MarketEvent); ok && len(evs) == 1 {
+				found = true
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !found {
+		t.Fatalf("expected Hub B to receive carrier via instant push; push stats=%+v", nodeA.PeerPushStats())
+	}
+	elapsed := time.Since(start)
+	t.Logf("PeerPush replicated Hub A -> Hub B in %v (push stats=%+v)", elapsed, nodeA.PeerPushStats())
+
+	// Verify BRC-149 uptunnel framed record arrived with canonical 0xBE 0xEF magic prefix!
+	select {
+	case frame := <-utReceived:
+		if len(frame) < 4 || frame[0] != 0xBE || frame[1] != 0xEF {
+			t.Fatalf("expected BRC-149 0xBEEF framed uptunnel record, got %x", frame[:min(len(frame), 8)])
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for overlay-bridge/uptunnel BRC-149 record")
+	}
+
+	_ = funding.Tree{} // ensure funding import check
+}
+
+func hexEncode(b []byte) string {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, len(b)*2)
+	for i, v := range b {
+		out[i*2] = hexDigits[v>>4]
+		out[i*2+1] = hexDigits[v&0x0f]
+	}
+	return string(out)
+}

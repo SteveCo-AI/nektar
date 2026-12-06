@@ -167,7 +167,7 @@ locals {
         NEKTAR_MARKET_HOSTS               = "https://overlay.nektar.run,https://overlay2.nektar.run"
         NEKTAR_BSTORE_PROVIDERS           = "https://overlay.nektar.run"
         OVERLAY_GASP_PEERS                = "https://overlay2.nektar.run"
-        OVERLAY_GASP_INTERVAL_SECONDS     = "30"
+        OVERLAY_GASP_INTERVAL_SECONDS     = "300"
         NEKTAR_HUB_TRANSPORT              = "unicast"
         NEKTAR_HUB_ROLE                   = "spine"
         NEKTAR_HUB_FEE_PRESET             = "hybrid"

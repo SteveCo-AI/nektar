@@ -194,7 +194,7 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 	for _, item := range tools {
 		tm, _ := item.(map[string]any)
 		name, _ := tm["name"].(string)
-		if name != "groundedAnswer" && name != "verifyReceipt" {
+		if name != "groundedAnswer" && name != "verify" {
 			continue
 		}
 		meta, _ := tm["_meta"].(map[string]any)
@@ -205,12 +205,12 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 		if name == "groundedAnswer" {
 			foundGA = true
 		}
-		if name == "verifyReceipt" {
+		if name == "verify" {
 			foundVR = true
 		}
 	}
 	if !foundGA || !foundVR {
-		t.Fatalf("expected both groundedAnswer (%v) and verifyReceipt (%v) with MCP App UI meta", foundGA, foundVR)
+		t.Fatalf("expected both groundedAnswer (%v) and verify (%v) with MCP App UI meta", foundGA, foundVR)
 	}
 
 	// 2. resources/read on ui://nektar/provenance.html MUST return self-contained text/html;profile=mcp-app with zero external scripts.

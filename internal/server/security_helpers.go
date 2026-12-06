@@ -267,23 +267,21 @@ func (a *App) isAllowedOrigin(origin string, r *http.Request) bool {
 }
 
 func isJSONMutationPath(p string) bool {
-	if strings.HasPrefix(p, "/v1/wallet/") && !strings.HasPrefix(p, "/v1/wallet/wire/") {
+	if p == "/a2a" {
 		return true
 	}
-	for _, pref := range []string{
-		"/v1/onboard/", "/v1/policies", "/v1/hosts", "/v1/automation/",
-		"/v1/tools/", "/v1/auth/", "/v1/market/listings/", "/v1/market/standing",
-		"/v1/repos/", "/v1/dock/", "/v1/hubs/", "/v1/runtime/",
+	if !strings.HasPrefix(p, "/v1/") {
+		return false
+	}
+	for _, exempt := range []string{
+		"/v1/wallet/wire/",
+		"/v1/proxy/",
 	} {
-		if strings.HasPrefix(p, pref) {
-			return true
+		if strings.HasPrefix(p, exempt) {
+			return false
 		}
 	}
-	switch p {
-	case "/v1/remember", "/v1/recall", "/v1/anchor", "/v1/answer", "/a2a":
-		return true
-	}
-	return false
+	return true
 }
 
 func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) bool {
@@ -291,7 +289,7 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 		return true
 	}
 	p := r.URL.Path
-	if p == "/v1/market/purchase" || p == "/v1/faucet" || p == "/v1/postage/sponsor" || strings.HasPrefix(p, "/hub/") {
+	if p == "/v1/market/purchase" || p == "/v1/faucet" || p == "/v1/postage/sponsor" {
 		return true
 	}
 	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
@@ -318,9 +316,10 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 	}
 	if isJSONMutationPath(p) && r.ContentLength != 0 {
 		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-		allowOctet := p == "/v1/repos/import" || p == "/v1/repos/inspect-capsule"
-		isOctet := allowOctet && strings.HasPrefix(ct, "application/octet-stream")
-		if ct != "" && !strings.HasPrefix(ct, "application/json") && !isOctet {
+		allowBinary := p == "/v1/capsules/import" || p == "/v1/capsules/inspect" ||
+			p == "/v1/memories/import" || p == "/v1/memories/inspect-capsule"
+		isBinary := allowBinary && (strings.HasPrefix(ct, "application/octet-stream") || strings.HasPrefix(ct, capsuleContentType))
+		if ct != "" && !strings.HasPrefix(ct, "application/json") && !isBinary {
 			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "Content-Type must be application/json"})
 			return false
 		}

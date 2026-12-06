@@ -226,6 +226,7 @@ type Node struct {
 	gaspWakeCh          chan struct{}
 	gaspBudget          *termsroute.HandshakeBudget
 	gaspSkipped         *gaspSkipTracker
+	peerPusher          *peerPushHub
 	httpClient          *http.Client
 	metricsToken        string
 	startedAt           time.Time
@@ -417,6 +418,12 @@ func NewNode(cfg Config) (*Node, error) {
 		_ = n.Close()
 		return nil, err
 	}
+	utAddrs := parsePeersList(cfg.UptunnelAddrs, getenv("OVERLAY_UPTUNNEL_ADDRS"))
+	var pushHTTPS []string
+	if !cfg.DisablePeerPush {
+		pushHTTPS = n.gaspPeers
+	}
+	n.peerPusher = newPeerPushHub(n.modCtx, pushHTTPS, utAddrs, n.httpClient)
 	n.ready.Store(true)
 
 	if len(n.gaspPeers) > 0 {
@@ -1330,6 +1337,9 @@ func (n *Node) submit(ctx context.Context, rawBEEF []byte, topics []string, skip
 	}
 	if len(admittedTopics) > 0 {
 		n.notifyLocalAdmissions(admittedTopics, atomicBytes)
+		if !isPushHop(ctx) && n.peerPusher != nil {
+			n.peerPusher.Offer(admittedTopics, atomicBytes)
+		}
 	}
 	return steak, nil
 }
@@ -1819,6 +1829,12 @@ func (n *Node) DefaultBstoreBucket() string                 { return n.defaultBs
 func (n *Node) DefaultBorgHall() string                     { return n.defaultBorgHall }
 func (n *Node) DefaultBsecretCrypt() string                 { return n.defaultBsecretCrypt }
 func (n *Node) DefaultBlogsStream() string                  { return n.defaultBlogsStream }
+func (n *Node) PeerPushStats() PeerPushStats {
+	if n == nil || n.peerPusher == nil {
+		return PeerPushStats{}
+	}
+	return n.peerPusher.Stats()
+}
 
 func (n *Node) SetEventBus(bus *eventbus.Bus) {
 	if n == nil {
@@ -1860,6 +1876,9 @@ func (n *Node) Close() error {
 		close(n.stopCh)
 	})
 	n.wg.Wait()
+	if n.peerPusher != nil {
+		n.peerPusher.Close()
+	}
 	if n.lanRelay != nil {
 		_ = n.lanRelay.Close()
 	}

@@ -66,6 +66,13 @@ func (tb *Toolbox) verifyUIApprovalAuth(_ context.Context, uiCapToken string) er
 	return errors.New("spend approval requires verified ui://nektar/wallet-switchboard capability token")
 }
 
+func (tb *Toolbox) verifyUIOrOperatorAuth(ctx context.Context, uiCapToken string) error {
+	if auth, ok := CallerAuthFromContext(ctx); ok && auth.IsOperator {
+		return nil
+	}
+	return tb.verifyUIApprovalAuth(ctx, uiCapToken)
+}
+
 // ExecSearchMarket performs a zero-spend read-only ranked search across active Hubs for Capsules,
 // local & remote WASM Boxes, and active Standing Orders.
 func (tb *Toolbox) ExecSearchMarket(ctx context.Context, in market.SearchMarketInput) (*market.SearchMarketResult, error) {

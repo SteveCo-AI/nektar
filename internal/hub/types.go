@@ -67,6 +67,8 @@ type Config struct {
 	HeaderHandler   http.Handler
 	TransportMode   TransportMode
 	GASPPeers       []string
+	UptunnelAddrs   []string // optional BRC-149 TCP uptunnel endpoints (`overlay-bridge/uptunnel`)
+	DisablePeerPush bool     // disables instant async HTTPS push to GASPPeers (useful in pure GASP-only tests)
 	GASPInterval    time.Duration
 	GASPConcurrency int
 	MinFeeSatPerKB  uint64

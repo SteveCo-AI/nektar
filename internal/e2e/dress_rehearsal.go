@@ -519,11 +519,12 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	}
 	checks += 2
 
-	// Attack 9: Switchboard requires I_UNDERSTAND for Mainnet
-	if _, err = tbTest.ExecSwitchNetwork(ctx, server.SwitchNetworkInput{Network: "main"}); err == nil {
+	// Attack 9: Switchboard requires operator/UI auth AND I_UNDERSTAND for Mainnet
+	opCtx := server.WithCallerAuth(ctx, server.CallerAuth{Authenticated: true, IsOperator: true})
+	if _, err = tbTest.ExecSwitchNetwork(opCtx, server.SwitchNetworkInput{Network: "main"}); err == nil {
 		return checks, "", errors.New("expected ExecSwitchNetwork(main) without I_UNDERSTAND to fail")
 	}
-	if _, err = tbTest.ExecSwitchNetwork(ctx, server.SwitchNetworkInput{Network: "main", Confirm: "I_UNDERSTAND"}); err != nil {
+	if _, err = tbTest.ExecSwitchNetwork(opCtx, server.SwitchNetworkInput{Network: "main", Confirm: "I_UNDERSTAND"}); err != nil {
 		return checks, "", fmt.Errorf("ExecSwitchNetwork(main, I_UNDERSTAND): %w", err)
 	}
 	checks += 2

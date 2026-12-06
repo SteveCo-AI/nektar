@@ -145,7 +145,7 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 		Name:      "nat-bbox-box",
 		Version:   "1.0.0",
 		Demo:      true,
-		PriceSats: 45,
+		PriceSats: 250,
 	})
 	require.NoError(t, err)
 
@@ -153,11 +153,11 @@ func TestNATFirstBuyZeroStrandedSatsBeforeFirstBlock(t *testing.T) {
 	res, err := buyerTB.ExecCallSkill(ctx, server.CallSkillToolInput{
 		Box:     "nat-bbox-box",
 		Input:   `{"urgent":true}`,
-		MaxSats: 100,
+		MaxSats: 500,
 	})
 	require.NoError(t, err)
 	require.True(t, res.OK)
-	require.Equal(t, uint64(45), res.PaidSats)
+	require.Equal(t, uint64(250), res.PaidSats)
 	require.Greater(t, seller.mem.Chain().BalanceSats(), sellerBalBefore, "NAT seller must net sats via stock tm_bbox_<office>")
 
 	// Verify PreflightNATDelivery passes when a Hub is active.

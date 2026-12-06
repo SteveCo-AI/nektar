@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	lru "github.com/hashicorp/golang-lru/v2"
 )
 
 // ClusterPrefix marks canonical semantic topic cluster tags carried inside existing
@@ -62,7 +62,14 @@ type TopicClusterResult struct {
 	Related    []RelatedTopic    `json:"related,omitempty"`
 }
 
-var topicCache = expirable.NewLRU[string, TopicClusterResult](1024, nil, 10*time.Minute)
+type cachedTopicCluster struct {
+	res       TopicClusterResult
+	expiresAt time.Time
+}
+
+const topicCacheTTL = 10 * time.Minute
+
+var topicCache, _ = lru.New[string, cachedTopicCluster](1024)
 
 // ClassifyTopic maps a free-form topic (e.g. "calisthenics" or "sports-nutrition") to
 // soft multi-cluster memberships using Jev when available and falling back deterministically offline.
@@ -115,8 +122,11 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 	}
 	cacheKey := cacheMode + "|" + norm + "|" + hintKey + "|" + strings.Join(cleanPeers, ",")
 
-	if res, ok := topicCache.Get(cacheKey); ok {
-		return res
+	if hit, ok := topicCache.Get(cacheKey); ok {
+		if time.Now().Before(hit.expiresAt) {
+			return hit.res
+		}
+		topicCache.Remove(cacheKey)
 	}
 
 	var members []TopicMembership
@@ -152,7 +162,7 @@ func ClassifyTopicWithPeers(ctx context.Context, matcher Matcher, topic, hint st
 		Related:    related,
 	}
 
-	topicCache.Add(cacheKey, res)
+	topicCache.Add(cacheKey, cachedTopicCluster{res: res, expiresAt: time.Now().Add(topicCacheTTL)})
 	return res
 }
 

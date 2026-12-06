@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/termsroute"
 	"golang.org/x/sync/singleflight"
 
@@ -31,18 +31,27 @@ type HubTerms struct {
 	Fees    map[string]uint64       `json:"fees,omitempty"`
 }
 
-const maxHubTermsCache = 512
+const (
+	maxHubTermsCache = 512
+	hubTermsCacheTTL = 4 * time.Minute
+)
+
+type cachedHubTerms struct {
+	terms     HubTerms
+	expiresAt time.Time
+}
 
 // HubTermsCache caches GET /ls_<app>/terms responses per (origin, service) with a 4-minute TTL
-// using an O(1) bounded expirable LRU and singleflight miss coalescing.
+// using an O(1) bounded LRU (zero background goroutines) and singleflight miss coalescing.
 type HubTermsCache struct {
-	cache  *expirable.LRU[string, HubTerms]
+	cache  *lru.Cache[string, cachedHubTerms]
 	flight singleflight.Group
 }
 
 func NewHubTermsCache() *HubTermsCache {
+	c, _ := lru.New[string, cachedHubTerms](maxHubTermsCache)
 	return &HubTermsCache{
-		cache: expirable.NewLRU[string, HubTerms](maxHubTermsCache, nil, 4*time.Minute),
+		cache: c,
 	}
 }
 
@@ -50,14 +59,22 @@ func (c *HubTermsCache) Get(key string) (HubTerms, bool) {
 	if c == nil || c.cache == nil {
 		return HubTerms{}, false
 	}
-	return c.cache.Get(key)
+	hit, ok := c.cache.Get(key)
+	if !ok {
+		return HubTerms{}, false
+	}
+	if time.Now().After(hit.expiresAt) {
+		c.cache.Remove(key)
+		return HubTerms{}, false
+	}
+	return hit.terms, true
 }
 
 func (c *HubTermsCache) Put(key string, t HubTerms) {
 	if c == nil || c.cache == nil {
 		return
 	}
-	c.cache.Add(key, t)
+	c.cache.Add(key, cachedHubTerms{terms: t, expiresAt: time.Now().Add(hubTermsCacheTTL)})
 }
 
 func (c *HubTermsCache) Invalidate(hubURL string) {

@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/time/rate"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -23,16 +23,21 @@ const (
 	rateLimiterBucketTTL    = 10 * time.Minute
 )
 
+type rateBucketEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
 // submitRateLimiter bounds unauthenticated public POST /submit & POST /lookup traffic per client prefix
 // using trusted-proxy-verified right-to-left X-Forwarded-For extraction, IPv6 /64 bucketing, and
-// GDPR-safe HMAC keys backed by an O(1) bounded expirable LRU of x/time/rate token buckets.
+// GDPR-safe HMAC keys backed by an O(1) bounded LRU (zero background goroutines) of x/time/rate token buckets.
 type submitRateLimiter struct {
 	mu             sync.Mutex
 	rate           rate.Limit
 	burst          int
 	trustedProxies []netip.Prefix
 	salt           [32]byte
-	buckets        *expirable.LRU[string, *rate.Limiter]
+	buckets        *lru.Cache[string, *rateBucketEntry]
 }
 
 func newSubmitRateLimiter(getenv func(string) string) *submitRateLimiter {
@@ -64,12 +69,13 @@ func newEndpointRateLimiter(getenv func(string) string, envKey string, defRate, 
 		trusted = core.TrustedProxiesFromEnv()
 	}
 	burstInt := max(int(b), 1)
+	buckets, _ := lru.New[string, *rateBucketEntry](maxRateLimiterBuckets)
 	return &submitRateLimiter{
 		rate:           rate.Limit(r),
 		burst:          burstInt,
 		trustedProxies: trusted,
 		salt:           core.ProcessHMACSalt(),
-		buckets:        expirable.NewLRU[string, *rate.Limiter](maxRateLimiterBuckets, nil, rateLimiterBucketTTL),
+		buckets:        buckets,
 	}
 }
 
@@ -86,11 +92,17 @@ func (l *submitRateLimiter) AllowRequest(r *http.Request) bool {
 
 func (l *submitRateLimiter) allowKey(key string, now time.Time) bool {
 	l.mu.Lock()
-	lim, ok := l.buckets.Get(key)
-	if !ok {
-		lim = rate.NewLimiter(l.rate, l.burst)
-		l.buckets.Add(key, lim)
+	entry, ok := l.buckets.Get(key)
+	if !ok || now.Sub(entry.lastSeen) > rateLimiterBucketTTL {
+		entry = &rateBucketEntry{
+			limiter:  rate.NewLimiter(l.rate, l.burst),
+			lastSeen: now,
+		}
+		l.buckets.Add(key, entry)
+	} else {
+		entry.lastSeen = now
 	}
+	lim := entry.limiter
 	l.mu.Unlock()
 	return lim.AllowN(now, 1)
 }

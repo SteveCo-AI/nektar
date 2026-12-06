@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hashicorp/golang-lru/v2/expirable"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -21,17 +21,32 @@ const (
 	safeDNSCacheCap = 4096
 )
 
+type cachedSafeDNS struct {
+	ips       []netip.Addr
+	expiresAt time.Time
+}
+
 var (
-	safeDNSCache  = expirable.NewLRU[string, []netip.Addr](safeDNSCacheCap, nil, safeDNSCacheTTL)
-	safeDNSFlight singleflight.Group
+	safeDNSCache, _ = lru.New[string, cachedSafeDNS](safeDNSCacheCap)
+	safeDNSFlight   singleflight.Group
 )
 
+func getCachedSafeDNS(host string) ([]netip.Addr, bool) {
+	if hit, ok := safeDNSCache.Get(host); ok {
+		if time.Now().Before(hit.expiresAt) && len(hit.ips) > 0 {
+			return hit.ips, true
+		}
+		safeDNSCache.Remove(host)
+	}
+	return nil, false
+}
+
 func lookupSafeHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
-	if ips, ok := safeDNSCache.Get(host); ok && len(ips) > 0 {
+	if ips, ok := getCachedSafeDNS(host); ok {
 		return ips, nil
 	}
 	v, err, _ := safeDNSFlight.Do(host, func() (any, error) {
-		if ips, ok := safeDNSCache.Get(host); ok && len(ips) > 0 {
+		if ips, ok := getCachedSafeDNS(host); ok {
 			return ips, nil
 		}
 		ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -44,7 +59,7 @@ func lookupSafeHostIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 			}
 		}
 		copied := append([]netip.Addr(nil), ips...)
-		safeDNSCache.Add(host, copied)
+		safeDNSCache.Add(host, cachedSafeDNS{ips: copied, expiresAt: time.Now().Add(safeDNSCacheTTL)})
 		return copied, nil
 	})
 	if err != nil {

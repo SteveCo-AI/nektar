@@ -326,7 +326,7 @@ func TestCrossHubSixHubFederationE2E(t *testing.T) {
 	// =========================================================================
 	t.Run("Phase4_MCPAndFailClosedSecurity", func(t *testing.T) {
 		// 1. MCP stdio bridge against Agent-3 recalls the cross-hub purchased shard!
-		in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"shard":"bought/travel"}}}` + "\n"
+		in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"recall","arguments":{"memory":"bought/travel"}}}` + "\n"
 		var out bytes.Buffer
 		if err := server.RunStdioBridge(ctx, agent3.ts.URL, "", strings.NewReader(in), &out); err != nil {
 			t.Fatalf("MCP stdio bridge failed: %v", err)

@@ -67,6 +67,7 @@ func TestProxyStrictGroundingGateStripsHallucinationsAndEmitsReceipt(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app.Close()
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
@@ -141,6 +142,7 @@ func TestProxyStrictGroundingGateStripsHallucinationsAndEmitsReceipt(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer app2.Close()
 	ts2 := httptest.NewServer(app2.Handler())
 	defer ts2.Close()
 

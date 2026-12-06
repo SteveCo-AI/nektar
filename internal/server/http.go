@@ -55,9 +55,6 @@ type Config struct {
 	WorkflowClient    *market.WorkflowClient // active embedded go-workflows durable execution client
 	WorkflowAdminURL  string
 	ExposeWalletWire  bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
-	BwebCheckPrivate  []string
-	BwebHostTerms     *bstack.BwebHostTermsConfig
-	BwebDenyList      map[string]string
 	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
@@ -150,12 +147,6 @@ type App struct {
 
 	workflowMu      sync.RWMutex
 	workflowAliveFn func() bool
-
-	bwebMu             sync.Mutex
-	bwebStore          *bstack.BwebVerifiedStore
-	bwebChecker        *bwebLoopbackChecker
-	bwebHostRoutes     *bstack.BwebServingHostHandler
-	bwebHostSitesCache *ttlCache[string, []*discovery.VerifiedBwebSite]
 
 	auth104      *auth104.Server
 	payMu        sync.Mutex
@@ -263,11 +254,6 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 				"reservedSats": ev.ReservedSats,
 			})
 		})
-	}
-	if cfg.Hub != nil {
-		if localLookup := tb.localHubOverlayLookupFunc(); localLookup != nil {
-			disc.SetLocalOverlayLookup(localLookup)
-		}
 	}
 	wd := cfg.Watchdog
 	if wd == nil && cfg.Broker != nil {

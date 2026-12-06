@@ -180,8 +180,6 @@ func cmdOps(args []string) error {
 	sub := strings.ToLower(strings.TrimSpace(args[0]))
 	rest := args[1:]
 	switch sub {
-	case "bweb":
-		return cmdBweb(rest)
 	case "backup":
 		return cmdBackup(rest)
 	case "service":
@@ -196,15 +194,14 @@ func cmdOps(args []string) error {
 		return cmdUpgrade(rest)
 	default:
 		printOpsUsage()
-		return fmt.Errorf("unknown ops subcommand %q (expected bweb|backup|service|zk|seed|version|upgrade)", sub)
+		return fmt.Errorf("unknown ops subcommand %q (expected backup|service|zk|seed|version|upgrade)", sub)
 	}
 }
 
 func printOpsUsage() {
-	fmt.Println(`nektar ops — Hosting, Backups, OS Services, Zero-Knowledge & Node Maintenance
+	fmt.Println(`nektar ops — Backups, OS Services, Zero-Knowledge & Node Maintenance
 
 Subcommands:
-  nektar ops bweb      Publish verifiable bweb sites & run hosting races (publish|terms|advertise|race|check|advertised)
   nektar ops backup    Encrypted WAL-safe backups (create|now|verify|restore|status)
   nektar ops service   Cross-platform OS daemon supervision (install|start|stop|restart|status|uninstall)
   nektar ops zk        Pure-Go gnark BN254 ZK tools (status|init|prove|verify|export-vk|ceremony)

@@ -146,7 +146,7 @@ Network, Identity & Integrations:
   wallet      BRC-100 wallet, network switch & covenants: status | address | sync | fund | send | sweep | network | vault | bond
   handle      Human identity (<name>@nektar.run): claim | show | resolve | rotate | retire | kill | domain-docs
   dock        Auto-wire AI apps (Claude, Cursor, Codex, VS Code, Hermes…) + hook | mcp
-  ops         Hosting & maintenance: bweb | backup | service | zk | seed | version | upgrade
+  ops         Maintenance: backup | service | zk | seed | version | upgrade
 
 Run 'nektar <command> --help' for subcommands and options.`)
 }

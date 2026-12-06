@@ -26,8 +26,15 @@ func (noopModuleMetrics) Gauge(string, func() float64)           {}
 
 type noopModuleHost struct{}
 
-func (noopModuleHost) Log(string, map[string]any)  {}
-func (noopModuleHost) Metrics() bmodule.Metrics    { return noopModuleMetrics{} }
+func (noopModuleHost) Log(string, map[string]any) {}
+func (noopModuleHost) Metrics() bmodule.Metrics   { return noopModuleMetrics{} }
+
+type alwaysValidTracker struct{}
+
+func (alwaysValidTracker) IsValidRootForHeight(context.Context, *chainhash.Hash, uint32) (bool, error) {
+	return true, nil
+}
+func (alwaysValidTracker) CurrentHeight(context.Context) (uint32, error) { return 100, nil }
 
 func fakeMineTx(tx *transaction.Transaction, height uint32) *transaction.MerklePath {
 	txid := *tx.TxID()

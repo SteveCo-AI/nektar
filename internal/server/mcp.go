@@ -105,14 +105,10 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 }
 
 func registerMCPOperatorTools(srv *mcp.Server, tb *Toolbox) {
-	// --- 2 MECE Operator-Only Tools ---
+	// --- 1 MECE Operator-Only Tool ---
 	addMCPTool(srv, "security",
 		"Manage BRC-369 Borg encryption groups, CLKA clearances, lattice epoch rotation, and Cedar policy dry-run authorization (`action: borg|clearance|rotateLattice|authorize`).",
 		func(ctx context.Context, in MCPSecurityInput) (any, error) { return tb.ExecSecurityMECE(ctx, in) })
-
-	addMCPTool(srv, "publishSite",
-		"Publish a Nektar Memory tree or static directory as a verifiable LightBSV `bweb` site backed by `bstore`.",
-		func(ctx context.Context, in PublishSiteInput) (any, error) { return tb.ExecPublishSite(ctx, in) })
 }
 
 func addMCPTool[In any](srv *mcp.Server, name, desc string, fn func(context.Context, In) (any, error)) {

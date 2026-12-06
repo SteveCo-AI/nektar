@@ -1,9 +1,12 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -790,3 +793,133 @@ const verifyInspectorJS = `
   });
 })();
 `
+
+const fragmentVerifyPortalHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Verify Receipt · nektar</title>
+<meta name="referrer" content="no-referrer">
+<style>
+:root{color-scheme:dark;--bg:#161312;--surf:#221e1d;--surf2:#2b2624;--line:rgba(246,241,231,.09);--line2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--amber:#f7991b;--ok:#4ade80;--bad:#f87171}
+*{box-sizing:border-box}
+body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased}
+.top{display:flex;align-items:center;justify-content:space-between;padding-bottom:1rem;border-bottom:1px solid var(--line);margin-bottom:1.6rem}
+.brand{display:inline-flex;align-items:center;gap:.6rem;font-weight:700;font-size:1.1rem;letter-spacing:-.03em;color:var(--ink);text-decoration:none}
+.brand svg{border-radius:6px}
+.sub{color:var(--mut);font-size:.9rem;margin:0 0 1.2rem}
+.bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
+.bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
+.bar button{background:var(--amber);color:#161312;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}
+.st{display:inline-flex;align-items:center;gap:.45rem;font-size:.86rem;font-weight:600}
+.st .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.st.green{color:var(--ok)}.st.amber{color:var(--amber)}.st.red{color:var(--bad)}
+.ans{margin:.9rem 0;font-size:1.08rem;line-height:1.72;color:var(--ink)}
+.vword{border-bottom:1.5px dotted var(--amber);padding-bottom:1px}
+.glue{transition:opacity .18s}.dim .glue{opacity:.22}
+.xray{float:right;font-size:.82rem;color:var(--mut);cursor:pointer;display:inline-flex;align-items:center;gap:.35rem}
+.xray input{accent-color:var(--amber);margin:0}
+.meta{font-size:.84rem;color:var(--mut);margin:.5rem 0 0}
+pre{margin:.75rem 0 0;padding:.8rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.82rem;color:var(--ink2);overflow-x:auto;white-space:pre-wrap}
+code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.84em}
+</style></head><body>
+<div class="top">
+  <a class="brand" href="/">
+    <svg viewBox="0 0 400 400" width="24" height="24" aria-hidden="true"><rect width="400" height="400" fill="#221e1d" rx="88"/><path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z"/><circle cx="307" cy="78" r="38" fill="#f7991b"/><ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d"/><ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d"/><path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round"/></svg>
+    <span>nektar Verify</span>
+  </a>
+  <a href="/docs/" style="color:var(--mut);text-decoration:none;font-size:.86rem">Commands &amp; Docs</a>
+</div>
+<p class="sub">Verify any <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt. Hash links keep your token out of URL paths and Referer headers.</p>
+<div class="bar">
+  <input id="tok" placeholder="Paste nektarr1.* or nektarx1.*" />
+  <button id="btn" type="button">Verify</button>
+</div>
+<div id="out" class="card" style="display:none"></div>
+<script>
+(function(){
+  const input = document.getElementById('tok');
+  const out = document.getElementById('out');
+  function esc(s){ const d = document.createElement('div'); d.textContent = String(s ?? ''); return d.innerHTML; }
+  function renderDotted(ans, spans){
+    if (!spans || !spans.length) return esc(ans);
+    spans = spans.slice().sort((a,b)=>a.start-b.start);
+    let html='', pos=0;
+    for (const sp of spans){
+      if (sp.start < pos || sp.end > ans.length) continue;
+      if (sp.start > pos) html += '<span class="glue">' + esc(ans.slice(pos, sp.start)) + '</span>';
+      html += '<span class="vword">' + esc(ans.slice(sp.start, sp.end)) + '</span>';
+      pos = sp.end;
+    }
+    if (pos < ans.length) html += '<span class="glue">' + esc(ans.slice(pos)) + '</span>';
+    return html;
+  }
+  async function runVerify(){
+    const tok = input.value.trim().replace(/^#/, '');
+    if (!tok.startsWith('nektarr1.') && !tok.startsWith('nektarx1.')) {
+      out.style.display = 'block';
+      out.innerHTML = '<span class="st red"><span class="dot"></span>Invalid token</span><p class="meta">Expected a <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt.</p>';
+      return;
+    }
+    out.style.display = 'block';
+    out.innerHTML = '<p class="meta">Verifying receipt…</p>';
+    try {
+      const resp = await fetch('/v1/verify', { headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, method: 'POST', body: JSON.stringify({ token: tok }) });
+      const data = resp.ok ? await resp.json() : await (await fetch('/v1/verify?r=' + encodeURIComponent(tok), { headers: { 'Accept': 'application/json' } })).json();
+      const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
+      if (data.kind === 'box' || tok.startsWith('nektarx1.')) {
+        const r = data.receipt || {};
+        const lbl = v === 'green' ? 'Verified Box Receipt' : 'Box verification failed';
+        out.innerHTML = '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+          (r.skillName ? '<p class="meta"><strong>' + esc(r.skillName) + '</strong> v' + esc(r.skillVersion || '1.0') + ' · ' + esc(r.teeScheme || 'hosted') + (r.paidSats ? ' · ' + esc(r.paidSats) + ' sats' : '') + '</p>' : '') +
+          (r.outputSha256 ? '<pre>WASM SHA-256:   ' + esc(r.wasmSha256 || '') + '\nInput SHA-256:  ' + esc(r.inputSha256 || '') + '\nOutput SHA-256: ' + esc(r.outputSha256 || '') + '</pre>' : (data.reason ? '<p class="meta">' + esc(data.reason) + '</p>' : ''));
+        return;
+      }
+      const lbl = v === 'green' ? 'Verified · Anchored' : (v === 'amber' ? 'Verified · Local' : 'Unverified');
+      const ans = data.receipt && data.receipt.answer ? data.receipt.answer : '';
+      const hasSpans = Array.isArray(data.verifiedSpans) && data.verifiedSpans.length > 0;
+      out.innerHTML = (hasSpans ? '<label class="xray"><input type="checkbox" id="xr"> Dim AI phrasing</label>' : '') +
+        '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+        (ans ? '<p class="ans" id="ans">' + renderDotted(ans, data.verifiedSpans) + '</p>' : '') +
+        '<p class="meta">' + esc(data.citationsChecked || 0) + ' citations checked · ' + esc(data.citationsMined || 0) + ' anchored' + (data.reason ? ' · ' + esc(data.reason) : '') + '</p>' +
+        '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';
+      const xr = document.getElementById('xr');
+      const ansEl = document.getElementById('ans');
+      if (xr && ansEl) xr.addEventListener('change', () => ansEl.classList.toggle('dim', xr.checked));
+    } catch (e) {
+      out.innerHTML = '<span class="st red"><span class="dot"></span>Verification error</span><p class="meta">' + esc(e.message || e) + '</p>';
+    }
+  }
+  document.getElementById('btn').addEventListener('click', runVerify);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runVerify(); });
+  if (window.location.hash && window.location.hash.length > 1) {
+    input.value = decodeURIComponent(window.location.hash.slice(1));
+    runVerify();
+  }
+  window.addEventListener('hashchange', function(){
+    if (window.location.hash.length > 1) {
+      input.value = decodeURIComponent(window.location.hash.slice(1));
+      runVerify();
+    }
+  });
+})();
+</script></body></html>`
+
+var fragmentVerifyPortalETag = func() string {
+	sum := sha256.Sum256([]byte(fragmentVerifyPortalHTML))
+	return `"` + hex.EncodeToString(sum[:]) + `"`
+}()
+
+// handleFragmentVerifyPortal serves the fragment-preserving (`#nektarr1.<token>`) receipt verifier directly.
+func (a *App) handleFragmentVerifyPortal(w http.ResponseWriter, r *http.Request) {
+	a.verifyViews.Add(1)
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("ETag", fragmentVerifyPortalETag)
+	if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == fragmentVerifyPortalETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.WriteString(w, fragmentVerifyPortalHTML)
+	}
+}

@@ -144,9 +144,8 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "box", Profile: "agent", Description: "List, call (auto local/remote), publish, or pipeline deterministic WASM Boxes returning signed nektarx1.* Box Receipts."},
 		{Name: "network", Profile: "agent", Description: "Discover peers & BRC-180 Hubs, join/leave Hubs, or claim/show/resolve <handle>@nektar.run identities."},
 		{Name: "node", Profile: "agent", Description: "Inspect active network profile, wallet balance, SpendGuard limits, funding/faucet, approvals, or run node health diagnostics."},
-		// 2 MECE operator-only tools:
+		// 1 MECE operator-only tool:
 		{Name: "security", Profile: "operator", Description: "Manage BRC-369 Borg encryption groups, CLKA clearances, lattice epoch rotation, and Cedar policy authorization."},
-		{Name: "publishSite", Profile: "operator", Description: "Publish a Nektar Memory tree or static directory as a verifiable LightBSV bweb site backed by bstore."},
 	}
 	if tb.profile == "agent" {
 		out := make([]ToolSpec, 0, 10)
@@ -239,7 +238,6 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 		"network":        func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecNetworkMECE) },
 		"node":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecNodeMECE) },
 		"security":       func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecSecurityMECE) },
-		"publishSite":    func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecPublishSite) },
 		// Backward-compatible REST /v1/tools/* & A2A shims (not exposed on MCP tools/list):
 		"repo":           func(ctx context.Context, raw json.RawMessage) (any, error) { return callTypedTool(ctx, raw, tb.ExecRepo) },
 		"forget":         tb.callForgetTool,

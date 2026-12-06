@@ -37,11 +37,12 @@ func TestBboxProvenRootOnlyAndChirpLargePayload(t *testing.T) {
 	txHash := *fundTx.TxID()
 	var sibling chainhash.Hash
 	sibling[0] = 0xAB
+	txidFlag := true
 	fundTx.MerklePath = &transaction.MerklePath{
 		BlockHeight: 900001,
 		Path: [][]*transaction.PathElement{
 			{
-				{Offset: 0, Hash: &txHash, Txid: boolPtr(true)},
+				{Offset: 0, Hash: &txHash, Txid: &txidFlag},
 				{Offset: 1, Hash: &sibling},
 			},
 		},

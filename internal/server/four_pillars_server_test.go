@@ -6,10 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 
@@ -72,8 +70,7 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 		APIToken:         "agent-tok",
 		OperatorToken:    "op-tok",
 		Hub:              hNode,
-		Discovery:        disc,
-		BwebCheckPrivate: []string{"127.0.0.0/8"},
+		Discovery: disc,
 	})
 	if err != nil {
 		t.Fatalf("NewApp: %v", err)
@@ -83,7 +80,7 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
-	// 1. Commit a public Memory file and publish it as a LightBSV `bweb` site!
+	// 1. Commit a public Memory file!
 	remOut, err := mem.Remember(ctx, memory.RememberInput{
 		Shard:  "public-docs",
 		Path:   "guide.md",
@@ -93,58 +90,6 @@ func TestFourPillarsBwebPublishSecretVaultAndFragmentVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Remember: %v", err)
 	}
-
-	pubBody, _ := json.Marshal(PublishSiteInput{
-		Memory: "public-docs",
-		Hosts:  []string{"docs.nektar.run"},
-	})
-	pubReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/bweb/publish", bytes.NewReader(pubBody))
-	pubReq.Header.Set("Authorization", "Bearer op-tok")
-	pubResp, err := ts.Client().Do(pubReq)
-	if err != nil || pubResp.StatusCode != http.StatusOK {
-		var body []byte
-		if pubResp != nil && pubResp.Body != nil {
-			body, _ = io.ReadAll(pubResp.Body)
-			_ = pubResp.Body.Close()
-		}
-		t.Fatalf("POST /v1/bweb/publish failed: status=%v body=%s err=%v", pubResp, string(body), err)
-	}
-	var pubOut PublishSiteOutput
-	_ = json.NewDecoder(pubResp.Body).Decode(&pubOut)
-	_ = pubResp.Body.Close()
-	if !pubOut.OK || len(pubOut.SiteID) != 64 || !strings.HasPrefix(pubOut.Topic, "tm_bweb_") || !strings.HasPrefix(pubOut.BdnsTXT, "v=bweb1 site=") {
-		t.Fatalf("unexpected PublishSiteOutput: %+v", pubOut)
-	}
-
-	// Verify Host-routed bweb (bweb/docs/server.md) serves ETag, Bweb-Site, and Bweb-Root,
-	// plus loopback GET /v1/check and GET /v1/advertised (bweb/docs/check.md)!
-	gReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/guide.md", nil)
-	gReq.Host = "docs.nektar.run"
-	gResp, err := ts.Client().Do(gReq)
-	if err != nil || gResp.StatusCode != http.StatusOK {
-		t.Fatalf("Host-routed GET bweb object failed: resp=%v err=%v", gResp, err)
-	}
-	rawGuide, _ := io.ReadAll(gResp.Body)
-	_ = gResp.Body.Close()
-	if !strings.Contains(string(rawGuide), "LightBSV overlay-engine") {
-		t.Fatalf("unexpected bweb body %q", string(rawGuide))
-	}
-	if gResp.Header.Get("ETag") == "" {
-		t.Fatalf("missing bweb ETag header: %+v", gResp.Header)
-	}
-
-	parsedTS, _ := url.Parse(ts.URL)
-	tsHost, tsPort, _ := net.SplitHostPort(parsedTS.Host)
-	chkResp, err := ts.Client().Get(ts.URL + "/v1/check?site=" + pubOut.SiteID + "&addr=" + tsHost + "&port=" + tsPort)
-	if err != nil || chkResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/check failed: resp=%v err=%v", chkResp, err)
-	}
-	_ = chkResp.Body.Close()
-	advResp, err := ts.Client().Get(ts.URL + "/v1/advertised?site=" + pubOut.SiteID)
-	if err != nil || advResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/advertised failed: resp=%v err=%v", advResp, err)
-	}
-	_ = advResp.Body.Close()
 
 	// 2. Store & read secret via `bsecret` Vault KV v2 API without plaintext on disk!
 	putSecBody, _ := json.Marshal(map[string]string{"value": "sk-proj-lightbsv-bsecret"})

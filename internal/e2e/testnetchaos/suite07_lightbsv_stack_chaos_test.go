@@ -116,14 +116,14 @@ func TestTestnetChaos07_LightBSVStackBstore50KiBBwebBfingerBsecretBorg(t *testin
 		t.Logf("[Suite 07] blogs AppendAuditEvent OK: batch=%+v anchor=%+v", batchRes != nil, anchorRes != nil)
 	}
 
-	chkResp, err := seller.TS.Client().Get(seller.TS.URL + "/v1/advertised")
-	if err != nil || chkResp.StatusCode >= 500 {
-		t.Fatalf("GET /v1/advertised failed: resp=%v err=%v", chkResp, err)
+	chkResp, err := seller.TS.Client().Get(hubURL + "/manifest.json")
+	if err != nil || chkResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET Hub /manifest.json failed: resp=%v err=%v", chkResp, err)
 	}
 	advRaw, _ := io.ReadAll(chkResp.Body)
 	_ = chkResp.Body.Close()
 	if !json.Valid(advRaw) {
-		t.Fatalf("/v1/advertised returned non-JSON: %s", string(advRaw))
+		t.Fatalf("Hub /manifest.json returned non-JSON: %s", string(advRaw))
 	}
 
 	// 5. BorgGroup BRC-369 Epoch Rotation: revoke Member B -> epoch 2 key MUST lock out Member B while Member A retains access!

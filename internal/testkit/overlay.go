@@ -671,7 +671,7 @@ func (ov *LightBSVOverlay) recordAdmittedLocked(
 	}
 	storedBEEF := subBEEF
 	if tx.MerklePath != nil {
-		if alone, err := bstack.AloneBEEF(tx); err == nil {
+		if alone, err := tx.BEEF(); err == nil {
 			storedBEEF = alone
 		}
 	}

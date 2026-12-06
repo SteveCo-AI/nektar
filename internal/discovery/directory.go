@@ -115,7 +115,6 @@ type Service struct {
 	withholdings       []WithholdingWarning
 	localHandle        string
 	localPublicURL     string
-	localOverlayLookup bstack.OverlayLookupFunc
 	localBboxOffice    string
 	activeHostsCache   []string
 	activeHostsCacheAt       time.Time

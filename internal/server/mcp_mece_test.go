@@ -80,10 +80,10 @@ func TestMCPMECESurfaceAndTokenBudget(t *testing.T) {
 		t.Fatalf("expected compact MECE MCP tools/list JSON (<= 18KB), got %d bytes", len(rawJSON))
 	}
 
-	// 2. Operator profile MUST expose exactly 12 MECE tools (+ security, publishSite).
+	// 2. Operator profile MUST expose exactly 11 MECE tools (10 agent + security).
 	tbOp := newMECETestToolbox(t, "operator")
-	if got := len(tbOp.ListTools()); got != 12 {
-		t.Fatalf("expected exactly 12 MECE operator tools, got %d", got)
+	if got := len(tbOp.ListTools()); got != 11 {
+		t.Fatalf("expected exactly 11 MECE operator tools, got %d", got)
 	}
 
 	// 3. Unified verify tool handles nektarx1.* box receipt tokens gracefully (no unknown-prefix crash).

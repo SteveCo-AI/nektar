@@ -37,10 +37,11 @@ func (a *App) buildMux() http.Handler {
 	a.registerDiscoveryAndToolRoutes(mux)
 	a.registerNetworkRoutes(mux)
 
-	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, Bweb Sites, BRC-167 CHIRP & Receipts REST API.
+	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, BRC-167 CHIRP & Receipts REST API.
 	a.registerMemoryRESTRoutes(mux)
 	a.registerSecretVaultRoutes(mux)
-	a.registerBwebAndVerifyPortalRoutes(mux)
+	mux.HandleFunc("GET /verify", a.handleFragmentVerifyPortal)
+	mux.HandleFunc("HEAD /verify", a.handleFragmentVerifyPortal)
 	if a.mem != nil && a.mem.Objects() != nil {
 		mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(a.mem.Objects(), a.mem.IsPublicChirp))
 	}
@@ -499,9 +500,6 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /events", a.withAuth(http.HandlerFunc(a.handleDashboardSSE)))
 
 	serveUI := func(w http.ResponseWriter, r *http.Request) {
-		if a.serveHostBwebIfMatched(w, r) {
-			return
-		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return

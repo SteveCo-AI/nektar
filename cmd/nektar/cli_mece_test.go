@@ -90,7 +90,6 @@ func TestCLIHelpCoversAllCommandsAndSubcommands(t *testing.T) {
 		{"dock", "--help"},
 		{"dock", "hook", "--help"},
 		{"ops", "--help"},
-		{"ops", "bweb", "--help"},
 		{"ops", "backup", "--help"},
 		{"ops", "service", "--help"},
 		{"ops", "zk", "--help"},

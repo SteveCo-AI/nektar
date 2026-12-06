@@ -31,6 +31,7 @@ type DoctorCheck struct {
 }
 
 type doctorWalletSummary struct {
+	network          string
 	addr             string
 	spendable        uint64
 	confirmed        uint64
@@ -61,8 +62,11 @@ func doctorWalletCheck(ws doctorWalletSummary, balErr error) (DoctorCheck, strin
 			Detail: fmt.Sprintf("%d sats (%d confirmed / %d unproven) on %d UTXO(s) — fuel=%d proven/%d unproven", ws.spendable, ws.confirmed, ws.unproven, ws.spendableCount, ws.provenFuel, ws.unprovenFuel),
 		}, ""
 	default:
-		return DoctorCheck{Name: "wallet", Status: "amber", Detail: fmt.Sprintf("0 sats at %s", ws.addr)},
-			"Fund wallet via 1-click Testnet Faucet or `nektar serve` dashboard"
+		next := "Fund wallet from BSV Desktop (`nektar wallet fund --from-desktop --sats 10000`) or send BSV to " + ws.addr
+		if ws.network == "testnet" {
+			next = "Claim free Testnet sats in Dashboard Wallet (or fund from BSV Desktop / " + ws.addr + ")"
+		}
+		return DoctorCheck{Name: "wallet", Status: "amber", Detail: fmt.Sprintf("0 sats at %s", ws.addr)}, next
 	}
 }
 
@@ -83,12 +87,12 @@ func doctorDesktopCheck(walletMode string, desktopProbe nwallet.DesktopProbeStat
 	case desktopProbe.Available:
 		next := ""
 		if spendableSats == 0 {
-			next = "Fund from BSV Desktop in 1 click: `nektar wallet fund --from-desktop --sats 25000` (or restart with `nektar up --wallet client`)"
+			next = "Fund from BSV Desktop in 1 click: `nektar wallet fund --from-desktop --sats 10000` (or restart with `nektar up --wallet client`)"
 		}
 		return DoctorCheck{
 			Name:   "bsv_desktop",
 			Status: "green",
-			Detail: fmt.Sprintf("BSV Desktop detected on %s (%s) — 1-click BRC-29 bridge ready (`nektar wallet fund --from-desktop --sats 25000` | `sweep --to-desktop`, or `--wallet client` for direct custody)", desktopProbe.WireURL, desktopProbe.Network),
+			Detail: fmt.Sprintf("BSV Desktop detected on %s (%s) — 1-click BRC-29 bridge ready (`nektar wallet fund --from-desktop --sats 10000` | `sweep --to-desktop`, or `--wallet client` for direct custody)", desktopProbe.WireURL, desktopProbe.Network),
 		}, next
 	default:
 		return DoctorCheck{
@@ -691,6 +695,7 @@ func (tb *Toolbox) ExecDoctorWithInput(ctx context.Context, in DoctorToolInput) 
 	unsettledAnchors, _ := tb.mem.DB().CountUnsettledAnchors() //nolint:contextcheck // store.DB has no ctx
 	zcSats, zcCount := tb.mem.Chain().ZeroConfExposure()
 	wChk, wStep := doctorWalletCheck(doctorWalletSummary{
+		network:          tb.mem.Chain().Network(),
 		addr:             addr,
 		spendable:        bal.SpendableSats,
 		confirmed:        bal.ConfirmedSats,

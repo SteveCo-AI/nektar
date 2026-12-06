@@ -42,9 +42,16 @@ func cmdMCP(args []string) error {
 		dir = defaultDataDirForNetwork(effNet)
 	}
 	// One brain, many mouths: transparently bridge stdio -> live daemon `/mcp` across Mainnet or Testnet!
+	// When launched without an explicit --network or NEKTAR_NETWORK override, pass expectedNetwork=""
+	// so open IDE sessions seamlessly hot-rebind across `nektar switch-network` instead of throwing
+	// ERR_CROSS_NETWORK_ARTIFACT.
+	pinNet := *netName
+	if pinNet == "" {
+		pinNet = os.Getenv("NEKTAR_NETWORK")
+	}
 	if !*direct {
 		if info, ok := detectDaemon(effDir, effNet); ok {
-			return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, effNet, os.Stdin, os.Stdout)
+			return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, pinNet, os.Stdin, os.Stdout)
 		}
 		// Auto-spawn a shared background daemon on demand so IDE/agent windows never collide on instance.lock!
 		if effNet != "memory" && os.Getenv("NEKTAR_MCP_NO_AUTOSTART") != "1" && os.Getenv("NEKTAR_EPHEMERAL") != "1" {
@@ -54,7 +61,7 @@ func cmdMCP(args []string) error {
 				DataDir: effDir,
 				Quiet:   true,
 			}); err == nil && info != nil {
-				return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, effNet, os.Stdin, os.Stdout)
+				return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, pinNet, os.Stdin, os.Stdout)
 			}
 		}
 	}

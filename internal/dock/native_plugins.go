@@ -68,7 +68,7 @@ func stripLegacyHermesMemoryBlock(content string) string {
 	return stripInlineHermesNektarProvider(next)
 }
 
-func wireHermesConfigYaml(cfgPath, liveURL string, dry, uninstall bool) (bool, error) {
+func wireHermesConfigYaml(cfgPath, liveURL, tok string, dry, uninstall bool) (bool, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
@@ -78,10 +78,18 @@ func wireHermesConfigYaml(cfgPath, liveURL string, dry, uninstall bool) (bool, e
 		return uninstallHermesConfigYaml(cfgPath, content, dry)
 	}
 	// Pure MCP + Skill: automatically strip any legacy Python memory.provider=nektar block
-	// (restoring prior provider if recorded) and wire mcp_servers.nektar cleanly.
+	// and always refresh our managed `# BEGIN NEKTAR MCP` block so Testnet <-> Mainnet port switches
+	// and auth tokens update Hermes cleanly instead of pinning it to its first port forever!
 	next := stripLegacyHermesMemoryBlock(content)
-	if !isHermesMCPDocked(next) {
-		next = buildHermesMcpContent(next, liveURL)
+	if reHermesMcpBlock.MatchString(next) {
+		next = reHermesMcpBlock.ReplaceAllString(next, "")
+		next = strings.TrimRight(next, "\n") + "\n"
+		if strings.TrimSpace(next) == "" {
+			next = ""
+		}
+		next = buildHermesMcpContent(next, liveURL, tok)
+	} else if !isHermesMCPDocked(next) {
+		next = buildHermesMcpContent(next, liveURL, tok)
 	}
 	if next == content {
 		return false, nil
@@ -113,7 +121,7 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
 }
 
-func buildHermesMcpContent(content, liveURL string) string {
+func buildHermesMcpContent(content, liveURL, tok string) string {
 	mcpURL := strings.TrimRight(strings.TrimSpace(liveURL), "/")
 	if mcpURL == "" {
 		mcpURL = "http://127.0.0.1:18420"
@@ -121,15 +129,19 @@ func buildHermesMcpContent(content, liveURL string) string {
 	if !strings.HasSuffix(mcpURL, "/mcp") {
 		mcpURL += "/mcp"
 	}
+	authLines := ""
+	if strings.TrimSpace(tok) != "" {
+		authLines = "    headers:\n      Authorization: \"Bearer " + strings.TrimSpace(tok) + "\"\n"
+	}
 	if !reHermesMcpKey.MatchString(content) {
-		block := "# BEGIN NEKTAR MCP\nmcp_servers:\n  nektar:\n    url: " + mcpURL + "\n    enabled: true\n# END NEKTAR MCP\n"
+		block := "# BEGIN NEKTAR MCP\nmcp_servers:\n  nektar:\n    url: " + mcpURL + "\n    enabled: true\n" + authLines + "# END NEKTAR MCP\n"
 		if strings.TrimSpace(content) == "" {
 			return block
 		}
 		return strings.TrimRight(content, "\n") + "\n\n" + block
 	}
 	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines)+6)
+	out := make([]string, 0, len(lines)+8)
 	inserted := false
 	for _, ln := range lines {
 		out = append(out, ln)
@@ -140,15 +152,21 @@ func buildHermesMcpContent(content, liveURL string) string {
 				"  nektar:",
 				"    url: "+mcpURL,
 				"    enabled: true",
-				"  # END NEKTAR MCP",
 			)
+			if strings.TrimSpace(tok) != "" {
+				out = append(out,
+					"    headers:",
+					"      Authorization: \"Bearer "+strings.TrimSpace(tok)+"\"",
+				)
+			}
+			out = append(out, "  # END NEKTAR MCP")
 			inserted = true
 		}
 	}
 	return strings.Join(out, "\n")
 }
 
-func dockHermes(hermesDir, liveURL string, dry, uninstall bool) ApplyResult {
+func dockHermes(hermesDir, liveURL, tok string, dry, uninstall bool) ApplyResult {
 	// Pure MCP + Skill integration (zero Python plugin API coupling across Hermes upgrades).
 	// Also cleans up any legacy Python plugin directories left by earlier Nektar builds.
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
@@ -171,7 +189,7 @@ func dockHermes(hermesDir, liveURL string, dry, uninstall bool) ApplyResult {
 			res.Notes = append(res.Notes, "cleaned legacy plugin -> "+legacy)
 		}
 	}
-	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, dry, uninstall); cErr != nil {
+	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, tok, dry, uninstall); cErr != nil {
 		res.Error = cErr.Error()
 		res.Notes = append(res.Notes, "config.yaml error: "+cErr.Error())
 		return res
@@ -483,7 +501,8 @@ func buildOpenAIDockFiles(exePath, liveURL, tok string) ([]byte, []byte) {
 			"l0ProxyBaseUrl": proxyURL,
 		},
 	}
-	if tok != "" && !isLoopbackURL(liveURL) {
+	if tok != "" {
+		envBody += fmt.Sprintf("NEKTAR_API_TOKEN=%q\n", tok)
 		if sh, ok := mcpDoc["openaiAgentsSDK"].(map[string]any)["streamableHttp"].(map[string]any); ok {
 			sh["headers"] = map[string]string{"Authorization": "Bearer " + tok}
 		}

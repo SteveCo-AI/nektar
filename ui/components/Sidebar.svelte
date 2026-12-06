@@ -62,8 +62,10 @@
       window.location.href = res.data.url
       return
     }
-    switchMsg = `Active profile set to ${res.data.network.toUpperCase()} (:${res.data.port})`
-    switchOpen = false
+    const startErr = (res.data as { startError?: string }).startError
+    switchMsg = startErr
+      ? `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}), but daemon failed to start: ${startErr}`
+      : `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}). Start with: nektar up --network ${res.data.network}${res.data.network === 'main' ? ' --confirm I_UNDERSTAND' : ''}`
   }
 </script>
 

@@ -409,13 +409,17 @@ func RunStdioBridgeForNetwork(ctx context.Context, daemonURL, bearerToken, expec
 
 		resp, err := postBridgeLine(ctx, hc, endpoint, bearerToken, line)
 		if err != nil {
-			// On connection refused / daemon restart, re-discover the live daemon once and retry ONLY if network matches!
+			// On connection refused / daemon restart, re-discover the live daemon once.
+			// When expectedNetwork is explicitly pinned (--network / NEKTAR_NETWORK), enforce strict match;
+			// otherwise (default `nektar mcp`), hot-rebind seamlessly across `nektar switch-network`!
 			if info, ok := detectLiveDaemonFn(""); ok && info != nil && strings.TrimSpace(info.URL) != "" {
-				if mErr := verifyDaemonNetworkMatch(hc, info.URL, expectedNetwork); mErr != nil {
-					if hasID {
-						writeJSONRPCBridgeError(out, reqID, -32000, mErr.Error())
+				if strings.TrimSpace(expectedNetwork) != "" {
+					if mErr := verifyDaemonNetworkMatch(hc, info.URL, expectedNetwork); mErr != nil {
+						if hasID {
+							writeJSONRPCBridgeError(out, reqID, -32000, mErr.Error())
+						}
+						return mErr
 					}
-					return mErr
 				}
 				endpoint = strings.TrimRight(info.URL, "/") + "/mcp"
 				if info.AuthToken != "" {

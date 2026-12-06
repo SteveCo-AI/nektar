@@ -317,7 +317,7 @@ func Apply(opts Options, targets []string) []ApplyResult {
 	// Hermes Agent (HERMES_HOME, Windows %LOCALAPPDATA%\hermes, or ~/.hermes)
 	hermesDir := resolveHermesDir(home)
 	if (explicit && selected["hermes"]) || (!explicit && dirExists(hermesDir)) {
-		results = append(results, dockHermes(hermesDir, liveURL, opts.Dry, opts.Uninstall))
+		results = append(results, dockHermes(hermesDir, liveURL, opts.Token, opts.Dry, opts.Uninstall))
 	}
 
 	// OpenClaw (~/.openclaw/plugins/nektar + openclaw.json slot merge)

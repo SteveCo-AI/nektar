@@ -18,7 +18,7 @@
 
 <script lang="ts">
   import type { State } from '../lib/types'
-  import { operatorFetch } from '../lib/api'
+  import { operatorFetch, switchNetworkProfile } from '../lib/api'
   import { fmtSats, shortHash } from '../lib/format'
 
   interface Props {
@@ -191,6 +191,37 @@
     }
   }
 
+  let switchingNet = $state(false)
+
+  async function switchToDesktopNetwork() {
+    if (!desktopProbe?.network) return
+    const dtIsMain = desktopProbe.network.toLowerCase() === 'main' || desktopProbe.network.toLowerCase() === 'mainnet'
+    const target: 'main' | 'test' = dtIsMain ? 'main' : 'test'
+    if (dtIsMain) {
+      const ok = await onConfirm(
+        'Switch to BSV Mainnet',
+        'Start Nektar on BSV Mainnet (:18420) so it matches BSV Desktop? Seller-only zero-risk policy is armed by default until you fund it.'
+      )
+      if (!ok) return
+    }
+    switchingNet = true
+    try {
+      const res = await switchNetworkProfile(target, dtIsMain ? 'I_UNDERSTAND' : undefined)
+      if (!res || !res.ok) {
+        onToast(res?.data?.error ?? 'Network switch failed', true)
+        return
+      }
+      if (res.data.daemonLive && res.data.url) {
+        onToast(`Opening Nektar ${res.data.network.toUpperCase()}…`)
+        window.location.href = res.data.url
+        return
+      }
+      onToast(`Switched active profile to ${res.data.network.toUpperCase()} (:${res.data.port})`)
+    } finally {
+      switchingNet = false
+    }
+  }
+
   async function sweepAll(toDesktop: boolean) {
     const dest = sendTo.trim()
     if (!toDesktop && !dest) return onToast('Enter destination address', true)
@@ -205,11 +236,17 @@
     try {
       const r = await operatorFetch('POST', '/v1/wallet/sweep', payload, 'Authorize full wallet sweep')
       if (!r) return
-      const j = (await r.json().catch(() => ({}))) as { sweptSats?: number; error?: string }
-      if (!r.ok) onToast(j.error ?? `Sweep failed (${r.status})`, true)
-      else {
+      const j = (await r.json().catch(() => ({}))) as {
+        sweptSats?: number
+        partialRecoveryPending?: boolean
+        partialRecoveryNote?: string
+        error?: string
+      }
+      if (!r.ok) {
+        onToast(j.partialRecoveryNote ?? j.error ?? `Sweep failed (${r.status})`, true)
+      } else {
         onCloseSheet()
-        onToast(`Swept ${fmtSats(j.sweptSats ?? 0)} sats ✓`)
+        onToast(j.partialRecoveryPending && j.partialRecoveryNote ? j.partialRecoveryNote : `Swept ${fmtSats(j.sweptSats ?? 0)} sats ✓`)
         await onRefreshAll()
       }
     } finally {
@@ -281,6 +318,8 @@
             <span class="dt-ok">● Connected on {desktopProbe.wireUrl} ({desktopProbe.network || s.network})</span>
           {:else if desktopProbe?.available && desktopNetworkMismatch}
             <span class="dt-warn">● Network mismatch: BSV Desktop is on {desktopProbe.network}, Nektar is on {s.network}</span>
+          {:else if desktopProbe?.error}
+            <span class="dt-off">○ BSV Desktop on {desktopProbe.wireUrl || '127.0.0.1:3321'}: {desktopProbe.error}</span>
           {:else}
             <span class="dt-off">○ Not detected on 127.0.0.1:3321 — open BSV Desktop / Metanet Desktop, then click Recheck</span>
           {/if}
@@ -291,8 +330,33 @@
       </button>
     </div>
 
+    {#if desktopProbe?.available && desktopNetworkMismatch}
+      <div class="dt-mismatch-cta">
+        <button type="button" class="pri-btn" onclick={() => void switchToDesktopNetwork()} disabled={switchingNet || busy}>
+          {switchingNet
+            ? 'Switching…'
+            : desktopProbe.network?.toLowerCase().startsWith('main')
+              ? 'Switch Nektar to Mainnet & Connect'
+              : 'Switch Nektar to Testnet & Connect'}
+        </button>
+      </div>
+    {/if}
+
     <div class="dt-opt">
-      <div class="dt-opt-lbl">Option 1 — Top up Nektar hot wallet (1 click)</div>
+      <div class="dt-opt-lbl">Option 1 — Top up Nektar wallet (recommended · 1 click, 1 popup)</div>
+      <div class="dt-presets">
+        {#each ['1000', '5000', '10000', '25000'] as preset (preset)}
+          <button
+            type="button"
+            class="mini"
+            class:on={desktopSats === preset}
+            onclick={() => (desktopSats = preset)}
+            disabled={busy}
+          >
+            {fmtSats(Number(preset))}
+          </button>
+        {/each}
+      </div>
       <div class="srow">
         <input class="in" type="number" min="100" bind:value={desktopSats} placeholder="Satoshis" />
         <button
@@ -306,7 +370,7 @@
     </div>
 
     <div class="dt-opt dt-opt-sep">
-      <div class="dt-opt-lbl">Option 2 — Direct BSV Desktop custody (zero local keys in Nektar)</div>
+      <div class="dt-opt-lbl">Advanced — External signer custody (zero local keys in Nektar)</div>
       <div class="addr-row">
         <code class="mono">{directCustodyCmd}</code>
         <button type="button" class="mini" onclick={copyCustodyCmd}>

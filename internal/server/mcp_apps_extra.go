@@ -65,17 +65,14 @@ input[type=range]{width:100%;accent-color:var(--amber)}
     return r;
   }
   function callTool(name, args){ return rpc('tools/call', {name:name, arguments:args||{}}).then(extract); }
-  function qrMatrixSVG(addr){
-    if (!addr) return '';
-    var cells = '', n = 13;
-    for (var y=0;y<n;y++){
-      for (var x=0;x<n;x++){
-        var finder = (x<3&&y<3)||(x>=n-3&&y<3)||(x<3&&y>=n-3);
-        var h = addr.charCodeAt((x*7 + y*13) % addr.length) ^ ((x+1)*(y+3));
-        if (finder || (h & 1) === 0) cells += '<rect x="'+(x*5)+'" y="'+(y*5)+'" width="4" height="4" rx="1"/>';
-      }
+  function qrDisplayHTML(qrSvg, addr){
+    if (qrSvg && String(qrSvg).indexOf('<svg') === 0) {
+      return '<div style="width:84px;height:84px;background:#fff;padding:4px;border-radius:8px;overflow:hidden">'
+        + String(qrSvg).replace('<svg ', '<svg style="width:100%;height:100%;display:block" ')
+        + '</div>';
     }
-    return '<svg width="68" height="68" viewBox="0 0 65 65" style="background:#fff;fill:#111;padding:3px;border-radius:6px">' + cells + '</svg>';
+    if (!addr) return '';
+    return '<div class="sub" style="max-width:96px;text-align:center">Copy address to fund</div>';
   }
 
   function refreshAll(){
@@ -129,7 +126,7 @@ input[type=range]{width:100%;accent-color:var(--amber)}
       + '<div class="sub">Confirmed: ' + esc(conf) + ' sats · Fuel Pool: ' + esc(fuel) + '/64 UTXOs</div>'
       + '<div class="bar ' + (isMain ? 'emerald' : '') + '"><i style="width:' + fuelPct + '%"></i></div>'
       + (addr ? '<div class="addr-box mono">' + esc(addr) + '</div>' : '')
-      + '</div><div>' + qrMatrixSVG(addr) + '</div></div>'
+      + '</div><div>' + qrDisplayHTML(f.qrSvg, addr) + '</div></div>'
       + '<div class="card"><div class="row"><strong>Semantic Recall</strong>' + semPill + '</div></div>'
       + '<div class="card"><div class="row"><strong>Pending SpendPolicy Approvals (' + esc(state.approvals.length) + ')</strong>'
       + '<button id="btn-kill" class="' + (state.killSwitch ? 'em' : 'danger') + '">' + (state.killSwitch ? '▶ Resume Spending (KILL Active)' : '⛔ KILL Switch') + '</button></div>'

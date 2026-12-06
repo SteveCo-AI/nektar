@@ -107,13 +107,39 @@
     await loadActions()
   }
 
+  const desktopNetworkMismatch = $derived.by(() => {
+    if (!desktopProbe?.available || !desktopProbe.network) return false
+    const dtNet = desktopProbe.network.toLowerCase()
+    const myNet = s.network.toLowerCase()
+    return (dtNet === 'main' || dtNet === 'mainnet') !== (myNet === 'main' || myNet === 'mainnet')
+  })
+
+  async function claimTestnetFaucet() {
+    busy = true
+    try {
+      const r = await fetch('/v1/onboard/faucet', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })
+      const j = (await r.json().catch(() => ({}))) as { sats?: number; txid?: string; error?: string }
+      if (!r.ok) onToast(j.error ?? `Faucet unavailable (${r.status})`, true)
+      else {
+        onToast(`Claimed ${fmtSats(j.sats ?? 0)} free Testnet sats ✓`)
+        await refreshAll()
+      }
+    } finally {
+      busy = false
+    }
+  }
+
   onMount(() => {
     void loadActions()
     if (!isDesktopCustody) {
-      void probeDesktop()
-      if (s.treasury.sats === 0) {
-        sheet = 'receive'
-      }
+      void probeDesktop().then(() => {
+        if (s.treasury.sats === 0 && sheet === 'none') {
+          const dtNet = (desktopProbe?.network ?? '').toLowerCase()
+          const myNet = s.network.toLowerCase()
+          const matches = (dtNet === 'main' || dtNet === 'mainnet') === (myNet === 'main' || myNet === 'mainnet')
+          sheet = desktopProbe?.available && (!dtNet || matches) ? 'desktop' : 'receive'
+        }
+      })
     }
   })
 
@@ -314,9 +340,18 @@
             >
               BSV Desktop
               {#if desktopProbe?.available}
-                <span class="dt-dot" aria-label="BSV Desktop detected"></span>
+                <span
+                  class="dt-dot"
+                  class:warn={desktopNetworkMismatch}
+                  aria-label={desktopNetworkMismatch ? 'BSV Desktop network mismatch' : 'BSV Desktop connected'}
+                ></span>
               {/if}
             </button>
+            {#if s.network === 'testnet' && s.treasury.sats === 0}
+              <button type="button" class="btn-pri sm" onclick={() => void claimTestnetFaucet()} disabled={busy}>
+                {busy ? 'Claiming…' : 'Free Testnet sats'}
+              </button>
+            {/if}
           {/if}
           <button type="button" class="btn-sec sm" onclick={() => void syncWallet(false)} disabled={busy}>{busy ? 'Checking…' : 'Check deposits'}</button>
         </div>
@@ -591,6 +626,9 @@
     border-radius: 50%;
     background: var(--ok);
     display: inline-block;
+  }
+  .dt-dot.warn {
+    background: var(--amber, #f59e0b);
   }
   .act-bar {
     display: flex;

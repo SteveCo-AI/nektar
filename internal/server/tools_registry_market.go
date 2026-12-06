@@ -350,6 +350,11 @@ func (tb *Toolbox) ExecFund(ctx context.Context, in FundToolInput) (map[string]a
 			"txCount":    txCount,
 		},
 	}
+	if addr != "" {
+		if qrSVG, qErr := core.RenderQRSVG("bitcoin:" + addr); qErr == nil && qrSVG != "" {
+			out["qrSvg"] = qrSVG
+		}
+	}
 	if refreshAnchorsErr != "" {
 		out["refreshAnchorProofsError"] = refreshAnchorsErr
 	}

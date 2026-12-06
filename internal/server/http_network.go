@@ -9,17 +9,20 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/dock"
 )
 
 // SwitchNetworkInput configures an atomic 1-toggle profile switch (`POST /v1/network/switch` or MCP `_app_switch_network`).
 type SwitchNetworkInput struct {
 	Network string `json:"network"`
 	Confirm string `json:"confirm,omitempty"`
+	Start   *bool  `json:"start,omitempty"` // default true outside isolated tests: spawn target daemon & re-dock
 }
 
 // UpdateSpendGuardInput updates live SpendGuard caps (`POST /v1/wallet/spendguard` or MCP `_app_update_spendguard`).
@@ -191,7 +194,8 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 	targetURL := fmt.Sprintf("http://127.0.0.1:%d", spec.DefaultHTTPPort)
 	targetDir := core.ProfileDataDir("", raw)
 	profRec := core.ActiveProfile{Network: raw, MainnetConfirm: raw == "main"}
-	if os.Getenv("NEKTAR_ISOLATED_DAEMON") != "1" && !strings.HasPrefix(tb.dataDir, os.TempDir()) {
+	isolated := os.Getenv("NEKTAR_ISOLATED_DAEMON") == "1" || strings.HasPrefix(tb.dataDir, os.TempDir())
+	if !isolated {
 		if err := core.WriteActiveProfile("", profRec); err != nil {
 			return nil, err
 		}
@@ -199,13 +203,58 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 		// Isolated test harness: persist active-profile.json inside parent of dataDir so tests never touch ~/.nektar.
 		_ = core.WriteActiveProfile(filepath.Dir(tb.dataDir), profRec)
 	}
+	daemonLive := probeLocalSiblingHealth(spec.DefaultHTTPPort, raw)
+	wantStart := !isolated && (in.Start == nil || *in.Start)
+	var startErr string
+	if !daemonLive && wantStart {
+		if exePath, eErr := os.Executable(); eErr == nil && exePath != "" {
+			upArgs := []string{"up", "--network", raw, "--no-open", "--no-dock", "--json"}
+			if raw == "main" {
+				upArgs = append(upArgs, "--confirm", "I_UNDERSTAND")
+			}
+			sCtx, sCancel := context.WithTimeout(context.Background(), 20*time.Second)
+			cmd := exec.CommandContext(sCtx, exePath, upArgs...)
+			cmd.Env = os.Environ()
+			if outBytes, runErr := cmd.CombinedOutput(); runErr != nil {
+				startErr = strings.TrimSpace(string(outBytes))
+				if startErr == "" {
+					startErr = runErr.Error()
+				}
+			}
+			sCancel()
+			daemonLive = probeLocalSiblingHealth(spec.DefaultHTTPPort, raw)
+		}
+	}
+	if !isolated {
+		// Re-dock installed AI apps onto the newly selected network's deterministic port & token.
+		if exePath, eErr := os.Executable(); eErr == nil && exePath != "" {
+			home, _ := os.UserHomeDir()
+			tok, _, _ := ResolveOrGenerateTokens(targetDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
+			if info, ok := DetectLiveDaemon(targetDir); ok && info != nil {
+				if info.URL != "" {
+					targetURL = info.URL
+				}
+				if info.AuthToken != "" {
+					tok = info.AuthToken
+				}
+				_ = WriteActiveDaemonPointer("", targetDir, *info)
+			}
+			_ = dock.Apply(dock.Options{
+				Home:    home,
+				ExePath: exePath,
+				LiveURL: targetURL,
+				Token:   tok,
+			}, []string{"auto"})
+		}
+	}
 	if tb.sessionAudit != nil {
 		_, _ = tb.sessionAudit.AppendEvent("network_switch", map[string]any{
 			"targetNetwork": raw,
 			"targetPort":    spec.DefaultHTTPPort,
+			"daemonLive":    daemonLive,
 		})
 	}
-	return map[string]any{
+	res := map[string]any{
 		"ok":          true,
 		"switched":    true,
 		"network":     raw,
@@ -215,9 +264,13 @@ func (tb *Toolbox) ExecSwitchNetwork(_ context.Context, in SwitchNetworkInput) (
 		"hubPort":     spec.DefaultHTTPPort + 1,
 		"url":         targetURL,
 		"dataDir":     targetDir,
-		"daemonLive":  probeLocalSiblingHealth(spec.DefaultHTTPPort, raw),
+		"daemonLive":  daemonLive,
 		"explorerUrl": spec.WoCBaseURL,
-	}, nil
+	}
+	if startErr != "" {
+		res["startError"] = startErr
+	}
+	return res, nil
 }
 
 func (tb *Toolbox) ExecUpdateSpendGuard(_ context.Context, in UpdateSpendGuardInput) (map[string]any, error) {

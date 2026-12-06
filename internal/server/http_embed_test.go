@@ -68,45 +68,45 @@ func TestEmbedRESTStatusConfigAndReindex(t *testing.T) {
 	}
 	h := app.Handler()
 
-	// 1. GET /v1/embed/status before config -> bm25_only
-	req := httptest.NewRequest(http.MethodGet, "/v1/embed/status", nil)
+	// 1. GET /v1/embeddings/status before config -> bm25_only
+	req := httptest.NewRequest(http.MethodGet, "/v1/embeddings/status", nil)
 	req.Header.Set("Authorization", "Bearer ag-secret")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /v1/embed/status expected 200, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("GET /v1/embeddings/status expected 200, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Agent token MUST be rejected on POST /v1/embed/config (operator-only!)
+	// 2. Agent token MUST be rejected on POST /v1/embeddings/config (operator-only!)
 	cfgBody, _ := json.Marshal(map[string]any{
 		"provider": "ollama",
 		"baseUrl":  ollama.URL,
 		"model":    "bge-m3",
 	})
-	reqAg := httptest.NewRequest(http.MethodPost, "/v1/embed/config", bytes.NewReader(cfgBody))
+	reqAg := httptest.NewRequest(http.MethodPost, "/v1/embeddings/config", bytes.NewReader(cfgBody))
 	reqAg.Header.Set("Authorization", "Bearer ag-secret")
 	recAg := httptest.NewRecorder()
 	h.ServeHTTP(recAg, reqAg)
 	if recAg.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 for agent token on POST /v1/embed/config, got %d", recAg.Code)
+		t.Fatalf("expected 403 for agent token on POST /v1/embeddings/config, got %d", recAg.Code)
 	}
 
 	// 3. Operator configures local Ollama bge-m3 -> hot-activates!
-	reqOp := httptest.NewRequest(http.MethodPost, "/v1/embed/config", bytes.NewReader(cfgBody))
+	reqOp := httptest.NewRequest(http.MethodPost, "/v1/embeddings/config", bytes.NewReader(cfgBody))
 	reqOp.Header.Set("Authorization", "Bearer op-secret")
 	recOp := httptest.NewRecorder()
 	h.ServeHTTP(recOp, reqOp)
 	if recOp.Code != http.StatusOK {
-		t.Fatalf("POST /v1/embed/config expected 200, got %d: %s", recOp.Code, recOp.Body.String())
+		t.Fatalf("POST /v1/embeddings/config expected 200, got %d: %s", recOp.Code, recOp.Body.String())
 	}
 
 	// 4. Synchronous reindex embeds the pre-existing private fragment & returns 100% coverage!
-	reqIdx := httptest.NewRequest(http.MethodPost, "/v1/embed/reindex", bytes.NewReader([]byte(`{"wait":true}`)))
+	reqIdx := httptest.NewRequest(http.MethodPost, "/v1/embeddings/reindex", bytes.NewReader([]byte(`{"wait":true}`)))
 	reqIdx.Header.Set("Authorization", "Bearer op-secret")
 	recIdx := httptest.NewRecorder()
 	h.ServeHTTP(recIdx, reqIdx)
 	if recIdx.Code != http.StatusOK {
-		t.Fatalf("POST /v1/embed/reindex expected 200, got %d: %s", recIdx.Code, recIdx.Body.String())
+		t.Fatalf("POST /v1/embeddings/reindex expected 200, got %d: %s", recIdx.Code, recIdx.Body.String())
 	}
 	var rep struct {
 		ModelID       string `json:"modelId"`

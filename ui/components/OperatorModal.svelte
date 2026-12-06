@@ -9,10 +9,21 @@
 
   let { mode, title, detail, onResolveToken, onResolveConfirm }: Props = $props()
   let tok = $state('')
+  let inputEl = $state<HTMLInputElement | null>(null)
 
   $effect(() => {
-    if (mode === 'token') tok = ''
+    if (mode === 'token') {
+      tok = ''
+      queueMicrotask(() => inputEl?.focus())
+    }
   })
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && mode !== 'none') {
+      if (mode === 'token') onResolveToken(null)
+      else onResolveConfirm(false)
+    }
+  }
 
   function submitTok(e?: Event) {
     e?.preventDefault()
@@ -23,6 +34,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 {#if mode !== 'none'}
   <!-- svelte-ignore a11y_click_events_have_key_events -->
   <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -32,7 +45,7 @@
       <p class="mut">{detail}</p>
       {#if mode === 'token'}
         <form onsubmit={submitTok} class="form">
-          <input class="in" type="password" bind:value={tok} placeholder="NEKTAR_OPERATOR_TOKEN" autocomplete="current-password" />
+          <input bind:this={inputEl} class="in" type="password" bind:value={tok} placeholder="NEKTAR_OPERATOR_TOKEN" autocomplete="current-password" />
           <div class="acts">
             <button type="button" class="ghost" onclick={() => onResolveToken(null)}>Cancel</button>
             <button type="submit" class="pri" disabled={!tok.trim()}>Authorize</button>

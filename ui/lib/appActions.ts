@@ -1,4 +1,4 @@
-import type { MarketTapeEvent, NavTab, RoleMode, State } from './types'
+import type { MarketTapeEvent, NavTab, State } from './types'
 import { operatorFetch, postJSON } from './api'
 
 export function createAppEventSource(handlers: {
@@ -51,23 +51,6 @@ export interface AppCommandItem {
   run: () => void
 }
 
-export async function approveStarterPolicyAction(network: string | undefined, deps: AppActionDeps): Promise<void> {
-  const body: Record<string, unknown> = { preset: 'both' }
-  if (network === 'main') {
-    const ok = await deps.askConfirm('Mainnet Trading Policy', 'Approve starter Buyer + Seller policy using real BSV?')
-    if (!ok) return
-    body.confirm = 'I_UNDERSTAND'
-  }
-  const r = await operatorFetch('POST', '/v1/onboard/policy-preset', body, 'Approve starter trading policy')
-  if (!r) return
-  const j = (await r.json().catch(() => ({}))) as { policyId?: string; error?: string }
-  if (!r.ok) deps.showToast(j.error ?? `Approval failed (${r.status})`, true)
-  else {
-    deps.showToast('Trading policy enabled')
-    await deps.load()
-  }
-}
-
 export async function forgetMemoryAction(shard: string, seq: number, deps: AppActionDeps): Promise<void> {
   const ok = await deps.askConfirm('Forget memory entry', `Erase local plaintext of ${shard} (#${seq})? Its on-chain hash stays intact.`)
   if (!ok) return
@@ -98,40 +81,32 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
 
 export function buildAppCommands(ctx: {
   s: State | null
-  roleMode: RoleMode
-  setRoleMode: (m: RoleMode) => void
   focusMarket: (mode: 'buy' | 'sell' | 'box') => void
   setTab: (t: NavTab) => void
-  openHubs: () => void
-  openSystem: () => void
+  openMemoriesTab: (listTab: 'memories' | 'receipts') => void
+  openWalletReceive: () => void
+  openSettingsSection: (sub: 'general' | 'embeddings' | 'hubs') => void
   openMemoryRepo: (repo: string) => void
-  approveStarterPolicy: () => void
 }): AppCommandItem[] {
-  const { s, roleMode } = ctx
+  const { s } = ctx
   return [
-    { id: 'overview', label: 'Overview · Live Nektar Core', hint: 'Workspace', run: () => ctx.setTab('overview') },
-    { id: 'memories', label: 'Memories & Receipts', hint: 'Ask, save, import & verify', run: () => ctx.setTab('memories') },
+    { id: 'memories', label: 'Memories · Ask, save & import', hint: 'Workspace', run: () => ctx.openMemoriesTab('memories') },
+    { id: 'receipts', label: 'All Receipts · Audit & verify', hint: 'Workspace', run: () => ctx.openMemoriesTab('receipts') },
     { id: 'apps', label: 'AI Apps (Dock, Proxy, MCP)', hint: 'Connect Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
-    { id: 'commands', label: 'CLI Commands Reference', hint: 'Copy node-aware commands', run: () => ctx.setTab('commands') },
-    {
-      id: 'role-toggle',
-      label: roleMode === 'ai' ? 'Switch to Operator mode' : 'Switch to AI User mode',
-      hint: 'Workspace focus',
-      run: () => ctx.setRoleMode(roleMode === 'ai' ? 'operator' : 'ai')
-    },
     { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
     { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
     { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') },
-    { id: 'wallet', label: 'Wallet & Spending Limits', hint: 'Economy', run: () => ctx.setTab('wallet') },
-    { id: 'system', label: 'System health & encrypted backups', hint: 'System', run: ctx.openSystem },
-    { id: 'hubs', label: 'Discovery Hubs (optional)', hint: 'Infra', run: ctx.openHubs },
+    { id: 'wallet', label: 'Wallet & Spending Guardrails', hint: 'Economy', run: () => ctx.setTab('wallet') },
+    { id: 'deposit', label: 'Deposit / Receive BSV (QR, address, TxID)', hint: 'Wallet', run: ctx.openWalletReceive },
+    { id: 'embeddings', label: 'Semantic Recall (Ollama / Embeddings)', hint: 'Settings', run: () => ctx.openSettingsSection('embeddings') },
+    { id: 'hubs', label: 'Discovery Hubs & Diagnostics', hint: 'Settings', run: () => ctx.openSettingsSection('hubs') },
+    { id: 'settings', label: 'Settings, Network Switchboard & Backups', hint: 'Settings', run: () => ctx.openSettingsSection('general') },
+    { id: 'docs', label: 'CLI & MCP Reference Docs ↗', hint: 'nektar.run', run: () => window.open('https://nektar.run/docs/', '_blank', 'noreferrer') },
     ...(s?.repos ?? []).map((r) => ({
       id: `repo:${r.repo}`,
       label: `Open Memory: ${r.repo}`,
       hint: `${r.commitCount} rev`,
       run: () => ctx.openMemoryRepo(r.repo)
-    })),
-    { id: 'deposit', label: 'Deposit funds (address / QR / TxID)', hint: 'Wallet', run: () => ctx.setTab('wallet') },
-    { id: 'policy', label: 'Enable starter trading limits', hint: 'Wallet', run: ctx.approveStarterPolicy }
+    }))
   ]
 }

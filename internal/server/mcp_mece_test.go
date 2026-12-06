@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -128,5 +131,75 @@ func TestAppMutationToolsRequireOperatorOrUICapToken(t *testing.T) {
 		MaxFeePerTxSats: 600,
 	}); err != nil {
 		t.Fatalf("expected ExecUpdateSpendGuard with operator auth to succeed, got: %v", err)
+	}
+}
+
+func TestOpenAPIRoutesResolveOnMuxAndSecurityGuards(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer port.Close()
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkt := market.NewEngine(mem, market.DefaultPolicy())
+	app, err := NewApp(mem, mkt, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := app.Handler()
+
+	// 1. Every path + method documented in /v1/openapi.json MUST resolve on mux (never 405 Method Not Allowed).
+	spec := buildOpenAPISpec("http://127.0.0.1:18430")
+	paths, _ := spec["paths"].(map[string]any)
+	for rawPath, rawOps := range paths {
+		if strings.HasPrefix(rawPath, "/v1/repos/") || strings.HasPrefix(rawPath, "/v1/skills/") {
+			t.Fatalf("OpenAPI must not advertise removed legacy route %q", rawPath)
+		}
+		testPath := strings.NewReplacer(
+			"{repo}", "demo",
+			"{token}", "nektarr1.test",
+			"{name}", "node",
+			"{id}", "test-id",
+		).Replace(rawPath)
+		ops, _ := rawOps.(map[string]any)
+		for method := range ops {
+			req := httptest.NewRequest(strings.ToUpper(method), testPath, strings.NewReader(`{}`))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code == http.StatusMethodNotAllowed {
+				t.Fatalf("OpenAPI route %s %s returned 405 Method Not Allowed (body=%s)", strings.ToUpper(method), testPath, rec.Body.String())
+			}
+		}
+	}
+
+	// 2. Default-on JSON CSRF check rejects text/plain across previously uncovered /v1/* prefixes.
+	for _, p := range []string{"/v1/memories/demo/commit", "/v1/embeddings/config", "/v1/boxes/unseal", "/v1/network/switch"} {
+		req := httptest.NewRequest(http.MethodPost, p, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnsupportedMediaType {
+			t.Fatalf("expected 415 on text/plain POST %s, got %d", p, rec.Code)
+		}
+	}
+
+	// 3. Large >8 MiB capsule upload MUST NOT be rejected with 413 Request Entity Too Large on /v1/capsules/inspect.
+	bigPayload := bytes.Repeat([]byte("a"), 9<<20)
+	reqBig := httptest.NewRequest(http.MethodPost, "/v1/capsules/inspect", bytes.NewReader(bigPayload))
+	reqBig.Header.Set("Content-Type", "application/octet-stream")
+	recBig := httptest.NewRecorder()
+	h.ServeHTTP(recBig, reqBig)
+	if recBig.Code == http.StatusRequestEntityTooLarge || recBig.Code == http.StatusUnsupportedMediaType {
+		t.Fatalf("expected >8MiB octet-stream capsule inspect to pass body/CSRF guards (not 413/415), got %d: %s", recBig.Code, recBig.Body.String())
 	}
 }

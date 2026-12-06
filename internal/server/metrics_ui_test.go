@@ -94,15 +94,15 @@ func TestMetricsSummaryAndHubTokenScrape(t *testing.T) {
 		t.Fatalf("unexpected initial hub summary: %+v", sum1.Hubs)
 	}
 
-	// 2. Save hub Bearer token via POST /v1/metrics/hub-token and re-fetch summary -> live remote Prometheus stats!
+	// 2. Save hub Bearer token via PUT /v1/hubs/metrics-token and re-fetch summary -> live remote Prometheus stats!
 	body, _ := json.Marshal(setHubMetricsTokenReq{URL: mockHub.URL, Token: wantTok})
-	reqSet := httptest.NewRequest(http.MethodPost, "/v1/metrics/hub-token", bytes.NewReader(body))
+	reqSet := httptest.NewRequest(http.MethodPut, "/v1/hubs/metrics-token", bytes.NewReader(body))
 	reqSet.Header.Set("Content-Type", "application/json")
 	reqSet.Header.Set("X-Nektar-CSRF", "1")
 	recSet := httptest.NewRecorder()
 	h.ServeHTTP(recSet, reqSet)
 	if recSet.Code != http.StatusOK {
-		t.Fatalf("POST /v1/metrics/hub-token status=%d body=%s", recSet.Code, recSet.Body.String())
+		t.Fatalf("PUT /v1/hubs/metrics-token status=%d body=%s", recSet.Code, recSet.Body.String())
 	}
 
 	req2 := httptest.NewRequest(http.MethodGet, "/v1/metrics/summary", nil)

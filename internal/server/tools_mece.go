@@ -453,6 +453,7 @@ func (tb *Toolbox) ExecMarketMECE(ctx context.Context, in MCPMarketInput) (any, 
 		return tb.ExecMarketContract(ctx, MarketContractInput{
 			Action:     in.Action,
 			OntologyID: in.OntologyID,
+			Shard:      in.Memory,
 			SubID:      in.OrderID,
 		})
 	default:

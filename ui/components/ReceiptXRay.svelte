@@ -8,19 +8,24 @@
     verifyUrl?: string
     compact?: boolean
     onOpenSource?: (shard: string, path?: string) => void
+    onDismiss?: () => void
     onToast?: (msg: string, isErr?: boolean) => void
   }
 
-  let { data, token = '', verifyUrl = '', compact = false, onOpenSource, onToast }: Props = $props()
+  let { data, token = '', verifyUrl = '', compact = false, onOpenSource, onDismiss, onToast }: Props = $props()
 
   let xray = $state(false)
-  let activeCite = $state<number | null>(null)
+  let pinnedCite = $state<number | null>(null)
+  let hoveredCite = $state<number | null>(null)
+  const activeCite = $derived(hoveredCite ?? pinnedCite)
   let showProof = $state(false)
 
   const isBox = $derived(data.kind === 'box' || (token || data.receiptToken || '').startsWith('nektarx1.'))
   const effectiveToken = $derived(token || data.receiptToken || data.receipt?.token || '')
   const effectiveUrl = $derived(
-    verifyUrl || data.receipt?.verifyUrl || (effectiveToken ? `/v1/verify/${encodeURIComponent(effectiveToken)}` : '')
+    effectiveToken
+      ? `/verify#${encodeURIComponent(effectiveToken)}`
+      : (verifyUrl || data.receipt?.verifyUrl || '')
   )
 
   const verdictColor = $derived(
@@ -88,6 +93,9 @@
       {#if effectiveUrl}
         <a class="link-btn accent" href={effectiveUrl} target="_blank" rel="noreferrer">Open verify ↗</a>
       {/if}
+      {#if onDismiss}
+        <button type="button" class="link-btn" onclick={onDismiss} aria-label="Dismiss receipt">✕</button>
+      {/if}
     </div>
   </div>
 
@@ -111,9 +119,9 @@
             type="button"
             class="v-word"
             class:active={activeCite === seg.sourceIndex}
-            onmouseenter={() => (activeCite = seg.sourceIndex ?? null)}
-            onmouseleave={() => (activeCite = null)}
-            onclick={() => (activeCite = activeCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null))}
+            onmouseenter={() => (hoveredCite = seg.sourceIndex ?? null)}
+            onmouseleave={() => (hoveredCite = null)}
+            onclick={() => (pinnedCite = pinnedCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null))}
           >
             {seg.text}
           </button>
@@ -156,8 +164,8 @@
             type="button"
             class="src-row clickable"
             class:glow={activeCite === src.index}
-            onmouseenter={() => (activeCite = src.index)}
-            onmouseleave={() => (activeCite = null)}
+            onmouseenter={() => (hoveredCite = src.index)}
+            onmouseleave={() => (hoveredCite = null)}
             onclick={() => onOpenSource?.(src.shard, src.path)}
           >
             {@render sourceBody(src)}
@@ -166,8 +174,8 @@
           <div
             class="src-row"
             class:glow={activeCite === src.index}
-            onmouseenter={() => (activeCite = src.index)}
-            onmouseleave={() => (activeCite = null)}
+            onmouseenter={() => (hoveredCite = src.index)}
+            onmouseleave={() => (hoveredCite = null)}
             role="listitem"
           >
             {@render sourceBody(src)}

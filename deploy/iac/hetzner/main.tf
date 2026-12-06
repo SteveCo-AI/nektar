@@ -168,7 +168,7 @@ locals {
         NEKTAR_BSTORE_PROVIDERS           = "https://overlay.nektar.run"
         OVERLAY_GASP_PEERS                = "https://overlay2.nektar.run"
         OVERLAY_GASP_INTERVAL_SECONDS     = "300"
-        OVERLAY_STORE_INDEX               = "pebble:///var/lib/nektar/mainnet/overlay/pebble"
+        OVERLAY_STORE_INDEX               = "pebble:///var/lib/nektar/mainnet/hub_host/overlay/pebble"
         OVERLAY_STORE_CACHE_MB            = "128"
         NEKTAR_HUB_TRANSPORT              = "unicast"
         NEKTAR_HUB_ROLE                   = "spine"

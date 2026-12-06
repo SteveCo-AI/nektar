@@ -859,11 +859,12 @@ export type VerifyReceiptPayload = {
   }
 }
 
-export type NavTab = 'overview' | 'memories' | 'apps' | 'market' | 'wallet' | 'commands' | 'system'
+export type NavTab = 'memories' | 'apps' | 'market' | 'wallet' | 'settings'
 
-export type RoleMode = 'ai' | 'operator'
+export type MemoryDrawerTab = 'files' | 'history' | 'anchors' | 'receipts'
 
 export type DrawerTarget =
+  | { kind: 'repo'; repo: string; path?: string | null; tab?: MemoryDrawerTab; seq?: number }
   | { kind: 'memory'; item: FeedFragment }
   | { kind: 'receipt'; item: Receipt }
   | { kind: 'deal'; item: DealFeedEntry }

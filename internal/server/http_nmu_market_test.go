@@ -388,15 +388,15 @@ func TestNMUMarketContractToolAndDashboardState(t *testing.T) {
 	app, _, _, db, ontID := setupNMUServerTestApp(t)
 	ctx := context.Background()
 
-	// 1. marketContract tool must be exposed in both agent and operator tool profiles.
-	if !app.Toolbox().IsAllowedTool("marketContract") {
-		t.Fatalf("expected marketContract to be registered on Toolbox")
+	// 1. Unified MECE `market` tool must be exposed in both agent and operator tool profiles.
+	if !app.Toolbox().IsAllowedTool("market") {
+		t.Fatalf("expected market tool to be registered on Toolbox")
 	}
 
-	// 2. marketContract(action: "ticker") returns normalized commodity rows.
-	rawOut, err := app.Toolbox().Call(ctx, "marketContract", json.RawMessage(`{"action":"ticker"}`))
+	// 2. market(action: "ticker") returns normalized commodity rows.
+	rawOut, err := app.Toolbox().Call(ctx, "market", json.RawMessage(`{"action":"ticker"}`))
 	if err != nil {
-		t.Fatalf("marketContract ticker: %v", err)
+		t.Fatalf("market ticker: %v", err)
 	}
 	tickerResp, ok := rawOut.(CommodityTickerResponse)
 	if !ok || len(tickerResp.Rows) < 3 {
@@ -406,7 +406,7 @@ func TestNMUMarketContractToolAndDashboardState(t *testing.T) {
 		t.Fatalf("expected AdvisoryNMUNote, got %q", tickerResp.AdvisoryNote)
 	}
 
-	// 3. Subscription listing & operator-gated revocation through marketContract.
+	// 3. Subscription listing & operator-gated revocation through unified `market` tool.
 	if err := db.CreateShardSubscription(store.ShardSubscription{
 		SubID:       "sub-tool-1",
 		Shard:       "market-ops",
@@ -422,16 +422,16 @@ func TestNMUMarketContractToolAndDashboardState(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	subRes, err := app.Toolbox().Call(ctx, "marketContract", json.RawMessage(`{"action":"subscriptions","shard":"market-ops"}`))
+	subRes, err := app.Toolbox().Call(ctx, "market", json.RawMessage(`{"action":"subscriptions","memory":"market-ops"}`))
 	if err != nil {
-		t.Fatalf("marketContract subscriptions: %v", err)
+		t.Fatalf("market subscriptions: %v", err)
 	}
 	subMap, _ := subRes.(map[string]any)
 	if subMap["count"] != 1 {
 		t.Fatalf("expected 1 active subscription, got %+v", subMap)
 	}
-	if _, err := app.Toolbox().Call(ctx, "marketContract", json.RawMessage(`{"action":"revokeSubscription","subId":"sub-tool-1"}`)); err != nil {
-		t.Fatalf("marketContract revokeSubscription: %v", err)
+	if _, err := app.Toolbox().Call(ctx, "market", json.RawMessage(`{"action":"revokeSubscription","orderId":"sub-tool-1"}`)); err != nil {
+		t.Fatalf("market revokeSubscription: %v", err)
 	}
 	subAfter, _ := db.GetShardSubscription("sub-tool-1")
 	if subAfter == nil || subAfter.Active {

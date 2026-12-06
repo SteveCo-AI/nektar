@@ -97,10 +97,10 @@ func TestHTTPReposAuthIsolationAndSecurityRegressions(t *testing.T) {
 
 	// 1. System shards (__receipts__) MUST be denied for non-operator agent tokens across REST + tools!
 	for _, tc := range []struct{ method, path, body string }{
-		{http.MethodGet, "/v1/repos/__receipts__", ""},
-		{http.MethodGet, "/v1/repos/__receipts__/log", ""},
-		{http.MethodGet, "/v1/repos/__receipts__/tags", ""},
-		{http.MethodPost, "/v1/repos/__receipts__/prove-fields", `{"seq":1,"fields":["class"]}`},
+		{http.MethodGet, "/v1/memories/__receipts__", ""},
+		{http.MethodGet, "/v1/memories/__receipts__/log", ""},
+		{http.MethodGet, "/v1/memories/__receipts__/tags", ""},
+		{http.MethodPost, "/v1/memories/__receipts__/prove-fields", `{"seq":1,"fields":["class"]}`},
 		{http.MethodPost, "/v1/tools/repo", `{"action":"log","repo":"__receipts__"}`},
 	} {
 		resp, body := doReq(tc.method, tc.path, "agent-tok-repos", tc.body)
@@ -110,7 +110,7 @@ func TestHTTPReposAuthIsolationAndSecurityRegressions(t *testing.T) {
 	}
 
 	// 2. Non-operator agent token MUST be denied autoAnchor:true and POST /v1/tools/anchor!
-	respAA, bodyAA := doReq(http.MethodPost, "/v1/repos/demo/commit", "agent-tok-repos", `{"path":"facts/b.md","text":"hello","autoAnchor":true}`)
+	respAA, bodyAA := doReq(http.MethodPost, "/v1/memories/demo/commit", "agent-tok-repos", `{"path":"facts/b.md","text":"hello","autoAnchor":true}`)
 	if respAA.StatusCode != http.StatusForbidden {
 		t.Fatalf("expected 403 for non-operator autoAnchor:true, got %d: %s", respAA.StatusCode, bodyAA)
 	}
@@ -136,31 +136,31 @@ func TestHTTPReposAuthIsolationAndSecurityRegressions(t *testing.T) {
 	}
 
 	// 4. CRIT-09: Creating an already-existing branch ("main") MUST fail (never silently rewind).
-	respDupBr, bodyDupBr := doReq(http.MethodPost, "/v1/repos/demo/branches", "op-tok-repos", `{"branch":"main","from":"main"}`)
+	respDupBr, bodyDupBr := doReq(http.MethodPost, "/v1/memories/demo/branches", "op-tok-repos", `{"branch":"main","from":"main"}`)
 	if respDupBr.StatusCode == http.StatusOK {
 		t.Fatalf("CRIT-09 REGRESSION: creating duplicate branch main succeeded: %s", bodyDupBr)
 	}
 
 	// 5. HIGH-01: Same-line concurrent edits across two branches MUST return HTTP 409 merge conflict!
-	respBr, bodyBr := doReq(http.MethodPost, "/v1/repos/demo/branches", "op-tok-repos", `{"branch":"feat","from":"main"}`)
+	respBr, bodyBr := doReq(http.MethodPost, "/v1/memories/demo/branches", "op-tok-repos", `{"branch":"feat","from":"main"}`)
 	if respBr.StatusCode != http.StatusOK {
 		t.Fatalf("create branch feat: %d %s", respBr.StatusCode, bodyBr)
 	}
-	respC1, _ := doReq(http.MethodPost, "/v1/repos/demo/commit", "op-tok-repos", `{"branch":"main","path":"facts/a.md","text":"header: v1\nprice: 2000\nfooter: ok\n","message":"main price"}`)
+	respC1, _ := doReq(http.MethodPost, "/v1/memories/demo/commit", "op-tok-repos", `{"branch":"main","path":"facts/a.md","text":"header: v1\nprice: 2000\nfooter: ok\n","message":"main price"}`)
 	if respC1.StatusCode != http.StatusOK {
 		t.Fatalf("main commit failed: %d", respC1.StatusCode)
 	}
-	respC2, _ := doReq(http.MethodPost, "/v1/repos/demo/commit", "op-tok-repos", `{"branch":"feat","path":"facts/a.md","text":"header: v1\nprice: 1050\nfooter: ok\n","message":"feat price"}`)
+	respC2, _ := doReq(http.MethodPost, "/v1/memories/demo/commit", "op-tok-repos", `{"branch":"feat","path":"facts/a.md","text":"header: v1\nprice: 1050\nfooter: ok\n","message":"feat price"}`)
 	if respC2.StatusCode != http.StatusOK {
 		t.Fatalf("feat commit failed: %d", respC2.StatusCode)
 	}
-	respMerge, bodyMerge := doReq(http.MethodPost, "/v1/repos/demo/merge", "op-tok-repos", `{"sourceBranch":"feat","targetBranch":"main"}`)
+	respMerge, bodyMerge := doReq(http.MethodPost, "/v1/memories/demo/merge", "op-tok-repos", `{"sourceBranch":"feat","targetBranch":"main"}`)
 	if respMerge.StatusCode != http.StatusConflict {
 		t.Fatalf("HIGH-01 REGRESSION: expected 409 conflict for same-line edits, got %d: %s", respMerge.StatusCode, bodyMerge)
 	}
 
 	// 6. Tag creation & listing via REST.
-	respTag, bodyTag := doReq(http.MethodPost, "/v1/repos/demo/tags", "op-tok-repos", `{"tag":"v1.0","commit":"main","message":"release 1"}`)
+	respTag, bodyTag := doReq(http.MethodPost, "/v1/memories/demo/tags", "op-tok-repos", `{"tag":"v1.0","commit":"main","message":"release 1"}`)
 	if respTag.StatusCode != http.StatusOK {
 		t.Fatalf("create tag failed: %d %s", respTag.StatusCode, bodyTag)
 	}

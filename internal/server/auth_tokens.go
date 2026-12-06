@@ -166,9 +166,9 @@ func FormatStartupBanner(opts StartupBannerOpts) string {
 		case opts.WalletMode == "client":
 			hint = " — BSV Desktop BRC-100 custody (zero local spending keys)"
 		case opts.BalanceSats == 0 && opts.Network == "testnet":
-			hint = " — 1-click faucet in Dashboard or `nektar wallet fund --from-desktop`"
+			hint = " — local Memories work free; send Testnet BSV here or connect BSV Desktop (:3321)"
 		case opts.BalanceSats == 0 && opts.Network == "main":
-			hint = " — scan QR, or `nektar wallet fund --from-desktop --sats 25000`"
+			hint = " — local Memories work free; send Mainnet BSV here or connect BSV Desktop (:3321)"
 		}
 		fmt.Fprintf(&b, "│ Fee Key   : %s (%d sats)%s\n", opts.FeeAddress, opts.BalanceSats, hint)
 	}

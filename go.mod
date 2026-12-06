@@ -15,6 +15,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-git/go-git/v5 v5.19.3
 	github.com/google/go-sev-guest v0.15.0
+	github.com/hashicorp/golang-lru/v2 v2.0.7
 	github.com/icellan/runar/packages/runar-go v0.3.3-0.20261124180334-dbcc4269f8e0
 	github.com/kardianos/service v1.3.0
 	github.com/klauspost/compress v1.20.4
@@ -116,7 +117,6 @@ require (
 	github.com/hashicorp/errwrap v1.1.0 // indirect
 	github.com/hashicorp/go-multierror v1.1.1 // indirect
 	github.com/hashicorp/go-version v1.7.0 // indirect
-	github.com/hashicorp/golang-lru/v2 v2.0.7 // indirect
 	github.com/huandu/xstrings v1.5.0 // indirect
 	github.com/icellan/runar/compilers/go v1.0.0-rc.1 // indirect
 	github.com/itlightning/dateparse v0.2.1 // indirect
@@ -147,6 +147,7 @@ require (
 	github.com/prometheus/client_model v0.6.3 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
+	github.com/rivo/uniseg v0.4.7 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	github.com/ronanh/intcomp v1.1.1 // indirect
 	github.com/rs/zerolog v1.35.1 // indirect

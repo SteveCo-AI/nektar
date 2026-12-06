@@ -126,7 +126,10 @@ func (b *Broker) syncHostSSEPush(ctx context.Context, elected []string) {
 func (b *Broker) ssePushHostLoop(ctx context.Context, hubURL, topicCSV string) {
 	defer b.setHostSSEPushLive(hubURL, false)
 	streamURL := strings.TrimRight(hubURL, "/") + "/v1/events/topics?topics=" + url.QueryEscape(topicCSV)
-	backoff := 500 * time.Millisecond
+	bo := backoff.NewExponentialBackOff()
+	bo.InitialInterval = 500 * time.Millisecond
+	bo.MaxInterval = 10 * time.Second
+	bo.Reset()
 
 	for {
 		if ctx.Err() != nil {
@@ -149,17 +152,18 @@ func (b *Broker) ssePushHostLoop(ctx context.Context, hubURL, topicCSV string) {
 			return
 		}
 		if err == nil {
-			backoff = 500 * time.Millisecond
+			bo.Reset()
 		}
-		timer := time.NewTimer(backoff)
+		wait := bo.NextBackOff()
+		if wait == backoff.Stop {
+			wait = 10 * time.Second
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
-		}
-		if backoff < 10*time.Second {
-			backoff *= 2
 		}
 	}
 }

@@ -7,11 +7,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 
 	"codeberg.org/TauCeti/mangle-go/analysis"
 	"codeberg.org/TauCeti/mangle-go/ast"
 	"codeberg.org/TauCeti/mangle-go/parse"
+	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -55,8 +55,7 @@ type PolicyDAG struct {
 	rootBytes      []byte
 	rootHex        string
 
-	cacheMu sync.RWMutex
-	cache   map[string]bool
+	cache *lru.Cache[string, bool]
 }
 
 func computePolicyRuleLeaf(index int, ruleHash string) []byte {
@@ -211,13 +210,14 @@ func CompilePolicyDAG(rules []string) (*PolicyDAG, error) {
 			Proof:     mp,
 		}
 	}
+	c, _ := lru.New[string, bool](4096)
 	return &PolicyDAG{
 		rules:          normRules,
 		committedRules: committed,
 		inclusions:     inclusions,
 		rootBytes:      tree.Root,
 		rootHex:        core.ToHex(tree.Root),
-		cache:          make(map[string]bool, 64),
+		cache:          c,
 	}, nil
 }
 
@@ -297,23 +297,19 @@ func (d *PolicyDAG) Authorize(principal Principal, action string, resource Resou
 	cacheKey := fmt.Sprintf("%s|%s|%d|%s|%s|%d|%s|%s|%t",
 		principal.Type, principal.ID, principal.Level, action,
 		resource.Type, resource.Level, resource.Shard, resource.Class, resource.Distilled)
-	d.cacheMu.RLock()
-	if allow, ok := d.cache[cacheKey]; ok {
-		d.cacheMu.RUnlock()
-		return allow, nil
+	if d.cache != nil {
+		if allow, ok := d.cache.Get(cacheKey); ok {
+			return allow, nil
+		}
 	}
-	d.cacheMu.RUnlock()
 
 	_, allow, err := d.EvaluateAndProve(principal, action, resource)
 	if err != nil {
 		return false, err
 	}
-	d.cacheMu.Lock()
-	if len(d.cache) >= 4096 {
-		d.cache = make(map[string]bool, 64)
+	if d.cache != nil {
+		d.cache.Add(cacheKey, allow)
 	}
-	d.cache[cacheKey] = allow
-	d.cacheMu.Unlock()
 	return allow, nil
 }
 

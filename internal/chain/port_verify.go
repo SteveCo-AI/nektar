@@ -219,55 +219,39 @@ func (p *Port) proofFromNodeChain(ctx context.Context, txid string, txHash *chai
 	}
 }
 
+const maxPortProofCacheEntries = 65536
+
 func (p *Port) getProofCache(txid string) *transaction.MerklePath {
-	p.proofCacheMu.RLock()
-	mp := p.proofCache[txid]
-	p.proofCacheMu.RUnlock()
+	if p == nil || p.proofCache == nil || txid == "" {
+		return nil
+	}
+	mp, _ := p.proofCache.Get(txid)
 	return mp
 }
 
-const maxPortProofCacheEntries = 65536
-
 func (p *Port) putProofCache(txid string, mp *transaction.MerklePath) {
-	if txid == "" || mp == nil {
+	if p == nil || p.proofCache == nil || txid == "" || mp == nil {
 		return
 	}
-	p.proofCacheMu.Lock()
-	if p.proofCache == nil {
-		p.proofCache = make(map[string]*transaction.MerklePath, 1024)
-	}
-	if _, exists := p.proofCache[txid]; !exists {
-		for len(p.proofCache) >= maxPortProofCacheEntries && p.proofCacheHead < len(p.proofCacheKeys) {
-			old := p.proofCacheKeys[p.proofCacheHead]
-			p.proofCacheKeys[p.proofCacheHead] = ""
-			p.proofCacheHead++
-			delete(p.proofCache, old)
-		}
-		if p.proofCacheHead > 0 && p.proofCacheHead*2 >= len(p.proofCacheKeys) {
-			rem := copy(p.proofCacheKeys, p.proofCacheKeys[p.proofCacheHead:])
-			p.proofCacheKeys = p.proofCacheKeys[:rem]
-			p.proofCacheHead = 0
-		}
-		p.proofCacheKeys = append(p.proofCacheKeys, txid)
-	}
-	p.proofCache[txid] = mp
-	p.proofCacheMu.Unlock()
+	p.proofCache.Add(txid, mp)
 }
 
 func (p *Port) deleteProofCache(txid string) {
-	p.proofCacheMu.Lock()
-	delete(p.proofCache, txid)
-	p.proofCacheMu.Unlock()
+	if p == nil || p.proofCache == nil || txid == "" {
+		return
+	}
+	p.proofCache.Remove(txid)
 }
 
 func (p *Port) evictProofCacheFrom(forkHeight uint32) {
-	p.proofCacheMu.Lock()
-	for txid, mp := range p.proofCache {
-		if mp == nil || mp.BlockHeight >= forkHeight {
-			delete(p.proofCache, txid)
+	if p == nil || p.proofCache == nil {
+		return
+	}
+	for _, txid := range p.proofCache.Keys() {
+		if mp, ok := p.proofCache.Peek(txid); !ok || mp == nil || mp.BlockHeight >= forkHeight {
+			p.proofCache.Remove(txid)
 		}
 	}
-	p.proofCacheMu.Unlock()
 }
 
 // Proof returns the header-verified MerklePath + height if txid is mined.

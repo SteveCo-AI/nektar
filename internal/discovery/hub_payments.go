@@ -17,7 +17,6 @@ import (
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/heldpay"
-	"github.com/lightwebinc/bcommon/nodeapi"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -55,12 +54,6 @@ func NewHeldPayClient(base *http.Client) (*http.Client, *heldpay.Tap) {
 		CheckRedirect: checkRedir,
 		Jar:           jar,
 	}, tap
-}
-
-// WaitPaymentMined waits for a held BRC-105 payment transaction to confirm on-chain via
-// Lightweb's stock bcommon/heldpay.Mined helper, attaching the mined Merkle path to tx.
-func WaitPaymentMined(ctx context.Context, chainAPI nodeapi.Chain, tx *transaction.Transaction, wait, poll time.Duration) error {
-	return heldpay.Mined(ctx, chainAPI, tx, wait, poll)
 }
 
 // BRC105PaymentMeta summarizes any BRC-29 payment created locally during `FetchWithBRC104And105Detailed`.

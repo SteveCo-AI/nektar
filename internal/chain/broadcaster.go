@@ -936,12 +936,6 @@ func ClassifyBroadcastRefusal(err error) (string, bool) {
 	return chainview.RefusedAnswer(err)
 }
 
-// CheckSpentElsewhere delegates to Lightweb's stock bcommon/chainview.SpentElsewhere to detect
-// whether any input of tx was already spent by a competing transaction on the configured asset view.
-func CheckSpentElsewhere(ctx context.Context, asset *nodeapi.Asset, tx *transaction.Transaction) string {
-	return chainview.SpentElsewhere(ctx, asset, tx)
-}
-
 func isRetryableBroadcasterFailure(f *transaction.BroadcastFailure) bool {
 	if f == nil {
 		return true

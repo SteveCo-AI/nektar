@@ -688,11 +688,13 @@ func cmdForget(args []string) error {
 }
 
 func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		if out, err := callLiveTool(info, "status", map[string]any{}); err == nil {

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/lightwebinc/bcommon/headers"
+	"golang.org/x/sync/errgroup"
 	"github.com/lightwebinc/shard-common/pow"
 )
 
@@ -87,15 +88,12 @@ func (t *WitnessedTracker) fetchAndLinkHeader(ctx context.Context, height uint32
 	type slotRes struct {
 		entry   cachedHeader
 		fetched bool
-		err     error
 	}
 	slots := make([]slotRes, winLen)
-	wCtx, wCancel := context.WithCancel(ctx)
-	defer wCancel()
 
 	// Resolve all uncached heights in the linkWindow concurrently (6x RTT -> 1x RTT on cold heights)
 	// while preserving strict sequential Prev-hash linkage and cumulative PoW validation below.
-	var wg sync.WaitGroup
+	g, wCtx := errgroup.WithContext(ctx)
 	for i := range winLen {
 		h := start + uint32(i)
 		allowCache := useCache && h < height
@@ -105,28 +103,25 @@ func (t *WitnessedTracker) fetchAndLinkHeader(ctx context.Context, height uint32
 				continue
 			}
 		}
-		wg.Add(1)
-		go func(idx int, wantH uint32) {
-			defer wg.Done()
+		idx, wantH := i, h
+		g.Go(func() error {
 			entry, err := t.fetchConsensusHeader(wCtx, wantH)
 			if err != nil {
-				slots[idx].err = err
-				wCancel()
-				return
+				return err
 			}
 			slots[idx] = slotRes{entry: entry, fetched: true}
-		}(i, h)
+			return nil
+		})
 	}
-	wg.Wait()
+	if err := g.Wait(); err != nil {
+		return cachedHeader{}, false, err
+	}
 
 	window := make([]cachedHeader, 0, winLen)
 	var toStore []cachedHeader
 	cumWork := new(big.Int)
 
 	for i := range winLen {
-		if slots[i].err != nil {
-			return cachedHeader{}, false, slots[i].err
-		}
 		h := start + uint32(i)
 		entry := slots[i].entry
 		if slots[i].fetched {

@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/bwallet"
 	"github.com/lightwebinc/bcommon/feepolicy"
@@ -143,10 +144,7 @@ type Port struct {
 	txMinedHooks []nwallet.TxMinedHook
 	payBuildMu   sync.Mutex
 
-	proofCacheMu   sync.RWMutex
-	proofCache     map[string]*transaction.MerklePath // reorg-evicting cache of verified BUMPs (bounded 64k FIFO)
-	proofCacheKeys []string
-	proofCacheHead int
+	proofCache *lru.Cache[string, *transaction.MerklePath] // reorg-evicting O(1) LRU cache of verified BUMPs (bounded 64k)
 
 	// Lightweight bookkeeping for client-mode txs & memory-mode locktime-final covenant txs.
 	clientBuilt      map[string]*transaction.Transaction // hot cache backed durably by clientTxDir
@@ -249,6 +247,7 @@ func Open(ctx context.Context, cfg Config) (*Port, error) {
 		memCovenantTxs:   make(map[string]*transaction.Transaction),
 		memCovenantSpent: make(map[string]string),
 	}
+	p.proofCache, _ = lru.New[string, *transaction.MerklePath](maxPortProofCacheEntries)
 
 	// 1. Configure multi-witness chain tracker, chain view (WoC/node), settler (Arcade/RPC/TCP), and live feepolicy!
 	if err := p.initNetwork(cfg); err != nil {

@@ -26,27 +26,6 @@ var (
 	retirementDomainTag  = []byte(DomainRetirement)
 )
 
-// BboxInboxAuth is a canonical CBOR-signed payload retained for historical BRC-169 signature verification compatibility.
-type BboxInboxAuth struct {
-	Pub   string
-	TS    int64
-	Nonce string
-	Aud   string
-	Since int64
-}
-
-func (a BboxInboxAuth) DomainTag() []byte { return core.TagBboxInboxV1 }
-
-func (a BboxInboxAuth) EncodeCanonicalCBOR() ([]byte, error) {
-	return core.EncodeCBOR(cbor.Map{
-		{Key: uint64(1), Val: strings.ToLower(strings.TrimSpace(a.Pub))},
-		{Key: uint64(2), Val: a.TS},
-		{Key: uint64(3), Val: a.Nonce},
-		{Key: uint64(4), Val: strings.ToLower(strings.TrimSpace(a.Aud))},
-		{Key: uint64(5), Val: a.Since},
-	})
-}
-
 // --- WantAd CBOR ---
 
 var wantKnownKeys = func() map[uint64]struct{} {
@@ -280,11 +259,6 @@ func (o OfferAd) EncodeCanonicalCBOR() ([]byte, error) {
 	}
 	m = core.MaybeAppendGrease(m, core.WireGreaseEnabled())
 	return core.EncodeCBOR(m)
-}
-
-// DecodeOfferAdCBOR decodes an OfferAd from its canonical CBOR representation.
-func DecodeOfferAdCBOR(raw []byte) (OfferAd, error) {
-	return decodeOfferCBOR(raw)
 }
 
 func decodeOfferCBOR(raw []byte) (OfferAd, error) {

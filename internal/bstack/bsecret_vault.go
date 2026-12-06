@@ -149,17 +149,6 @@ func validAlphaUnderscore(s string, maxLen int) bool {
 	return true
 }
 
-// BsecretVaultID computes `SHA-256("bsecret vault id v1" || txid || uint32be(vout))`.
-func BsecretVaultID(txid [32]byte, vout uint32) [32]byte {
-	h := sha256.New()
-	h.Write([]byte(DomainBsecretVaultID))
-	h.Write(txid[:])
-	var v [4]byte
-	binary.BigEndian.PutUint32(v[:], vout)
-	h.Write(v[:])
-	return [32]byte(h.Sum(nil))
-}
-
 // BsecretSecretID computes `SHA-256("bsecret secret id v1" || vault || name)`.
 func BsecretSecretID(vault [32]byte, name string) ([32]byte, error) {
 	if name == "" || len(name) > 128 || !utf8.ValidString(name) {
@@ -663,29 +652,6 @@ func bsecretOpenSegments(k [32]byte, salt [4]byte, segment uint64, ciphertext []
 		}
 	}
 	return out, nil
-}
-
-// BuildBsecretCarrierBEEF mints an unmineable PushDrop carrier (`nLockTime=4102444800`, `nSequence=0`)
-// holding a frozen `ses\x01` record for submission to `tm_bsecret_<crypt>`.
-func BuildBsecretCarrierBEEF(
-	ctx context.Context,
-	signer sdkwallet.Interface,
-	fundingTx *transaction.Transaction,
-	fundingVout uint32,
-	rec *BsecretRecord,
-) ([]byte, error) {
-	if signer == nil || fundingTx == nil || rec == nil {
-		return nil, errors.New("bsecret: signer, fundingTx, and record required")
-	}
-	raw, err := rec.Encode()
-	if err != nil {
-		return nil, err
-	}
-	tx, err := carrier.Mint(ctx, signer, Originator, BsecretCarrierParams, raw, fundingTx, fundingVout)
-	if err != nil {
-		return nil, err
-	}
-	return tx.BEEF()
 }
 
 // BsecretKVStore persists ciphertext-only `ses\x01` records by `<vault>/<name>` (zero plaintext or keys on disk).

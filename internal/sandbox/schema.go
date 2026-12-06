@@ -211,6 +211,11 @@ func checkSelfContainedSchemaTree(v any, path string, depth int) error {
 		if _, hasRef := node["$ref"]; hasRef {
 			return fmt.Errorf("%s: $ref is forbidden in self-contained skill schemas", path)
 		}
+		if tRaw, ok := node["type"]; ok {
+			if err := validateSchemaTypeSpec(tRaw, path); err != nil {
+				return err
+			}
+		}
 		if patRaw, ok := node["pattern"]; ok {
 			pat, okStr := patRaw.(string)
 			if !okStr {
@@ -235,9 +240,41 @@ func checkSelfContainedSchemaTree(v any, path string, depth int) error {
 	return nil
 }
 
+func validateSchemaTypeSpec(tRaw any, path string) error {
+	isValidType := func(s string) bool {
+		switch s {
+		case "object", "array", "string", "number", "integer", "boolean", "null":
+			return true
+		default:
+			return false
+		}
+	}
+	switch tv := tRaw.(type) {
+	case string:
+		if !isValidType(tv) {
+			return fmt.Errorf("%s.type %q is not a valid JSON Schema type", path, tv)
+		}
+	case []any:
+		if len(tv) == 0 {
+			return fmt.Errorf("%s.type array must not be empty", path)
+		}
+		for i, elem := range tv {
+			s, ok := elem.(string)
+			if !ok || !isValidType(s) {
+				return fmt.Errorf("%s.type[%d] is not a valid JSON Schema type", path, i)
+			}
+		}
+	default:
+		return fmt.Errorf("%s.type must be a string or array of strings", path)
+	}
+	return nil
+}
+
+const maxSchemaPatternLen = 512
+
 func validateSchemaPattern(pat, path string) error {
-	if len(pat) > MaxPatternLen {
-		return fmt.Errorf("%s.pattern exceeds %d chars", path, MaxPatternLen)
+	if len(pat) > maxSchemaPatternLen {
+		return fmt.Errorf("%s.pattern exceeds %d chars", path, maxSchemaPatternLen)
 	}
 	if _, err := cachedCompileRE2(pat); err != nil {
 		return fmt.Errorf("%s.pattern invalid Go-RE2 regex: %w", path, err)

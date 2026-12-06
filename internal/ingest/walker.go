@@ -8,11 +8,12 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
 )
 
 const (
@@ -335,25 +336,25 @@ func classifyFileHeaderOnly(absPath, relPath string, size, maxSingleBytes int64)
 	return ScannedItem{RelPath: relPath, AbsPath: absPath, Kind: kind, MediaType: inferUTF8MediaType(relPath, ext), Size: size}, ""
 }
 
-func loadIgnorePatterns(root string) []string {
-	var patterns []string
+func loadIgnorePatterns(root string) gitignore.Matcher {
+	var patterns []gitignore.Pattern
 	for _, fname := range []string{".gitignore", ".nektarignore"} {
 		raw, err := os.ReadFile(filepath.Join(root, fname))
 		if err != nil {
 			continue
 		}
 		for ln := range strings.SplitSeq(string(raw), "\n") {
-			ln = strings.TrimSpace(ln)
-			if ln == "" || strings.HasPrefix(ln, "#") || strings.HasPrefix(ln, "!") {
+			ln = strings.TrimRight(ln, "\r")
+			if strings.TrimSpace(ln) == "" || strings.HasPrefix(strings.TrimSpace(ln), "#") {
 				continue
 			}
-			patterns = append(patterns, strings.TrimPrefix(ln, "/"))
+			patterns = append(patterns, gitignore.ParsePattern(ln, nil))
 		}
 	}
-	return patterns
+	return gitignore.NewMatcher(patterns)
 }
 
-func shouldIgnoreEntry(relPath, baseName string, isDir bool, patterns []string) bool {
+func shouldIgnoreEntry(relPath, baseName string, isDir bool, matcher gitignore.Matcher) bool {
 	lowerBase := strings.ToLower(baseName)
 	if isDir && defaultIgnoredDirs[lowerBase] {
 		return true
@@ -364,15 +365,9 @@ func shouldIgnoreEntry(relPath, baseName string, isDir bool, patterns []string) 
 	if strings.HasPrefix(lowerBase, ".") && lowerBase != ".env.example" {
 		return true
 	}
-	for _, pat := range patterns {
-		cleanPat := strings.TrimSuffix(pat, "/")
-		if matched, _ := path.Match(cleanPat, baseName); matched {
-			return true
-		}
-		if matched, _ := path.Match(cleanPat, relPath); matched {
-			return true
-		}
-		if strings.HasPrefix(relPath, cleanPat+"/") || relPath == cleanPat {
+	if matcher != nil {
+		parts := strings.Split(strings.TrimPrefix(relPath, "/"), "/")
+		if matcher.Match(parts, isDir) {
 			return true
 		}
 	}

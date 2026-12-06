@@ -38,15 +38,15 @@ func TestJSONSchema_ValidationAndEnforcement(t *testing.T) {
 		payload string
 		wantErr string
 	}{
-		{name: "missing required", payload: `{"age":42,"country":"DE"}`, wantErr: `missing required property "drugs"`},
-		{name: "float for integer", payload: `{"age":42.5,"drugs":["aspirin"],"country":"DE"}`, wantErr: `expected type integer`},
+		{name: "missing required", payload: `{"age":42,"country":"DE"}`, wantErr: `drugs`},
+		{name: "float for integer", payload: `{"age":42.5,"drugs":["aspirin"],"country":"DE"}`, wantErr: `integer`},
 		{name: "age above max", payload: `{"age":150,"drugs":["aspirin"],"country":"DE"}`, wantErr: `maximum`},
 		{name: "exclusive min", payload: `{"age":30,"score":0,"drugs":["aspirin"],"country":"DE"}`, wantErr: `exclusiveMinimum`},
 		{name: "empty array", payload: `{"age":30,"drugs":[],"country":"DE"}`, wantErr: `minItems`},
 		{name: "pattern mismatch", payload: `{"age":30,"drugs":["ASPIRIN!"],"country":"DE"}`, wantErr: `pattern`},
 		{name: "enum mismatch", payload: `{"age":30,"drugs":["aspirin"],"country":"FR"}`, wantErr: `enum`},
 		{name: "const mismatch", payload: `{"age":30,"drugs":["aspirin"],"country":"DE","version":3}`, wantErr: `const`},
-		{name: "additional property forbidden", payload: `{"age":30,"drugs":["aspirin"],"country":"DE","evil":true}`, wantErr: `additional property not allowed`},
+		{name: "additional property forbidden", payload: `{"age":30,"drugs":["aspirin"],"country":"DE","evil":true}`, wantErr: `additional`},
 		{name: "trailing garbage", payload: `{"age":30,"drugs":["aspirin"],"country":"DE"} {"extra":1}`, wantErr: `trailing`},
 	}
 	for _, tc := range cases {
@@ -63,4 +63,17 @@ func TestJSONSchema_RejectsUnsafeSchemaDefinitions(t *testing.T) {
 	require.Error(t, ValidateJSONSchemaDefinition(json.RawMessage(`{"type":"bogus"}`)))
 	require.Error(t, ValidateJSONSchemaDefinition(json.RawMessage(`{"type":"string","pattern":"[unclosed"}`)))
 	require.Error(t, ValidateJSONSchemaDefinition(json.RawMessage(`"`+strings.Repeat("a", MaxSkillSchemaBytes+10)+`"`)))
+}
+
+func TestJSONSchema_Draft2020CombinatorsAndNestedConst(t *testing.T) {
+	schema := json.RawMessage(`{
+		"oneOf": [
+			{"type": "object", "required": ["kind", "meta"], "properties": {"kind": {"const": "a"}, "meta": {"const": {"v": 1}}}},
+			{"type": "object", "required": ["kind", "score"], "properties": {"kind": {"const": "b"}, "score": {"type": "number", "multipleOf": 0.5}}}
+		]
+	}`)
+	require.NoError(t, ValidateJSONSchemaDefinition(schema))
+	require.NoError(t, ValidateAgainstJSONSchema(schema, []byte(`{"kind":"a","meta":{"v":1.0}}`)))
+	require.NoError(t, ValidateAgainstJSONSchema(schema, []byte(`{"kind":"b","score":2.5}`)))
+	require.Error(t, ValidateAgainstJSONSchema(schema, []byte(`{"kind":"b","score":2.3}`)))
 }

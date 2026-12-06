@@ -15,16 +15,18 @@ Versioned **Memories**, tradable **Capsules**, pay-per-call WebAssembly **Boxes*
 
 - **Agent-driven setup (Claude Code, Hermes Agent, Codex CLI, Antigravity, Open WebUI, Postman, Roo Code):**
   1. Install & start in 1 line (`curl -fsSL https://nektar.run/install.sh | sh` on macOS/Linux or `irm https://nektar.run/install.ps1 | iex` on Windows; pass `--no-up` / `-NoUp` for binary only).
-  2. Or run `nektar init` (`< 3s` zero-daemon onboarding + auto-dock + offline receipt check) or `nektar up --no-open --json` (starts detached Testnet daemon on `127.0.0.1:18430` in `~/.nektar/test`, auto-arms bounded buyer+seller trading policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt at 0 sats, and prints the deposit address + QR for optional on-chain funding).
-  3. **Mainnet 1-liner:** `nektar up --mainnet --confirm I_UNDERSTAND` (isolated `~/.nektar/main` on deterministic port `127.0.0.1:18420`, auto-arms zero-risk seller policy immediately, unlocks bounded buying once funded via QR or BSV Desktop on `127.0.0.1:3321`). Toggle profiles anytime via `nektar switch-network test` or `nektar switch-network main --confirm I_UNDERSTAND`.
+  2. Or run `nektar up --offline` (`< 3s` zero-daemon onboarding + auto-dock + offline receipt check; alias `nektar init`) or `nektar up --no-open --json` (starts detached Testnet daemon on `127.0.0.1:18430` in `~/.nektar/test`, auto-arms bounded buyer+seller trading policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt at 0 sats, and prints the deposit address + QR for optional on-chain funding).
+  3. **Mainnet 1-liner:** `nektar up --mainnet --confirm I_UNDERSTAND` (isolated `~/.nektar/main` on deterministic port `127.0.0.1:18420`, auto-arms zero-risk seller policy immediately, unlocks bounded buying once funded via QR or BSV Desktop on `127.0.0.1:3321`). Toggle profiles anytime via `nektar wallet network test` or `nektar wallet network main --confirm I_UNDERSTAND`.
   4. **OpenAI SDK / Responses / True-Streaming SSE L0 Proxy:** `nektar dock openai` writes `~/.nektar/openai.env` (`OPENAI_BASE_URL=http://127.0.0.1:18430/v1/proxy/openai/v1`) + `~/.nektar/openai-mcp.json`.
-  5. **SEP-1865 Interactive MCP Apps (`text/html;profile=mcp-app`):** Exposes `ui://nektar/provenance-inspector`, `ui://nektar/wallet-switchboard`, and `ui://nektar/market-explorer` inline inside MCP-capable hosts.
+  5. **SEP-1865 Interactive MCP Apps (`text/html;profile=mcp-app`):** Exposes `ui://nektar/provenance-inspector`, `ui://nektar/wallet-switchboard`, and `ui://nektar/market-explorer` inline inside MCP-capable hosts over a lean **10-tool MECE agent MCP surface** (+ 2 operator tools = 12 total).
 
-## 2. Factual Memory & Grounding Loop
+## 2. Factual Memory & Grounding Loop (10 Default MECE MCP Tools)
+
+Default `agent` MCP tools: **`recall`**, **`remember`**, **`groundedAnswer`**, **`verify`**, **`memory`**, **`ontology`**, **`market`**, **`box`**, **`network`**, **`node`** (`operator` profile adds **`security`** and **`publishSite`**).
 
 When answering a factual question that could come from memory:
 
-1. Call `recall` on the relevant memory first (omit `memory` to search across all readable memories including `welcome`; pass `atCommit: "anchor/<N>"` for time-travel recall).
+1. Call `recall` on the relevant memory first (omit `memory` to search across all readable memories including `welcome`; pass `atCommit: "anchor/<N>"` for time-travel recall, or `lineageSeq` / `proveZk` for audit trails).
 2. Route the final answer through `groundedAnswer` — every claim must cite a verified fragment; whatever can't be grounded is stripped by the tool.
 3. Always end the answer with the receipt footer the tool returns:
 
@@ -33,23 +35,23 @@ When answering a factual question that could come from memory:
    verify: <verifyUrl>
    ```
 
-4. If no receipt comes back, say the answer is ungrounded — never fake a footer; verifiers check real tokens only.
+4. If no receipt comes back, say the answer is ungrounded — never fake a footer; verifiers check real tokens only (`verify` validates both `nektarr1.*` Memory Receipts and `nektarx1.*` Box Receipts).
 
 ## 3. 1-Call Capsule Market & LightBSV Hub Discovery
 
-- **Buy a Capsule (`buyCapsule` / `nektar buy` / `searchMarket` / `nektar standing`):** Preview ranked Hub offers & Boxes at 0 sats (`searchMarket`), settle atomically over BRC-29 + BRC-369, SPV-verify, and 3-way merge into your local Memory (quarantining safely on `fork/<tag>` if a local edit conflicts). If `0` immediate offers match, it automatically posts a bounded 0%-CPU `StandingOrder` satoshi bounty (`nektar standing create|list|steer|pause|resume|cancel` with `minSettledDeals`, `maxTotalSats`, and optional `cedarPolicy`). Failed deliveries automatically broadcast a BRC-29 DLEQ-proven `nektarfault1.*` unilateral fault, and `nektar hook outcome` (auto-wired into Claude Code & Cursor by `nektar dock`) closes the reputation loop.
-- **Composable Memory → WASM Box Pipelines (`runPipeline` / `nektar pipeline run`):** Chains hybrid semantic + BM25 + graph recall into a local or pay-per-call remote WASM Box and emits a composite `nektarr1.*` receipt binding `InputMemoryRoot` and the verified `nektarx1.*` Box execution proof.
-- **Sell a Capsule (`sellCapsule` / `nektar sell -text "..."`):** Runs fail-closed PII/secret scrubbing, commits & anchors to a Memory, auto-arms seller policy, broadcasts a signed `OfferAd` across active Hubs, and optionally exports a shareable `.nkt` capsule (`exportPath` / `-export`).
-- **Import a Shared `.nkt` Capsule (`importCapsule` / `nektar import <path-or-url.nkt>`):** Runs offline SPV + Rúnar covenant verification on local files or `https://` URLs, 3-way merges into your Memory, and discovers the creator's LightBSV `<handle>@domain` & Hub.
-- **Publish & Call a Pay-Per-Call WASM Box (`publishBox` / `callBox` / `nektar box publish|call`):**
+- **Buy & Search Capsules (`market {action: "search"|"buy"|"watch"|"deals"}` / `nektar market search|buy|standing`):** Preview ranked Hub offers & Boxes at 0 sats, settle atomically over BRC-29 + BRC-369, SPV-verify, and 3-way merge into your local Memory (quarantining safely on `fork/<tag>` if a local edit conflicts). If `0` immediate offers match, it automatically posts a bounded 0%-CPU `StandingOrder` satoshi bounty (`nektar market standing create|list|steer|pause|resume|cancel` with `minSettledDeals`, `maxTotalSats`, and optional `cedarPolicy`). Failed deliveries automatically broadcast a BRC-29 DLEQ-proven `nektarfault1.*` unilateral fault, and `nektar dock hook outcome` (auto-wired into Claude Code & Cursor by `nektar dock`) closes the reputation loop.
+- **Composable Memory → WASM Box Pipelines (`box {action: "pipeline"}` / `nektar box pipeline run`):** Chains hybrid semantic + BM25 + graph recall into a local or pay-per-call remote WASM Box and emits a composite `nektarr1.*` receipt binding `InputMemoryRoot` and the verified `nektarx1.*` Box execution proof.
+- **Sell a Capsule (`market {action: "sell"}` / `nektar market sell -text "..."`):** Runs fail-closed PII/secret scrubbing, commits & anchors to a Memory, auto-arms seller policy, broadcasts a signed `OfferAd` across active Hubs, and optionally exports a shareable `.nkt` capsule (`exportPath` / `-export`).
+- **Import / Manage Memories (`memory {action: "list"|"import"|"export"|"ingest"|"watch"|"forget"|"anchor"|...}` / `nektar mem <subcmd>`):** Runs offline SPV + Rúnar covenant verification on `.nkt` files or `https://` URLs, 3-way merges into your Memory, and manages Git-native branches, diffs, ingest, embeddings (`nektar mem embed`), and code watching (`nektar mem watch`).
+- **Publish & Call a Pay-Per-Call WASM Box (`box {action: "list"|"publish"|"call"|"pipeline"}` / `nektar box publish|call`):**
   - Publish on any laptop (zero TEE hardware, Mode 2 HTTP 402 `hosted` default): `nektar box publish --wasm ./my-box.wasm --name my-box --price 25 --input-schema in.schema.json --output-schema out.schema.json` (or `--demo` for the built-in deterministic decision box; pass `--allow-measurement <96-hex>` for strict Mode 3 AMD SEV-SNP `tee-only` or `--mode both`).
-  - Call from any agent or CLI: `nektar box call my-box --input '{"age":42}'` (zero `--url` required — auto-discovers `KindBox` on `ls_nektar` or `<handle>@domain` and routes over HTTP 402 BRC-104/105 or NAT `tm_bbox_<office>` / 0-conf `KindBboxRelay`!), validates schema pre-pay (0 sats on bad input), auto-selects Mode 3 SEV-SNP enclave or Mode 2 hosted, and verifies the signed Box Receipt (`nektarx1.*`).
-- **Human Identity (`nektar handle claim <name>` / MCP `handle`):** Publishes an SPV-verified `bfinger` profile (`tm_finger` / `ls_finger`, verified via `chaintoken.MinedCheck` + `bcommon/verify.VerifyCarrier`), registers `<name>@nektar.run` via `POST /.well-known/metanet-handles/register`, syncs TOFU pins with `bcommon/knownkeys` (`~/.config/metanet/known_keys`), and resolves `<handle>@domain` in `nektar buy --from`, `nektar box call`, and `nektar wallet send`.
+  - Call from any agent or CLI: `nektar box call my-box --input '{"age":42}'` (zero `--url` required — auto-discovers `KindBox` on `ls_nektar` or `<handle>@domain` and routes over HTTP 402 BRC-104/105 or NAT `tm_bbox_<office>`), validates schema pre-pay (0 sats on bad input), auto-selects Mode 3 SEV-SNP enclave or Mode 2 hosted, and verifies the signed Box Receipt (`nektarx1.*`).
+- **Human Identity (`nektar handle claim <name>` / MCP `network {action: "handle"}`):** Publishes an SPV-verified `bfinger` profile (`tm_finger` / `ls_finger`, verified via `chaintoken.MinedCheck` + `bcommon/verify.VerifyCarrier`), registers `<name>@nektar.run` via `POST /.well-known/metanet-handles/register`, syncs TOFU pins with `bcommon/knownkeys` (`~/.config/metanet/known_keys`), and resolves `<handle>@domain` in `nektar market buy --from`, `nektar box call`, and `nektar wallet send`.
 - **Connect to & Deploy Hubs (Zero Gossip, 1BSV / LightBSV Aligned):**
-  - Browse & join Hubs: `nektar hub list` and `nektar hub join <domain-or-origin>` (aliases: `nektar peers`, `nektar peers join`, or MCP `peers {joinHub: "<domain-or-origin>"}`).
+  - Browse & join Hubs: `nektar hub list` and `nektar hub join <domain-or-origin>` (or MCP `network {action: "peers", joinHub: "<domain-or-origin>"}`).
   - Deploy a zero-Docker native bare-origin Hub in 1 command: `nektar hub up --domain overlay.example.com` (or `--bdns-zone <64-hex> --bweb-site <64-hex>`; add `--mainnet --confirm I_UNDERSTAND` on Mainnet). Peers with equal replicas via BRC-88 GASP + `module.Replayer` (`OVERLAY_GASP_PEERS=https://overlay.nektar.run`), mounts unmodified `go-overlay-services` `Engine` + top-level `module/` (`ls_nektar`) alongside LightBSV's Go modules (`bfinger`, `bbox`, `blogs`, `borg`, `bsecret`, `bstore`, `bdns`, `bweb`), and serves root BRC-180 `/manifest.json` + BRC-169 `/.well-known/metanet-handles/resolve`.
-  - Run a BRC-178 `bstore` storage provider: `nektar bstore-provider init -data <dir>` and `nektar bstore-provider run -config <provider.json>`, and settle `termsroute` paywall ledgers via `nektar payee {key,settle}`.
-  - Publish verifiable `bweb` sites: `nektar publish --memory <name> --host <fqdn>` (or MCP `publishSite`).
+  - Run a BRC-178 `bstore` storage provider: `nektar hub bstore-provider init -data <dir>` and `nektar hub bstore-provider run -config <provider.json>`, and settle `termsroute` paywall ledgers via `nektar hub payee {key,settle}`.
+  - Publish verifiable `bweb` sites: `nektar ops bweb publish --memory <name> --host <fqdn>` (or MCP `publishSite`).
 
 ## Project Architecture & Commands (v0.1 Pure-Go Core)
 
@@ -95,7 +97,7 @@ When answering a factual question that could come from memory:
 - `internal/sandbox` — pure-Go `wazero` WebAssembly sandbox, zero-dep JSON Schema + anchored Go-RE2 I/O enforcement, and signed Box Receipts (`nektarx1.*`)
 - `internal/tee` — pure-Go AMD SEV-SNP enclave attestation (`google/go-sev-guest`), ephemeral in-RAM `EnclaveVault`, atomic `nkr1` `OP_RETURN` remittance codec, and cross-OS simulator
 - `internal/e2e` — multi-node end-to-end integration and sustained scale test suites
-- `cmd/nektar` — single static zero-CGO binary CLI (`init`, `up`, `stop`, `switch-network`, `serve`, `mcp`, `hub`, `bstore-provider`, `payee`, `handle`, `wallet`, `memories`, `switch`, `commit`, `log`, `show`, `diff`, `blame`, `tree`, `branch`, `merge`, `tag`, `revert`, `cherry-pick`, `bisect`, `rm`, `forget`, `checkout`, `export`, `publish`, `import`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `want`, `peers`, `domain-docs`, `backup`, `doctor`, `status`, `check-mainnet`, `dock`, `version`) with OS advisory instance locking and zero external sidecar dependencies
+- `cmd/nektar` — single static zero-CGO binary CLI with 13 canonical MECE root commands (`up`, `down`, `status`, `doctor`, `mem`, `market`, `box`, `verify`, `hub`, `wallet`, `handle`, `dock`, `ops` + silent compatibility aliases `mcp`, `hook`, `serve`, `service`, `version`), unified `kardianos/service` supervision, OS advisory instance locking, and zero external sidecar dependencies
 
 ## Key Custody (`NEKTAR_WALLET`)
 

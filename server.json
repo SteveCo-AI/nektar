@@ -30,7 +30,7 @@
         },
         {
           "name": "NEKTAR_TOOL_PROFILE",
-          "description": "Exposed tool surface: agent (13 curated tools, default) or operator (20 tools)",
+          "description": "Exposed tool surface: agent (10 MECE tools, default) or operator (12 tools)",
           "isRequired": false,
           "default": "agent"
         },

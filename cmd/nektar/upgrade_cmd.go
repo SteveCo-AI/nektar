@@ -17,9 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 
 	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -441,38 +442,25 @@ func atomicReplaceExecutable(destPath string, binRaw []byte) error {
 	return nil
 }
 
-func parseSemverParts(v string) ([3]int, string, bool) {
-	clean := strings.TrimPrefix(strings.TrimSpace(v), "v")
-	base, pre, _ := strings.Cut(clean, "-")
-	parts := strings.Split(base, ".")
-	if len(parts) < 2 || len(parts) > 3 {
-		return [3]int{}, "", false
+func canonicalSemver(v string) (string, bool) {
+	clean := strings.TrimSpace(v)
+	if clean == "" {
+		return "", false
 	}
-	var out [3]int
-	for i := range parts {
-		n, err := strconv.Atoi(parts[i])
-		if err != nil || n < 0 {
-			return [3]int{}, "", false
-		}
-		out[i] = n
+	if !strings.HasPrefix(clean, "v") {
+		clean = "v" + clean
 	}
-	return out, pre, true
+	if !semver.IsValid(clean) {
+		return "", false
+	}
+	return clean, true
 }
 
 func isNewerSemver(current, candidate string) bool {
-	cur, curPre, ok1 := parseSemverParts(current)
-	cand, candPre, ok2 := parseSemverParts(candidate)
+	cur, ok1 := canonicalSemver(current)
+	cand, ok2 := canonicalSemver(candidate)
 	if !ok1 || !ok2 {
 		return candidate != "" && candidate != current
 	}
-	for i := range 3 {
-		if cand[i] != cur[i] {
-			return cand[i] > cur[i]
-		}
-	}
-	// A final release (`0.1.0`) is newer than a pre-release (`0.1.0-rc1`).
-	if curPre != "" && candPre == "" {
-		return true
-	}
-	return false
+	return semver.Compare(cand, cur) > 0
 }

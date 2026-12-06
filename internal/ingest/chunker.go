@@ -1,6 +1,7 @@
 package ingest
 
 import (
+	"encoding/csv"
 	"fmt"
 	"maps"
 	"path"
@@ -308,7 +309,30 @@ func chunkSourceCode(relPath, text string, targetWords int) []Chunk {
 }
 
 func chunkDelimitedTable(relPath, text string, targetWords int) []Chunk {
-	lines := strings.Split(strings.TrimSpace(text), "\n")
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return nil
+	}
+	// Parse RFC 4180 CSV (preserving quoted multiline fields) when the file is comma-delimited;
+	// fall back to raw line splitting for TSV or malformed tables.
+	var lines []string
+	if strings.HasSuffix(strings.ToLower(relPath), ".csv") {
+		r := csv.NewReader(strings.NewReader(trimmed))
+		r.FieldsPerRecord = -1
+		if recs, err := r.ReadAll(); err == nil && len(recs) > 0 {
+			lines = make([]string, 0, len(recs))
+			for _, rec := range recs {
+				var b strings.Builder
+				w := csv.NewWriter(&b)
+				_ = w.Write(rec)
+				w.Flush()
+				lines = append(lines, strings.TrimRight(b.String(), "\r\n"))
+			}
+		}
+	}
+	if len(lines) == 0 {
+		lines = strings.Split(trimmed, "\n")
+	}
 	if len(lines) == 0 {
 		return nil
 	}

@@ -69,7 +69,7 @@ func cmdEmbedStatus(args []string) error {
 		return err
 	}
 	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
-		if out, err := callLiveAPI(info, http.MethodGet, "/v1/embed/status", nil); err == nil {
+		if out, err := callLiveAPI(info, http.MethodGet, "/v1/embeddings/status", nil); err == nil {
 			if *asJSON {
 				return printJSON(out)
 			}
@@ -301,7 +301,7 @@ func applyAndPersistEmbedConfig(ctx context.Context, cfg vector.EmbedConfig, dat
 		return err
 	}
 	if info, ok := detectDaemon(dataDir, netName); ok && info != nil {
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/embed/config", cfg)
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/embeddings/config", cfg)
 		if err != nil {
 			return fmt.Errorf("saved %s, but live daemon reload failed: %w", vector.EmbedConfigPath(""), err)
 		}
@@ -333,7 +333,7 @@ func cmdEmbedReindex(args []string) error {
 		return err
 	}
 	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/embed/reindex", map[string]any{
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/embeddings/reindex", map[string]any{
 			"wait":  *waitFlag,
 			"prune": *pruneFlag,
 		})

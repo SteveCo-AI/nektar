@@ -26,6 +26,8 @@ func (a *App) registerWalletRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/wallet/sweep", a.withOperatorAuth(http.HandlerFunc(a.handleWalletSweep)))
 	mux.Handle("POST /v1/wallet/consolidate", a.withOperatorAuth(http.HandlerFunc(a.handleWalletConsolidate)))
 	mux.Handle("POST /v1/wallet/fuel", a.withOperatorAuth(http.HandlerFunc(a.handleWalletFuel)))
+	mux.Handle("GET /v1/wallet/qr", a.withAuth(http.HandlerFunc(a.handleWalletQR)))
+	mux.Handle("POST /v1/wallet/spendguard", a.withOperatorAuth(http.HandlerFunc(a.handleUpdateSpendGuard)))
 
 	// Optional opt-in loopback-only BRC-100 binary wire endpoint (`NEKTAR_EXPOSE_WALLET_WIRE=1`)
 	// allowing local BSV tools or another local process to speak BRC-100 wire directly to Nektar's wallet.

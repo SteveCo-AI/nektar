@@ -232,7 +232,7 @@ func TestPolicyProfileDefaultsConfidence(t *testing.T) {
 		{"secure", 9200, 250},
 	}
 	for _, tc := range cases {
-		req := httptest.NewRequest(http.MethodPost, "/v1/onboard/policy-preset", strings.NewReader(`{"profile":"`+tc.profile+`"}`))
+		req := httptest.NewRequest(http.MethodPost, "/v1/policies", strings.NewReader(`{"profile":"`+tc.profile+`"}`))
 		rr := httptest.NewRecorder()
 		app.handlePolicyPreset(rr, req)
 		if rr.Code != http.StatusOK {
@@ -341,9 +341,9 @@ func TestAuthMatrixMemRepoGitOAuthWellKnownAndToolParity(t *testing.T) {
 	for _, tc := range []struct {
 		name, method, path, body string
 	}{
-		{"rest-tree", http.MethodGet, "/v1/repos/classified/tree", ""},
-		{"rest-diff", http.MethodGet, "/v1/repos/classified/diff?to=" + secretRes.CommitHash, ""},
-		{"rest-blame", http.MethodGet, "/v1/repos/classified/blame?path=secret.md", ""},
+		{"rest-tree", http.MethodGet, "/v1/memories/classified/tree", ""},
+		{"rest-diff", http.MethodGet, "/v1/memories/classified/diff?to=" + secretRes.CommitHash, ""},
+		{"rest-blame", http.MethodGet, "/v1/memories/classified/blame?path=secret.md", ""},
 		{"tool-repo-tree", http.MethodPost, "/v1/tools/repo", `{"action":"tree","repo":"classified"}`},
 		{"tool-repo-read", http.MethodPost, "/v1/tools/repo", `{"action":"read","repo":"classified","path":"secret.md"}`},
 		{"recall-atCommit", http.MethodPost, "/v1/recall", `{"shard":"classified","atCommit":"` + secretRes.CommitHash + `"}`},
@@ -387,11 +387,11 @@ func TestAuthMatrixMemRepoGitOAuthWellKnownAndToolParity(t *testing.T) {
 		}
 	}
 
-	// 3. RCA-RT-2: Loopback CSRF Content-Type guard covers /v1/repos/!
-	csrfRepo := doReq(http.MethodPost, "/v1/repos/classified/commit", "op-tok-xyz", "text/plain", `{"path":"x.md","text":"csrf"}`)
+	// 3. RCA-RT-2: Loopback CSRF Content-Type guard covers /v1/memories/!
+	csrfRepo := doReq(http.MethodPost, "/v1/memories/classified/commit", "op-tok-xyz", "text/plain", `{"path":"x.md","text":"csrf"}`)
 	csrfRepo.Body.Close()
 	if csrfRepo.StatusCode != http.StatusUnsupportedMediaType {
-		t.Fatalf("expected 415 on text/plain POST /v1/repos/*/commit, got %d", csrfRepo.StatusCode)
+		t.Fatalf("expected 415 on text/plain POST /v1/memories/*/commit, got %d", csrfRepo.StatusCode)
 	}
 
 	// 4. RCA-RT-6: /v1/tools/repo MUST route to full 20-action ExecRepo (not stale 7-action callRepoTool)!
@@ -418,7 +418,7 @@ func TestAuthMatrixMemRepoGitOAuthWellKnownAndToolParity(t *testing.T) {
 
 	// 6. RCA-RT-7: handleRepoCheckout uses Config.DataDir (NOT NEKTAR_DATA_DIR env var)!
 	t.Setenv("NEKTAR_DATA_DIR", filepath.Join(t.TempDir(), "wrong-env-dir"))
-	coResp := doReq(http.MethodPost, "/v1/repos/classified/checkout", "op-tok-xyz", "application/json", `{}`)
+	coResp := doReq(http.MethodPost, "/v1/memories/classified/checkout", "op-tok-xyz", "application/json", `{}`)
 	coBody, _ := io.ReadAll(coResp.Body)
 	coResp.Body.Close()
 	var coOut struct {

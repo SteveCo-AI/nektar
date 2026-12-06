@@ -88,14 +88,9 @@ type cachedSkillExecEntry struct {
 }
 
 func (a *App) registerSkillRoutes(mux *http.ServeMux) {
-	// Primary Nektar Box routes
 	mux.HandleFunc("GET /v1/boxes/catalog", a.handleSkillsCatalog)
 	mux.HandleFunc("POST /v1/boxes/unseal", a.handleSkillsUnseal)
 	mux.Handle("POST /v1/boxes/invoke", a.withBRC104Optional(http.HandlerFunc(a.handleSkillsInvoke)))
-	// Backwards-compatible legacy aliases
-	mux.HandleFunc("GET /v1/skills/catalog", a.handleSkillsCatalog)
-	mux.HandleFunc("POST /v1/skills/unseal", a.handleSkillsUnseal)
-	mux.Handle("POST /v1/skills/invoke", a.withBRC104Optional(http.HandlerFunc(a.handleSkillsInvoke)))
 }
 
 func (a *App) resolvedSkillBaseURL(r *http.Request) string {

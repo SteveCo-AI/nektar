@@ -47,7 +47,7 @@ type ChirpQuotaConfig struct {
 	MaxUnclaimedBytes    uint64
 	FreeTierMaxBytes     uint64 // when > 0, closures > FreeTierMaxBytes require X-BSV-Payment or X-Nektar-PoW
 	UploadPoWBits        int    // when > 0, requires stateless Hashcash X-Nektar-PoW on POST /chirp/v1/uploads
-	 EnforcePaidAboveFree bool
+	EnforcePaidAboveFree bool
 }
 
 type chirpUploadSession struct {
@@ -746,6 +746,28 @@ func serveChirpThreeSegment(
 		http.NotFound(w, r)
 		return
 	}
+	// Prefer zero-allocation streaming directly from bstore/backend.Native's read-only file handle
+	// so concurrent GET/Range responses never copy up to 4 MiB objects into heap RAM.
+	if opener, ok := store.(interface {
+		Open([32]byte) (*os.File, error)
+	}); ok {
+		if f, oErr := opener.Open(obj); oErr == nil {
+			defer f.Close()
+			if info, sErr := f.Stat(); sErr == nil && info.Size() <= MaxChirpObjectBytes {
+				var magicBuf [len(chirp.Magic)]byte
+				n, _ := f.ReadAt(magicBuf[:], 0)
+				ct := "application/octet-stream"
+				if obj == root || (n == len(chirp.Magic) && bytes.Equal(magicBuf[:], chirp.Magic[:])) {
+					ct = "application/vnd.bsv.chirp-node"
+				}
+				w.Header().Set("Content-Type", ct)
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				w.Header().Set("ETag", `"`+hex.EncodeToString(obj[:])+`"`)
+				http.ServeContent(w, r, "", time.Time{}, f)
+				return
+			}
+		}
+	}
 	data, err := store.GetObject(obj)
 	if err != nil || len(data) > MaxChirpObjectBytes || sha256.Sum256(data) != obj {
 		http.NotFound(w, r)
@@ -897,17 +919,21 @@ func UploadChirpClosure(
 
 	sessBase := uploadsBase + "/" + opened.UploadID
 	seen := make(map[[32]byte]bool, len(hashes))
+	unique := make([][32]byte, 0, len(hashes))
 	for _, h := range hashes {
 		if seen[h] {
 			continue
 		}
 		seen[h] = true
+		unique = append(unique, h)
+	}
+	uploadOne := func(uCtx context.Context, h [32]byte) error {
 		data, gErr := objStore.GetObject(h)
 		if gErr != nil {
 			return fmt.Errorf("bstore: load local object %x: %w", h[:8], gErr)
 		}
 		putURL := sessBase + "/objects/" + chirp.Identifier(h)
-		putResp, pErr := af.Fetch(ctx, putURL, &authhttp.SimplifiedFetchRequestOptions{
+		putResp, pErr := af.Fetch(uCtx, putURL, &authhttp.SimplifiedFetchRequestOptions{
 			Method:  http.MethodPut,
 			Headers: map[string]string{"content-type": "application/octet-stream"},
 			Body:    data,
@@ -919,6 +945,51 @@ func UploadChirpClosure(
 		_ = putResp.Body.Close()
 		if putResp.StatusCode != http.StatusCreated && putResp.StatusCode != http.StatusNoContent {
 			return fmt.Errorf("bstore: PUT object %x HTTP %d: %s", h[:8], putResp.StatusCode, strings.TrimSpace(string(putMsg)))
+		}
+		return nil
+	}
+	if len(unique) <= 1 {
+		for _, h := range unique {
+			if err := uploadOne(ctx, h); err != nil {
+				return err
+			}
+		}
+	} else {
+		// AuthFetch shares one concurrent-safe AuthPeer per origin; upload up to 4 chunks in parallel.
+		workers := min(4, len(unique))
+		uCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		jobs := make(chan [32]byte, len(unique))
+		for _, h := range unique {
+			jobs <- h
+		}
+		close(jobs)
+		var (
+			wg       sync.WaitGroup
+			errOnce  sync.Once
+			firstErr error
+		)
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for h := range jobs {
+					if uCtx.Err() != nil {
+						return
+					}
+					if err := uploadOne(uCtx, h); err != nil {
+						errOnce.Do(func() {
+							firstErr = err
+							cancel()
+						})
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return firstErr
 		}
 	}
 

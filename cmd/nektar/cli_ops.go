@@ -900,7 +900,7 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 		if aiPol != nil {
 			payload["aiMatching"] = aiPol
 		}
-		out, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", payload) //nolint:contextcheck // callLiveAPI uses bounded internal timeout
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/policies", payload) //nolint:contextcheck // callLiveAPI uses bounded internal timeout
 		if err != nil {
 			return err
 		}

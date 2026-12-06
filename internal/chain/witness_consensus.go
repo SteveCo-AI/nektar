@@ -12,6 +12,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/lightwebinc/bcommon/headers"
+	"github.com/lightwebinc/shard-common/pow"
 )
 
 func (t *WitnessedTracker) isNativeOnly() bool {
@@ -372,52 +373,31 @@ func verifyHeaderLocalPoW(h *headers.Header, wantHeight uint32, minDifficulty fl
 	binary.LittleEndian.PutUint32(raw[72:76], h.Bits)
 	binary.LittleEndian.PutUint32(raw[76:80], h.Nonce)
 
-	gotHash := chainhash.DoubleHashH(raw[:])
+	gotHash := chainhash.Hash(pow.HeaderHash(raw[:]))
 	if gotHash != h.Hash {
 		return raw, nil, fmt.Errorf("%w: height %d hash mismatch (computed %s, claimed %s)", headers.ErrProofOfWork, wantHeight, gotHash, h.Hash)
 	}
-	target := compactBitsToBig(h.Bits)
-	if target.Sign() <= 0 {
+	target := pow.CompactToTarget(h.Bits)
+	if target == nil || target.Sign() <= 0 {
 		return raw, nil, fmt.Errorf("%w: height %d invalid compact bits %08x", headers.ErrProofOfWork, wantHeight, h.Bits)
 	}
-	if chainHashToBig(gotHash).Cmp(target) > 0 {
-		return raw, nil, fmt.Errorf("%w: height %d hash exceeds target", headers.ErrProofOfWork, wantHeight)
-	}
+	var floor *big.Int
 	if minDifficulty > 0 {
-		if target.Cmp(floorTargetForDiff(minDifficulty)) > 0 {
+		floor = floorTargetForDiff(minDifficulty)
+		if target.Cmp(floor) > 0 {
 			return raw, nil, fmt.Errorf("%w: height %d bits %08x below network difficulty floor %.1f", headers.ErrProofOfWork, wantHeight, h.Bits, minDifficulty)
 		}
+	}
+	if !pow.CheckHeader(raw[:], floor) {
+		return raw, nil, fmt.Errorf("%w: height %d hash exceeds target", headers.ErrProofOfWork, wantHeight)
 	}
 	return raw, workForTarget(target), nil
 }
 
 var (
-	diff1Target = compactBitsToBig(0x1d00ffff)
+	diff1Target = pow.CompactToTarget(0x1d00ffff)
 	twoPow256   = new(big.Int).Lsh(big.NewInt(1), 256)
 )
-
-func compactBitsToBig(bits uint32) *big.Int {
-	mantissa := int64(bits & 0x007fffff)
-	exp := uint(bits >> 24)
-	n := big.NewInt(mantissa)
-	if exp <= 3 {
-		n.Rsh(n, 8*(3-exp))
-	} else {
-		n.Lsh(n, 8*(exp-3))
-	}
-	if bits&0x00800000 != 0 {
-		n.Neg(n)
-	}
-	return n
-}
-
-func chainHashToBig(h chainhash.Hash) *big.Int {
-	r := make([]byte, len(h))
-	for i := range h {
-		r[len(h)-1-i] = h[i]
-	}
-	return new(big.Int).SetBytes(r)
-}
 
 func floorTargetForDiff(minDifficulty float64) *big.Int {
 	f := new(big.Float).SetInt(diff1Target)

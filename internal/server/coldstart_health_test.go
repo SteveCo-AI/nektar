@@ -54,21 +54,7 @@ func TestColdStartHealthEndpointAndEmbeddedAdapters(t *testing.T) {
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
-	// 1. GET /v1/coldstart/health returns bars, per-domain status, and published bounty taper.
-	resp, err := http.Get(ts.URL + "/v1/coldstart/health")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /v1/coldstart/health failed: resp=%v err=%v", resp, err)
-	}
-	var cs map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&cs); err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if cs["bars"] == nil || cs["bountyTaper"] == nil || cs["domains"] == nil || cs["truthNote"] == "" {
-		t.Fatalf("expected bars, bountyTaper, domains, truthNote in /v1/coldstart/health: %+v", cs)
-	}
-
-	// 2. Embedded OpenClaw bundle MUST serve 200 OK directly from binary (Hermes connects via pure MCP).
+	// 1. Embedded OpenClaw bundle MUST serve 200 OK directly from binary (Hermes connects via pure MCP).
 	bResp, err := http.Get(ts.URL + "/v1/adapters/bundle/openclaw")
 	if err != nil || bResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/adapters/bundle/openclaw failed: resp=%v err=%v", bResp, err)

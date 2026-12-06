@@ -25,10 +25,7 @@ func (a *App) registerDockAndLaunchRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/dock/detect", a.withAuth(http.HandlerFunc(a.handleDockDetect)))
 	mux.Handle("POST /v1/dock/apply", a.withOperatorAuth(http.HandlerFunc(a.handleDockApply)))
 	mux.Handle("POST /v1/dock/probe", a.withAuth(http.HandlerFunc(a.handleDockProbe)))
-	mux.Handle("GET /v1/wallet/qr", a.withAuth(http.HandlerFunc(a.handleWalletQR)))
-	mux.Handle("GET /v1/hub/inspect", a.withAuth(http.HandlerFunc(a.handleHubInspect)))
-	mux.Handle("GET /v1/hubs/directory", a.withAuth(http.HandlerFunc(a.handleHubsDirectory)))
-	mux.Handle("POST /v1/hubs/connect-all", a.withOperatorAuth(http.HandlerFunc(a.handleHubsConnectAll)))
+	mux.Handle("GET /v1/hubs", a.withAuth(http.HandlerFunc(a.handleHubsDirectory)))
 }
 
 func (a *App) handleDockDetect(w http.ResponseWriter, r *http.Request) {

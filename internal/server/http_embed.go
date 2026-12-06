@@ -15,10 +15,10 @@ import (
 )
 
 func (a *App) registerEmbedRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /v1/embed/status", a.withAuth(http.HandlerFunc(a.handleEmbedStatus)))
-	mux.Handle("POST /v1/embed/config", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedConfig)))
-	mux.Handle("POST /v1/embed/reindex", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedReindex)))
-	mux.Handle("POST /v1/embed/pull", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedPull)))
+	mux.Handle("GET /v1/embeddings/status", a.withAuth(http.HandlerFunc(a.handleEmbedStatus)))
+	mux.Handle("POST /v1/embeddings/config", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedConfig)))
+	mux.Handle("POST /v1/embeddings/reindex", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedReindex)))
+	mux.Handle("POST /v1/embeddings/pull", a.withOperatorAuth(http.HandlerFunc(a.handleEmbedPull)))
 }
 
 func (a *App) embedSecretResolver() vector.SecretResolver {

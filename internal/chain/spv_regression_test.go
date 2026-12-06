@@ -13,6 +13,7 @@ import (
 	"github.com/lightwebinc/bcommon/acceptance"
 	"github.com/lightwebinc/bcommon/headers"
 	"github.com/lightwebinc/bcommon/payee"
+	"github.com/lightwebinc/shard-common/pow"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
@@ -63,7 +64,6 @@ func (s *stubWitness) IsValidRootForHeight(_ context.Context, root *chainhash.Ha
 func mineStubHeader(height uint32, prev, merkleRoot chainhash.Hash, ts uint32) *headers.Header {
 	// Easy target (bits 0x207fffff -> regtest easy PoW) so mining in unit tests is instantaneous.
 	bits := uint32(0x207fffff)
-	target := compactBitsToBig(bits)
 	var raw [80]byte
 	binary.LittleEndian.PutUint32(raw[0:4], 1)
 	copy(raw[4:36], prev[:])
@@ -72,8 +72,7 @@ func mineStubHeader(height uint32, prev, merkleRoot chainhash.Hash, ts uint32) *
 	binary.LittleEndian.PutUint32(raw[72:76], bits)
 	for nonce := uint32(0); ; nonce++ {
 		binary.LittleEndian.PutUint32(raw[76:80], nonce)
-		h := chainhash.DoubleHashH(raw[:])
-		if chainHashToBig(h).Cmp(target) <= 0 {
+		if pow.CheckHeader(raw[:], nil) {
 			return &headers.Header{
 				Height:     height,
 				Version:    1,
@@ -82,7 +81,7 @@ func mineStubHeader(height uint32, prev, merkleRoot chainhash.Hash, ts uint32) *
 				Time:       ts,
 				Bits:       bits,
 				Nonce:      nonce,
-				Hash:       h,
+				Hash:       chainhash.Hash(pow.HeaderHash(raw[:])),
 			}
 		}
 	}

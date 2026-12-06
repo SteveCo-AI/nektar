@@ -332,40 +332,13 @@ func TestHubBundleDomainValidationAndJSONMutationRoutes(t *testing.T) {
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
-	// Malicious domain injection attempts MUST be rejected with 400.
-	for _, bad := range []string{
-		"hub.example.com;rm+-rf+/",
-		"hub.example.com%0Aexport+FOO=bar",
-		"$(whoami).example.com",
-		"-bad.example.com",
-	} {
-		resp, err := http.Get(ts.URL + "/v1/onboard/hub-bundle?mode=domain&domain=" + bad)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusBadRequest {
-			t.Fatalf("expected 400 for invalid hub-bundle domain %q, got %d", bad, resp.StatusCode)
-		}
-	}
-
-	// Valid hostname succeeds.
-	okResp, err := http.Get(ts.URL + "/v1/onboard/hub-bundle?mode=domain&domain=hub-1.example.com")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var bundle map[string]any
-	_ = json.NewDecoder(okResp.Body).Decode(&bundle)
-	okResp.Body.Close()
-	if okResp.StatusCode != http.StatusOK || !strings.Contains(bundle["cliCommand"].(string), "hub-1.example.com") {
-		t.Fatalf("valid domain failed: status=%d bundle=%+v", okResp.StatusCode, bundle)
-	}
-
-	// Newly added isJSONMutation routes MUST reject text/plain POSTs with 415.
+	// Default-on isJSONMutation routes MUST reject text/plain POSTs with 415.
 	for _, p := range []string{
 		"/v1/market/standing",
 		"/v1/dock/probe",
-		"/v1/hubs/connect-all",
+		"/v1/hubs",
+		"/v1/policies",
+		"/v1/memories/demo/commit",
 		"/v1/runtime/invocations/inv-1/resume",
 	} {
 		req, _ := http.NewRequest(http.MethodPost, ts.URL+p, strings.NewReader(`{}`))

@@ -244,6 +244,7 @@ func FetchWithBRC104And105Detailed(
 	if err := waitPortTxMined(ctx, port, tx); err != nil {
 		return nil, gw.meta(), fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
 	}
+	heldPayHdr = refreshHeldPaymentBEEF(heldPayHdr, tx)
 	tap.Reset()
 	hdrCopy["x-bsv-payment"] = heldPayHdr
 	resp2, err2 := af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
@@ -270,6 +271,29 @@ func parseHeldPaymentTx(rawHdr string) (*transaction.Transaction, bool) {
 		return nil, false
 	}
 	return tx, true
+}
+
+// refreshHeldPaymentBEEF re-encodes tx (now carrying its mined MerklePath) into the BRC-105
+// x-bsv-payment JSON header so stateless SPV & termsroute servers accept the retry without
+// an extra chain-view RPC round-trip. Falls back to rawHdr unchanged on any encoding error.
+func refreshHeldPaymentBEEF(rawHdr string, tx *transaction.Transaction) string {
+	if tx == nil || tx.MerklePath == nil {
+		return rawHdr
+	}
+	minedBEEF, err := tx.AtomicBEEF(false)
+	if err != nil || len(minedBEEF) == 0 {
+		return rawHdr
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(rawHdr), &m) != nil || m == nil {
+		return rawHdr
+	}
+	m["transaction"] = base64.StdEncoding.EncodeToString(minedBEEF)
+	updated, err := json.Marshal(m)
+	if err != nil {
+		return rawHdr
+	}
+	return string(updated)
 }
 
 func waitPortTxMined(ctx context.Context, port *chain.Port, tx *transaction.Transaction) error {

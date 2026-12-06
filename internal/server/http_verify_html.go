@@ -305,7 +305,7 @@ func (a *App) renderPaperProofDrawerHTML(r *http.Request, ver *memory.ReceiptVer
 			addKV("BSV Settlement", fmt.Sprintf(`<span class="mono">%d sats · tx %s</span>`, rcp.Payment.AmountSats, html.EscapeString(shortHex16(rcp.Payment.TxID))))
 		}
 	}
-	embedURL := strings.TrimRight(requestBaseURL(r), "/") + "/v1/embed/provenance.js"
+	embedURL := strings.TrimRight(requestBaseURL(r), "/") + "/v1/widgets/provenance.js"
 	bookmarklet := fmt.Sprintf("javascript:(function(){var s=document.createElement('script');s.src='%s';document.head.appendChild(s);})();", embedURL)
 	addKV("Universal Embed", fmt.Sprintf(`<code>&lt;script src="%s" defer&gt;&lt;/script&gt;</code> · <a href="%s" title="Drag to bookmarks bar to enable dotted provenance on any site">Drag Bookmarklet ↗</a>`, html.EscapeString(embedURL), html.EscapeString(bookmarklet)))
 	addKV("Quick Links", fmt.Sprintf(`<a href="/card">Agent Card ↗</a> · <a href="%s">SVG Badge ↗</a> · <a href="/verify">Offline Verifier ↗</a>`, html.EscapeString(badgeURL)))
@@ -355,7 +355,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		answer = ver.Receipt.Answer
 	}
 	base := requestBaseURL(r)
-	badgeURL := base + "/v1/badge/" + ver.ReceiptToken
+	badgeURL := base + "/v1/widgets/badge/" + ver.ReceiptToken
 
 	var banners strings.Builder
 	if ver.CitationsSuperseded > 0 {

@@ -18,7 +18,6 @@ func (a *App) registerAutonomousRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/reputation", a.withAuth(http.HandlerFunc(a.handleReputationGet)))
 	mux.Handle("POST /v1/reputation/rate", a.withOperatorAuth(http.HandlerFunc(a.handleReputationRate)))
 	mux.Handle("POST /v1/reputation/outcome", a.withAuth(http.HandlerFunc(a.handleReputationOutcome)))
-	mux.Handle("GET /v1/economics", a.withAuth(http.HandlerFunc(a.handleEconomicsGet)))
 }
 
 func (a *App) handleDistillRun(w http.ResponseWriter, r *http.Request) {

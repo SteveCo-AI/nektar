@@ -273,7 +273,7 @@ func TestServerSecurityOAuthProxyAdaptersMetricsAndBadge(t *testing.T) {
 			t.Fatalf("expected Prometheus metrics, got: %s", string(b))
 		}
 	}
-	badgeResp, err := http.Get(ts.URL + "/v1/badge/" + ga.ReceiptToken)
+	badgeResp, err := http.Get(ts.URL + "/v1/widgets/badge/" + ga.ReceiptToken)
 	if err != nil || badgeResp.StatusCode != 200 || !strings.Contains(badgeResp.Header.Get("Content-Type"), "image/svg+xml") {
 		t.Fatalf("GET /v1/badge failed: %+v %v", badgeResp, err)
 	}

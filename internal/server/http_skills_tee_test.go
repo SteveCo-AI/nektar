@@ -78,13 +78,13 @@ func TestSkillsUnseal_BlocksNonceReplayAndBadInputs(t *testing.T) {
 	})
 
 	// First unseal succeeds (200 OK).
-	r1, err := http.Post(ts.URL+"/v1/skills/unseal", "application/json", bytes.NewReader(body))
+	r1, err := http.Post(ts.URL+"/v1/boxes/unseal", "application/json", bytes.NewReader(body))
 	require.NoError(t, err)
 	_ = r1.Body.Close()
 	require.Equal(t, http.StatusOK, r1.StatusCode)
 
 	// Replaying the exact same signed quote + nonce MUST fail with 403 Forbidden!
-	r2, err := http.Post(ts.URL+"/v1/skills/unseal", "application/json", bytes.NewReader(body))
+	r2, err := http.Post(ts.URL+"/v1/boxes/unseal", "application/json", bytes.NewReader(body))
 	require.NoError(t, err)
 	_ = r2.Body.Close()
 	require.Equal(t, http.StatusForbidden, r2.StatusCode)
@@ -97,7 +97,7 @@ func TestSkillsUnseal_BlocksNonceReplayAndBadInputs(t *testing.T) {
 		Nonce:         "fedcba9876543210fedcba9876543210",
 		SEVReportB64:  base64.StdEncoding.EncodeToString(quote),
 	})
-	r3, err := http.Post(ts.URL+"/v1/skills/unseal", "application/json", bytes.NewReader(notFoundBody))
+	r3, err := http.Post(ts.URL+"/v1/boxes/unseal", "application/json", bytes.NewReader(notFoundBody))
 	require.NoError(t, err)
 	_ = r3.Body.Close()
 	require.Equal(t, http.StatusNotFound, r3.StatusCode)

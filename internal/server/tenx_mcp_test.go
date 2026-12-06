@@ -90,8 +90,8 @@ func TestSEP1865NonceGuardedSpendApprovalAndMarketSearch(t *testing.T) {
 
 	// 5. Market Explorer & Provenance Inspector HTML contain the upgraded SPV/BPS/Pipeline sections.
 	mktHTML := buildMCPAppMarketExplorerHTML()
-	if !strings.Contains(mktHTML, "searchMarket") || !strings.Contains(mktHTML, "Ranked Capsule Offers") {
-		t.Fatal("market-explorer HTML missing searchMarket / Ranked Capsule Offers UI")
+	if !strings.Contains(mktHTML, "callTool('market'") || !strings.Contains(mktHTML, "Ranked Capsule Offers") {
+		t.Fatal("market-explorer HTML missing MECE market call / Ranked Capsule Offers UI")
 	}
 	provHTML := buildMCPAppProvenanceHTML()
 	if !strings.Contains(provHTML, "Composable Memory") || !strings.Contains(provHTML, "buildPipelineDAGHTML") {

@@ -67,8 +67,8 @@ func TestUniversalEmbedJSAndSafeReadOnlyCORS(t *testing.T) {
 	ts := httptest.NewServer(app.Handler())
 	defer ts.Close()
 
-	// 1. GET /v1/embed/provenance.js -> 200 JS + CORS + Shadow DOM + MutationObserver.
-	respJS, err := http.Get(ts.URL + "/v1/embed/provenance.js")
+	// 1. GET /v1/widgets/provenance.js -> 200 JS + CORS + Shadow DOM + MutationObserver.
+	respJS, err := http.Get(ts.URL + "/v1/widgets/provenance.js")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -160,7 +160,7 @@ func TestBuyerTEE_OfflineSellerReceivesAndSpendsSats_EndToEnd(t *testing.T) {
 	require.NotEqual(t, v1Entry.CommitHash, v2Entry.CommitHash)
 
 	// Verify public catalog NEVER leaks raw .wasm magic bytes or key material!
-	catResp, err := http.Get(seller.ts.URL + "/v1/skills/catalog")
+	catResp, err := http.Get(seller.ts.URL + "/v1/boxes/catalog")
 	require.NoError(t, err)
 	catBody, err := io.ReadAll(catResp.Body)
 	_ = catResp.Body.Close()

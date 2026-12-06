@@ -386,7 +386,7 @@ func cmdHubUp(args []string) error {
 	}
 	if ready && !cfg.noJoin {
 		if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(cfg.net)); ok && info.URL != localBase {
-			_, _ = callLiveAPI(info, http.MethodPost, "/v1/hosts", map[string]string{"url": joinTarget})
+			_, _ = callLiveAPI(info, http.MethodPost, "/v1/hubs", map[string]string{"url": joinTarget})
 		}
 	}
 	printHubUpSummary(cfg, localBase, ready)

@@ -43,7 +43,6 @@ type FeedbackContradictsInput struct {
 func (a *App) registerNetworkRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/network/profile", a.withAuth(http.HandlerFunc(a.handleNetworkProfile)))
 	mux.Handle("POST /v1/network/switch", a.withOperatorAuth(http.HandlerFunc(a.handleNetworkSwitch)))
-	mux.Handle("POST /v1/wallet/spendguard", a.withOperatorAuth(http.HandlerFunc(a.handleUpdateSpendGuard)))
 }
 
 func networkBadgeColor(net string) string {

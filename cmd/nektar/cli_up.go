@@ -642,7 +642,7 @@ func resolveMainnetConfirm(confirmFlag string) string {
 func describeActivePolicy(info *server.DaemonInfo, hasBuyer, hasSeller bool, walletMode string, balanceSats uint64, confirmFlag string) string {
 	if info.Network == "main" && hasSeller && !hasBuyer && (walletMode == "client" || balanceSats > 0) {
 		if confirm := resolveMainnetConfirm(confirmFlag); confirm == "I_UNDERSTAND" {
-			if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
+			if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
 				"profile": "standard",
 				"preset":  "both",
 				"confirm": confirm,
@@ -669,7 +669,7 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 	}
 
 	if info.Network != "main" {
-		if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
+		if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
 			"profile": "easy",
 			"preset":  "both",
 		}); err == nil {
@@ -685,7 +685,7 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 	if walletMode == "client" || balanceSats > 0 {
 		preset = "both"
 	}
-	if _, err := callLiveAPI(info, http.MethodPost, "/v1/onboard/policy-preset", map[string]any{
+	if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
 		"profile": "standard",
 		"preset":  preset,
 		"confirm": confirm,

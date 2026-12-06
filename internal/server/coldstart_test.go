@@ -168,34 +168,22 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 		t.Fatalf("expected agent.json name==\"nektar\" for Hermes discovery, got %v", card["name"])
 	}
 
-	// 7. OnboardingCard policy-preset + hub-bundle + bare-origin host join!
-	reqPol, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/onboard/policy-preset", strings.NewReader(`{"preset":"both"}`))
+	// 7. Policy creation + bare-origin hub join!
+	reqPol, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/policies", strings.NewReader(`{"preset":"both"}`))
 	reqPol.Header.Set("Authorization", "Bearer op-secret-2")
 	polResp, err := http.DefaultClient.Do(reqPol)
 	if err != nil || polResp.StatusCode != http.StatusOK {
-		t.Fatalf("policy-preset failed: %+v err=%v", polResp, err)
+		t.Fatalf("POST /v1/policies failed: %+v err=%v", polResp, err)
 	}
 	polResp.Body.Close()
 
-	reqBun, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/onboard/hub-bundle?mode=auto-ip&network=testnet", nil)
-	reqBun.Header.Set("Authorization", "Bearer http-secret-1")
-	bunResp, err := http.DefaultClient.Do(reqBun)
-	if err != nil || bunResp.StatusCode != http.StatusOK {
-		t.Fatalf("hub-bundle failed: %+v err=%v", bunResp, err)
-	}
-	bunBody, _ := io.ReadAll(bunResp.Body)
-	bunResp.Body.Close()
-	if !strings.Contains(string(bunBody), "nektar hub up --network testnet") {
-		t.Fatalf("expected v0.1 hub CLI command in hub-bundle, got %s", string(bunBody))
-	}
-
-	// Join bare-origin LightBSV overlay host via POST /v1/hosts!
+	// Join bare-origin LightBSV overlay host via POST /v1/hubs!
 	overlayHost := testkit.NewLightBSVOverlay(t, port.Tracker())
-	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hosts", strings.NewReader(`{"url":"`+overlayHost.URL()+`"}`))
+	reqJoin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/hubs", strings.NewReader(`{"url":"`+overlayHost.URL()+`"}`))
 	reqJoin.Header.Set("Authorization", "Bearer op-secret-2")
 	jResp, err := http.DefaultClient.Do(reqJoin)
 	if err != nil || jResp.StatusCode != http.StatusOK {
-		t.Fatalf("POST /v1/hosts failed: %+v err=%v", jResp, err)
+		t.Fatalf("POST /v1/hubs failed: %+v err=%v", jResp, err)
 	}
 	jResp.Body.Close()
 

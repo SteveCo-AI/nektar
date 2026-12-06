@@ -104,10 +104,10 @@ func TestSecurityBoundariesAuthCSRFPaywallProxyAndLeakage(t *testing.T) {
 		t.Fatalf("/.well-known/nektar leaked private shard names: %s", string(wkBody))
 	}
 
-	// 2. Unauthenticated GET /v1/pack/{shard} must return 401!
-	resp, _ = http.Get(ts.URL + "/v1/pack/secret-shard")
+	// 2. Unauthenticated GET /v1/memories/{repo}/capsule must return 401!
+	resp, _ = http.Get(ts.URL + "/v1/memories/secret-shard/capsule")
 	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 on unauth GET /v1/pack/secret-shard, got %d", resp.StatusCode)
+		t.Fatalf("expected 401 on unauth GET /v1/memories/secret-shard/capsule, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 

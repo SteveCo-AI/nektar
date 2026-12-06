@@ -97,20 +97,7 @@ func TestDockDetectProbeWalletQRAndHubBundle(t *testing.T) {
 		t.Fatalf("expected walletMode=embedded and custody patterns from /v1/wallet/desktop, got %+v", dt)
 	}
 
-	// 4. GET /v1/onboard/hub-bundle on Mainnet
-	bunResp, err := http.Get(ts.URL + "/v1/onboard/hub-bundle?mode=auto-ip&network=main")
-	if err != nil || bunResp.StatusCode != http.StatusOK {
-		t.Fatalf("hub bundle failed: resp=%v err=%v", bunResp, err)
-	}
-	var bun map[string]any
-	_ = json.NewDecoder(bunResp.Body).Decode(&bun)
-	bunResp.Body.Close()
-	cliCmd, _ := bun["cliCommand"].(string)
-	if !strings.Contains(cliCmd, "--confirm I_UNDERSTAND") {
-		t.Fatalf("expected mainnet confirm in cliCommand, got %q", cliCmd)
-	}
-
-	// 5. dock.MergeOrRemoveJSONEntry roundtrip (install + uninstall without clobbering sibling servers)
+	// 4. dock.MergeOrRemoveJSONEntry roundtrip (install + uninstall without clobbering sibling servers)
 	cfgPath := filepath.Join(t.TempDir(), "mcp.json")
 	_ = os.WriteFile(cfgPath, []byte(`{"mcpServers":{"other":{"command":"foo"}}}`), 0o600)
 	changed, err := dock.MergeOrRemoveJSONEntry(cfgPath, "mcpServers", "nektar", map[string]any{"command": "nektar", "args": []string{"mcp"}}, false, false)

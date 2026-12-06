@@ -464,6 +464,9 @@ func decodeAndValidateZKSaleOffer(want bstack.WantAd, off bstack.OfferAd) (*deco
 	if so.CiphertextMode != off.CiphertextMode {
 		return nil, errors.New("market: OfferAd ciphertextMode does not match signed V3 SaleOffer.ciphertextMode")
 	}
+	if strings.TrimSpace(off.KeyCommitHex) != "" && !strings.EqualFold(strings.TrimSpace(off.KeyCommitHex), strings.TrimSpace(so.KeyCommitment)) {
+		return nil, errors.New("market: OfferAd keyCommitHex does not match signed V3 SaleOffer.keyCommitment")
+	}
 	if off.ZKAnchorMetaJSON == "" {
 		return nil, errors.New("market: ZK offer missing zkAnchorMetaJson")
 	}

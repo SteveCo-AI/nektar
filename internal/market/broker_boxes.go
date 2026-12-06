@@ -644,6 +644,7 @@ func (b *Broker) registerBoxCallWaiter(callID, expectedPub string, ch chan bstac
 	b.bboxBoxReplies[callID] = ch
 	b.bboxBoxExpected[callID] = strings.ToLower(strings.TrimSpace(expectedPub))
 	b.mu.Unlock()
+	b.ReconnectStreams()
 }
 
 func (b *Broker) unregisterBoxCallWaiter(callID string) {

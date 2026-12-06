@@ -133,18 +133,28 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 		Status:  "open",
 		At:      nowMs,
 	})
+	// Detach async quoting from transient per-stream/per-host contexts (e.g. SSE reconnects
+	// triggered by ReconnectStreams) onto the Broker's lifecycle context with a bounded timeout.
+	quoteBase := ctx
+	b.startMu.Lock()
+	if b.runCtx != nil {
+		quoteBase = b.runCtx
+	}
+	b.startMu.Unlock()
 	b.wg.Add(1)
 	go func(w bstack.WantAd) {
 		defer b.wg.Done()
+		qCtx, cancel := context.WithTimeout(quoteBase, 45*time.Second)
+		defer cancel()
 		if b.quoteSem != nil {
 			select {
 			case b.quoteSem <- struct{}{}:
 				defer func() { <-b.quoteSem }()
-			case <-ctx.Done():
+			case <-qCtx.Done():
 				return
 			}
 		}
-		b.autoQuoteWant(ctx, w)
+		b.autoQuoteWant(qCtx, w)
 	}(sw.Want)
 }
 

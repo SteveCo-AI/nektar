@@ -134,7 +134,7 @@ func cmdInit(args []string) error {
 	// Offline local nektarr1.* receipt self-verification (<10ms).
 	receiptToken := ""
 	receiptOK := false
-	if recalled, rErr := rt.mem.Recall(ctx, memory.RecallInput{Shard: "welcome", Limit: 1}); rErr == nil && len(recalled) > 0 {
+	if recalled, rErr := rt.mem.Recall(ctx, memory.RecallInput{Shard: "welcome", Limit: 1, AllowUnanchoredDraft: true}); rErr == nil && len(recalled) > 0 {
 		first := recalled[0]
 		if ga, gErr := rt.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
 			Claims: []reasoning.Claim{{

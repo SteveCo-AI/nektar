@@ -2,8 +2,8 @@
   import { onMount } from 'svelte'
   import type { PulseSignal, State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
-  import { fmtCompactSats, fmtSats, sparklinePath } from '../lib/format'
-  import WalletViewSheets from './WalletViewSheets.svelte'
+  import { fmtCompactSats, fmtSats, shortHash, sparklinePath } from '../lib/format'
+  import WalletViewSheets, { type PendingExternalDeposit } from './WalletViewSheets.svelte'
   import WalletViewActivity, { type WalletAction } from './WalletViewActivity.svelte'
 
   interface Props {
@@ -20,6 +20,8 @@
   let sheet = $state<Sheet>('none')
   let busy = $state(false)
   let actions = $state<WalletAction[]>([])
+  let pendingExternal = $state<PendingExternalDeposit[]>([])
+  let copiedInlineAddr = $state(false)
   let showCustomLimits = $state(false)
   let showAdvanced = $state(false)
   let lastPulseSeq = 0
@@ -63,33 +65,44 @@
     void loadActions()
   })
 
-  async function syncWallet() {
-    busy = true
-    try {
-      const r = await fetch('/v1/wallet/sync', { method: 'POST' })
-      const j = (await r.json().catch(() => ({}))) as { error?: string }
-      if (!r.ok) onToast(j.error ?? `Sync failed (${r.status})`, true)
-      else {
-        onToast('Wallet synced')
-        await refreshAll()
-      }
-    } finally {
-      busy = false
-    }
+  async function copyInlineAddr() {
+    if (!s.treasury.address) return
+    await navigator.clipboard.writeText(s.treasury.address).catch(() => {})
+    copiedInlineAddr = true
+    onToast('Deposit address copied')
+    setTimeout(() => (copiedInlineAddr = false), 1500)
   }
 
-  async function requestFaucet() {
-    busy = true
+  async function syncWallet(silent = false) {
+    if (!silent) busy = true
     try {
-      const r = await fetch('/v1/onboard/faucet', { method: 'POST' })
-      const j = (await r.json().catch(() => ({}))) as { sats?: number; error?: string }
-      if (!r.ok) onToast(j.error ?? `Faucet failed (${r.status})`, true)
-      else {
-        onToast(`+${fmtSats(j.sats ?? 2000)} test sats received`)
+      const r = await fetch('/v1/wallet/sync', { method: 'POST' })
+      const j = (await r.json().catch(() => ({}))) as {
+        added?: number
+        balanceSats?: number
+        pendingExternal?: PendingExternalDeposit[]
+        error?: string
+      }
+      if (!r.ok) {
+        if (!silent) onToast(j.error ?? `Sync failed (${r.status})`, true)
+        return
+      }
+      pendingExternal = j.pendingExternal ?? []
+      const added = j.added ?? 0
+      if (added > 0) {
+        onToast(`+${added} deposit output${added === 1 ? '' : 's'} internalized ✓`)
+        await refreshAll()
+      } else if (!silent) {
+        if (pendingExternal.length > 0) {
+          const sum = pendingExternal.reduce((acc, p) => acc + (p.sats || 0), 0)
+          onToast(`Detected +${fmtSats(sum)} sats on-chain — awaiting confirmation / proof`)
+        } else {
+          onToast('Wallet synced · no new deposits yet')
+        }
         await refreshAll()
       }
     } finally {
-      busy = false
+      if (!silent) busy = false
     }
   }
 
@@ -194,17 +207,47 @@
           </svg>
         {/if}
 
+        {#if !isDesktopCustody && s.treasury.address}
+          <div class="deposit-box">
+            <span class="dep-lbl">Deposit address ({s.network === 'main' ? 'BSV Mainnet' : 'BSV Testnet'})</span>
+            <div class="dep-row">
+              <code class="mono">{s.treasury.address}</code>
+              <button type="button" class="dep-copy" onclick={copyInlineAddr}>
+                {copiedInlineAddr ? 'Copied ✓' : 'Copy'}
+              </button>
+            </div>
+          </div>
+        {/if}
+
         <div class="act-bar">
-          {#if !isDesktopCustody && s.network === 'testnet'}
-            <button type="button" class="btn-pri sm" onclick={requestFaucet} disabled={busy}>Faucet</button>
-          {/if}
           {#if !isDesktopCustody}
-            <button type="button" class="btn-sec sm" class:on={sheet === 'receive'} onclick={() => (sheet = sheet === 'receive' ? 'none' : 'receive')}>Receive</button>
+            <button
+              type="button"
+              class:btn-pri={s.treasury.sats === 0}
+              class:btn-sec={s.treasury.sats > 0}
+              class="sm"
+              class:on={sheet === 'receive'}
+              onclick={() => (sheet = sheet === 'receive' ? 'none' : 'receive')}
+            >
+              {s.treasury.sats === 0 ? 'Receive / Import' : 'Receive'}
+            </button>
             <button type="button" class="btn-sec sm" class:on={sheet === 'send'} onclick={() => (sheet = sheet === 'send' ? 'none' : 'send')}>Send</button>
             <button type="button" class="btn-sec sm" class:on={sheet === 'desktop'} onclick={() => (sheet = sheet === 'desktop' ? 'none' : 'desktop')}>BSV Desktop</button>
           {/if}
-          <button type="button" class="btn-sec sm" onclick={syncWallet} disabled={busy}>{busy ? 'Syncing…' : 'Sync'}</button>
+          <button type="button" class="btn-sec sm" onclick={() => void syncWallet(false)} disabled={busy}>{busy ? 'Checking…' : 'Check deposits'}</button>
         </div>
+
+        {#if pendingExternal.length > 0}
+          <div class="pending-box">
+            {#each pendingExternal as p (p.txid + ':' + p.vout)}
+              <div class="pending-item">
+                <strong class="amber">+{fmtSats(p.sats)} sats detected</strong>
+                <span class="mono mut">{shortHash(p.txid, 10, 6)}</span>
+                <span class="mut sm-txt">{p.reason}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
 
         {#if s.treasury.spendGuard && s.treasury.spendGuard.maxPerDay > 0}
           <div class="guard-line num">
@@ -542,6 +585,49 @@
   .sm-txt { font-size: 12.5px; }
   .mut { color: var(--mut); }
   .ok { color: var(--ok); }
+  .amber { color: var(--amber); }
+  .deposit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.58rem 0.75rem;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 9px;
+  }
+  .dep-lbl { font-size: 11.5px; color: var(--mut); }
+  .dep-row { display: flex; align-items: center; gap: 0.5rem; min-width: 0; }
+  .dep-row code {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    color: var(--amber);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dep-copy {
+    flex-shrink: 0;
+    background: transparent;
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    color: var(--ink2);
+    font: inherit;
+    font-size: 12px;
+    padding: 0.2rem 0.55rem;
+    cursor: pointer;
+  }
+  .dep-copy:hover { border-color: var(--amber); color: var(--ink); }
+  .pending-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.6rem 0.75rem;
+    background: rgba(245, 158, 11, 0.08);
+    border: 1px solid rgba(245, 158, 11, 0.3);
+    border-radius: 9px;
+  }
+  .pending-item { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; font-size: 12.5px; }
 
   @media (max-width: 860px) {
     .grid { grid-template-columns: 1fr; }

@@ -24,8 +24,11 @@ import (
 const (
 	// MaxMarketBEEFBytes caps carrier AtomicBEEFs admitted into tm_nektar_* (matching bbox DefaultMaxBEEF = 64 KiB).
 	MaxMarketBEEFBytes = 65_536
-	// MaxUnminedFundingTreeOutputs bounds 0-conf onboarding funding trees before first confirmation.
+	// MaxUnminedFundingTreeOutputs bounds direct 0-conf nk\x02 funding trees before first confirmation.
 	MaxUnminedFundingTreeOutputs = 32
+	// MaxUnminedAncestorOutputs bounds unmined ancestor funding transactions (e.g. wallet fanouts,
+	// exchange batch payouts, or sibling bb\x02 funding trees whose change funds nk\x02).
+	MaxUnminedAncestorOutputs = 256
 	// MinLiveFundingTreeFeeSatPerKB requires 0-conf nk\x02 funding trees on live networks to pay real relay fee.
 	MinLiveFundingTreeFeeSatPerKB = 100
 )
@@ -522,6 +525,15 @@ func isLiveMarketNet(net string) bool {
 	return tok == "main" || tok == "test"
 }
 
+// MaxUnminedFundingTreeDepth caps unmined ancestor hops beneath an unmined nk\x02 funding tree on
+// live networks: depth 3 lets a newly funded user deposit -> anchor -> fund carrier tree -> publish
+// (or fall back to 0-conf KindBboxRelay) immediately without waiting for L1 confirmation while
+// strictly requiring finality, bounded width, and >= MinLiveFundingTreeFeeSatPerKB on every hop.
+const (
+	MaxUnminedFundingTreeDepth = 3
+	MaxMarketCarrierBEEFTxs    = 12
+)
+
 func verifyMarketFundingParent(tx *transaction.Transaction, expectedNet string) error {
 	if tx == nil || len(tx.Inputs) == 0 || tx.Inputs[0] == nil {
 		return errors.New("carrier missing funding input")
@@ -538,34 +550,45 @@ func verifyMarketFundingParent(tx *transaction.Transaction, expectedNet string) 
 	if _, ok := carrier.DecodeFunding(srcOut.LockingScript, TagFunding); !ok {
 		return errors.New("carrier input 0 does not spend a canonical nk\\x02 funding output")
 	}
-	// If the nk\x02 funding tree is already mined on L1, no further ancestor checks are needed.
-	if fundTx.MerklePath != nil {
+	if fundTx.MerklePath != nil || !isLiveMarketNet(expectedNet) {
 		return nil
 	}
-	if !isLiveMarketNet(expectedNet) {
+	return verifyLiveUnminedFundingTx(fundTx, MaxUnminedFundingTreeDepth, true)
+}
+
+func verifyLiveUnminedFundingTx(cur *transaction.Transaction, remainingDepth int, isDirectTree bool) error {
+	if cur == nil {
+		return errors.New("unmined nk\\x02 funding tree missing parent")
+	}
+	if cur.MerklePath != nil {
 		return nil
 	}
-	// On live networks (main/testnet), an unmined 0-conf onboarding funding tree MUST:
-	//  1. Be final/mineable (`LockTime == 0`, final sequence) with bounded width,
-	//  2. Spend ONLY directly mined L1 UTXOs (max unmined depth == 1, defeating multi-hop unmined chains),
-	//  3. Pay >= MinLiveFundingTreeFeeSatPerKB (100 sat/kB) real miner fee.
-	if fundTx.LockTime != 0 || len(fundTx.Inputs) == 0 || len(fundTx.Outputs) > MaxUnminedFundingTreeOutputs {
+	if remainingDepth <= 0 {
+		return errors.New("multi-hop unmined ancestor chain refused for nk\\x02 carrier")
+	}
+	maxOuts := MaxUnminedAncestorOutputs
+	if isDirectTree {
+		maxOuts = MaxUnminedFundingTreeOutputs
+	}
+	if cur.LockTime != 0 || len(cur.Inputs) == 0 || len(cur.Outputs) > maxOuts {
 		return errors.New("unmined nk\\x02 funding tree violates finality or width bound")
 	}
 	var inSum, outSum uint64
-	for _, fin := range fundTx.Inputs {
+	for _, fin := range cur.Inputs {
 		if fin == nil || fin.SequenceNumber != transaction.MaxTxInSequenceNum || fin.SourceTransaction == nil {
-			return errors.New("unmined nk\\x02 funding tree missing final mined parent")
+			return errors.New("unmined nk\\x02 funding tree missing final parent")
 		}
 		if fin.SourceTransaction.MerklePath == nil {
-			return errors.New("multi-hop unmined ancestor chain refused for nk\\x02 carrier")
+			if err := verifyLiveUnminedFundingTx(fin.SourceTransaction, remainingDepth-1, false); err != nil {
+				return err
+			}
 		}
 		if int(fin.SourceTxOutIndex) >= len(fin.SourceTransaction.Outputs) || fin.SourceTransaction.Outputs[fin.SourceTxOutIndex] == nil {
 			return errors.New("unmined nk\\x02 funding tree parent output out of range")
 		}
 		inSum += fin.SourceTransaction.Outputs[fin.SourceTxOutIndex].Satoshis
 	}
-	for _, fout := range fundTx.Outputs {
+	for _, fout := range cur.Outputs {
 		if fout != nil {
 			outSum += fout.Satoshis
 		}
@@ -574,7 +597,7 @@ func verifyMarketFundingParent(tx *transaction.Transaction, expectedNet string) 
 		return errors.New("zero-fee unmined nk\\x02 funding tree refused on live network")
 	}
 	feeSats := inSum - outSum
-	txSize := uint64(max(len(fundTx.Bytes()), 1))
+	txSize := uint64(max(len(cur.Bytes()), 1))
 	if feeSats*1000 < txSize*MinLiveFundingTreeFeeSatPerKB {
 		return fmt.Errorf("unmined nk\\x02 funding tree fee %d sats below %d sat/kB floor", feeSats, MinLiveFundingTreeFeeSatPerKB)
 	}
@@ -783,8 +806,8 @@ func (m *MarketTopicManager) IdentifyAdmissibleOutputs(ctx context.Context, beef
 	if raw, ok := module.Submission(ctx); ok && len(raw) > MaxMarketBEEFBytes {
 		return out, &MarketRefusalError{Err: fmt.Errorf("market carrier BEEF %d bytes exceeds max %d", len(raw), MaxMarketBEEFBytes)}
 	}
-	if len(beef.Transactions) > 4 {
-		return out, &MarketRefusalError{Err: fmt.Errorf("market carrier BEEF contains %d transactions (max 4)", len(beef.Transactions))}
+	if len(beef.Transactions) > MaxMarketCarrierBEEFTxs {
+		return out, &MarketRefusalError{Err: fmt.Errorf("market carrier BEEF contains %d transactions (max %d)", len(beef.Transactions), MaxMarketCarrierBEEFTxs)}
 	}
 	txidHex := txid.String()
 	if m.Deny != nil {

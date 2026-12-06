@@ -25,7 +25,22 @@ type Monitor struct {
 	lastScan        time.Time
 	lastObservedTip uint32
 	lastProofTip    map[string]uint32 // txid -> highest chain tip where tx was verified still unmined
+	lastPending     []PendingDeposit
 	backoff         *core.KeyBackoff[string]
+}
+
+// PendingExternal returns incoming external deposits seen on-chain at FundAddress()
+// that are still awaiting SPV internalization (e.g. block confirmation or ancestor proof).
+func (m *Monitor) PendingExternal() []PendingDeposit {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.lastPending) == 0 {
+		return nil
+	}
+	return append([]PendingDeposit(nil), m.lastPending...)
 }
 
 func newMonitor(e *Engine) *Monitor {
@@ -144,13 +159,21 @@ func (m *Monitor) run(ctx context.Context) {
 
 func (m *Monitor) runMaintenanceLoop(ctx context.Context) {
 	abortTick := time.NewTicker(60 * time.Second)
-	fundTick := time.NewTicker(60 * time.Second)
+	fundTick := time.NewTicker(15 * time.Second)
+	startupTimer := time.NewTimer(2 * time.Second)
 	defer abortTick.Stop()
 	defer fundTick.Stop()
+	defer startupTimer.Stop()
+
+	fundSteps := 0
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-startupTimer.C:
+			if _, _, err := m.SyncFundAddress(ctx); err != nil && !errors.Is(err, ErrThrottled) && ctx.Err() == nil {
+				m.engine.logf("wallet monitor: startup SyncFundAddress warning: %v", err)
+			}
 		case <-abortTick.C:
 			if _, err := m.AbortAbandoned(ctx); err != nil && ctx.Err() == nil {
 				m.engine.logf("wallet monitor: AbortAbandoned warning: %v", err)
@@ -162,6 +185,16 @@ func (m *Monitor) runMaintenanceLoop(ctx context.Context) {
 				_, _ = m.engine.sqlDB.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
 			}
 		case <-fundTick.C:
+			fundSteps++
+			fastMode := len(m.PendingExternal()) > 0
+			if !fastMode && m.engine != nil {
+				if bal, bErr := m.engine.Balance(ctx); bErr == nil && bal.SpendableSats == 0 {
+					fastMode = true
+				}
+			}
+			if !fastMode && fundSteps%4 != 0 {
+				continue
+			}
 			if _, _, err := m.SyncFundAddress(ctx); err != nil && !errors.Is(err, ErrThrottled) && ctx.Err() == nil {
 				m.engine.logf("wallet monitor: SyncFundAddress warning: %v", err)
 			}
@@ -201,11 +234,14 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 		rep.SentWaiting = n
 	}
 
-	if n, err := m.CheckForProofs(ctx); err != nil && firstErr == nil {
+	// Explicit SyncAll bypasses the background tip-gate so freshly mined blocks that hadn't
+	// finished indexing on an earlier poll are always promoted and child depths refreshed.
+	if n, err := m.checkForProofs(ctx, false); err != nil && firstErr == nil {
 		firstErr = err
 	} else {
 		rep.ProvedTxs = n
 	}
+	m.engine.refreshUnprovenOutputDepths(ctx)
 
 	if n, err := m.UnFail(ctx); err == nil {
 		rep.ProvedTxs += n
@@ -220,6 +256,7 @@ func (m *Monitor) SyncAll(ctx context.Context) (SyncReport, error) {
 	added, pruned, err := m.SyncFundAddress(ctx)
 	rep.AddedOutputs = added
 	rep.PrunedSpent = pruned
+	rep.PendingExternal = m.PendingExternal()
 	if err != nil && !errors.Is(err, ErrThrottled) && firstErr == nil {
 		firstErr = err
 	}
@@ -350,6 +387,10 @@ type proofLookupResult struct {
 // CheckForProofs polls Broadcaster/Chain for MerklePaths on unproven transactions, verifies roots
 // against Tracker, promotes completed rows, notifies OnTxMined listeners, and wakes FuelKeeper.
 func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
+	return m.checkForProofs(ctx, true)
+}
+
+func (m *Monitor) checkForProofs(ctx context.Context, allowTipGate bool) (int, error) {
 	if m.engine == nil || m.engine.readDB == nil || m.engine.cfg.Tracker == nil {
 		return 0, nil
 	}
@@ -357,7 +398,11 @@ func (m *Monitor) CheckForProofs(ctx context.Context) (int, error) {
 	if err != nil || len(cands) == 0 {
 		return 0, err
 	}
-	tip, useTipGate := m.currentTipForProofGate(ctx)
+	var tip uint32
+	var useTipGate bool
+	if allowTipGate {
+		tip, useTipGate = m.currentTipForProofGate(ctx)
+	}
 	pending := m.filterPendingAtTip(cands, tip, useTipGate)
 	if len(pending) == 0 {
 		return 0, nil

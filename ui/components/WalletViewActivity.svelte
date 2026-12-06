@@ -115,7 +115,7 @@
         {#if isDesktopCustody}
           Anchor a memory or trade knowledge — transactions signed by BSV Desktop appear here live.
         {:else}
-          Tap <b>Faucet</b> or <b>Receive</b> to fund automatic anchoring &amp; trades.
+          Send funds to your deposit address on the left (or tap <b>Receive</b> for QR / TxID import) to fund anchoring &amp; trades.
         {/if}
       </small>
     </div>

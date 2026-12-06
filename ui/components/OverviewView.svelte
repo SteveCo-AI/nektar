@@ -20,14 +20,12 @@
     live: boolean
     pulse: PulseSignal | null
     dockedApps: DockClient[]
-    faucetBusy: boolean
     onNavigate: (t: NavTab) => void
     onRoleModeChange: (m: RoleMode) => void
     onOpenRepo: (repo: string) => void
     onInspectMemory: (m: FeedFragment) => void
     onInspectReceipt: (r: Receipt) => void
     onInspectDeal: (d: DealFeedEntry) => void
-    onRequestFaucet: () => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
@@ -38,17 +36,25 @@
     live,
     pulse,
     dockedApps,
-    faucetBusy,
     onNavigate,
     onRoleModeChange,
     onOpenRepo,
     onInspectMemory,
     onInspectReceipt,
     onInspectDeal,
-    onRequestFaucet,
     onRefresh,
     onToast
   }: Props = $props()
+
+  let copiedFundAddr = $state(false)
+
+  async function copyFundAddr() {
+    if (!s.treasury.address) return
+    await navigator.clipboard.writeText(s.treasury.address).catch(() => {})
+    copiedFundAddr = true
+    onToast('Deposit address copied')
+    setTimeout(() => (copiedFundAddr = false), 1500)
+  }
 
   let query = $state('')
   let busy = $state(false)
@@ -223,14 +229,24 @@
         {/if}
       </div>
 
+      {#if !isDesktopCustody && !s.treasury.funded && s.treasury.address}
+        <div class="fund-strip">
+          <span class="fund-lbl">Send {s.network === 'main' ? 'BSV' : 'Testnet BSV'} to</span>
+          <code class="mono">{s.treasury.address}</code>
+          <button type="button" class="fund-copy" onclick={copyFundAddr}>
+            {copiedFundAddr ? 'Copied ✓' : 'Copy'}
+          </button>
+        </div>
+      {/if}
+
       <div class="deck-actions">
         {#if connectedApps.length === 0 && detectedApps.length > 0}
           <button type="button" class="btn-pri" onclick={() => onNavigate('apps')}>
             Connect {detectedApps.length} detected AI {detectedApps.length === 1 ? 'app' : 'apps'}
           </button>
-        {:else if !isDesktopCustody && !s.treasury.funded && s.network === 'testnet'}
-          <button type="button" class="btn-pri" disabled={faucetBusy} onclick={onRequestFaucet}>
-            {faucetBusy ? 'Claiming…' : 'Claim free test sats'}
+        {:else if !isDesktopCustody && !s.treasury.funded}
+          <button type="button" class="btn-pri" onclick={() => onNavigate('wallet')}>
+            Fund wallet (QR / Import)
           </button>
         {:else if roleMode === 'operator'}
           <button type="button" class="btn-pri" onclick={() => onNavigate('market')}>
@@ -779,6 +795,45 @@
     color: var(--mut);
     font-size: var(--text-sm);
     line-height: 1.55;
+  }
+  .fund-strip {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.48rem 0.72rem;
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 9px;
+    min-width: 0;
+  }
+  .fund-lbl {
+    font-size: 12px;
+    color: var(--mut);
+    white-space: nowrap;
+  }
+  .fund-strip code {
+    flex: 1;
+    min-width: 0;
+    font-size: 12.5px;
+    color: var(--amber);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fund-copy {
+    flex-shrink: 0;
+    background: transparent;
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    color: var(--ink2);
+    font: inherit;
+    font-size: 12px;
+    padding: 0.2rem 0.55rem;
+    cursor: pointer;
+  }
+  .fund-copy:hover {
+    border-color: var(--amber);
+    color: var(--ink);
   }
 
   @media (max-width: 920px) {

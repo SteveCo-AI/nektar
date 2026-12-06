@@ -53,7 +53,7 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		if !in.AllowUnanchoredDraft {
 			return nil, nil
 		}
-	} else if !s.verifyAnchoredCommitSPV(ctx, in.Shard, *c) {
+	} else if !s.verifyAnchoredCommitSPV(ctx, in.Shard, *c, in.AllowUnanchoredDraft) {
 		return nil, nil
 	}
 	principal := in.Principal
@@ -135,7 +135,7 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 	return out, nil
 }
 
-func (s *Service) verifyAnchoredCommitSPV(ctx context.Context, shard string, c memrepo.CommitObject) bool {
+func (s *Service) verifyAnchoredCommitSPV(ctx context.Context, shard string, c memrepo.CommitObject, allowUnanchoredDraft bool) bool {
 	if strings.TrimSpace(c.FragmentLeaf) == "" || c.AnchorN < 0 {
 		return false
 	}
@@ -146,7 +146,13 @@ func (s *Service) verifyAnchoredCommitSPV(ctx context.Context, shard string, c m
 	for _, f := range frags {
 		if f.BatchN == c.AnchorN && strings.EqualFold(f.Leaf, c.FragmentLeaf) {
 			_, vr, _, pErr := s.proveWithMemo(ctx, shard, f.Seq, ownerPrincipal(), nil)
-			return pErr == nil && vr != nil && vr.OK
+			if pErr != nil || vr == nil {
+				return false
+			}
+			if vr.OK {
+				return true
+			}
+			return allowUnanchoredDraft && (vr.Reason == "Unsettled" || vr.Reason == "InsufficientDepth" || (vr.Reason == "TrackerUnavailable" && vr.AncestryVerified))
 		}
 	}
 	return false

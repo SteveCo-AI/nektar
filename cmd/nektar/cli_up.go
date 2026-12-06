@@ -283,7 +283,6 @@ func cmdUp(args []string) error {
 	}
 
 	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
-	faucetDripSats := maybeDripTestnetFaucet(info, activeWalletMode, &balanceSats, &fundAddr, &activeWalletMode)
 	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
 	if cfg.handle != "" {
 		maybeClaimHandleOnUp(cfg.handle, cfg.opts.DataDir, info.Network)
@@ -307,7 +306,6 @@ func cmdUp(args []string) error {
 			"dashboard":      safeDashURL,
 			"runtime":        runtimeDesc,
 			"tradingPosture": tradingPosture,
-			"faucetDripSats": faucetDripSats,
 			"fundAddress":    fundAddr,
 			"balanceSats":    balanceSats,
 			"walletMode":     activeWalletMode,
@@ -421,26 +419,6 @@ func fetchLiveWalletSummary(info *server.DaemonInfo) (fundAddr, walletMode strin
 	return fundAddr, walletMode, balanceSats
 }
 
-func maybeDripTestnetFaucet(info *server.DaemonInfo, walletMode string, balanceSats *uint64, fundAddr, activeWalletMode *string) uint64 {
-	if info.Network != "testnet" || *balanceSats != 0 || walletMode == "client" {
-		return 0
-	}
-	fCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	fOut, fErr := callLiveAPIWithContext(fCtx, info, http.MethodPost, "/v1/onboard/faucet", map[string]any{})
-	if fErr != nil {
-		return 0
-	}
-	var drip uint64
-	if fm, ok := fOut.(map[string]any); ok {
-		if s, ok := fm["sats"].(float64); ok && s > 0 {
-			drip = uint64(s)
-		}
-	}
-	*fundAddr, *activeWalletMode, *balanceSats = fetchLiveWalletSummary(info)
-	return drip
-}
-
 func resolvePairedDashURL(info *server.DaemonInfo) string {
 	dashURL := strings.TrimRight(info.URL, "/")
 	out, pErr := callLiveAPI(info, http.MethodPost, "/v1/auth/pair-code", map[string]any{})
@@ -486,9 +464,13 @@ func printUpSummaryCard(v upSummaryView) {
 	}
 	printDockProbe(v.probe)
 
-	if v.info.Network == "main" && v.activeWalletMode != "client" && v.balanceSats == 0 && v.fundAddr != "" {
+	if (v.info.Network == "main" || v.info.Network == "testnet") && v.activeWalletMode != "client" && v.balanceSats == 0 && v.fundAddr != "" {
 		if qr, qErr := core.RenderTerminalQR("bitcoin:" + v.fundAddr); qErr == nil {
-			fmt.Println("\nScan to fund your BSV Mainnet agent wallet (recommended starter: 5,000–10,000 sats):")
+			if v.info.Network == "main" {
+				fmt.Printf("\nSend BSV Mainnet funds to %s (recommended starter: 5,000–10,000 sats):\n", v.fundAddr)
+			} else {
+				fmt.Printf("\nSend BSV Testnet funds to %s to fund anchoring & trades:\n", v.fundAddr)
+			}
 			fmt.Print(qr)
 		}
 	}

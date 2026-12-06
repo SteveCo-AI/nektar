@@ -29,7 +29,9 @@ import (
 )
 
 const (
-	bboxFundingTreeWidth  = 128
+	// bboxFundingTreeWidth pre-mints 16 equal-valued 1-sat bb\x02 slots per funding.Tree
+	// (keeping carrier BEEFs compact and avoiding ~500+ sat mint fees on newly funded agent wallets).
+	bboxFundingTreeWidth  = 16
 	bboxCarrierTreesKVKey = "bbox_carrier_trees_v1"
 	// Keep compressed envelopes <=8.5 KiB strictly inline inside Lightweb's 16 KiB boxrec.MaxContent
 	// ceiling (accounting for ~1.78x double-base64 + BRC-78 AEAD overhead: 700 + 1.78*8500 = 15,830 < 16,384)
@@ -515,7 +517,7 @@ func (b *Broker) DeliverPurchaseAsync(ctx context.Context, chosen bstack.OfferAd
 				b.mu.Lock()
 				b.registerBboxExpectationLocked(pReq.OfferID, chosen.Pub, dealID, time.Now().Unix())
 				b.mu.Unlock()
-				b.WakeLookup()
+				b.ReconnectStreams()
 				return pResp, nil
 			}
 			return pResp, nil
@@ -544,6 +546,7 @@ func (b *Broker) deliverPurchaseViaBbox(ctx context.Context, chosen bstack.Offer
 	b.mu.Lock()
 	b.registerBboxExpectationLocked(pReq.OfferID, chosen.Pub, dealID, nowTS)
 	b.mu.Unlock()
+	b.ReconnectStreams()
 	if pReq.PaymentBEEFHex == "" && len(pReq.PaymentBEEFRaw) > 0 {
 		pReq.PaymentBEEFHex = hex.EncodeToString(pReq.PaymentBEEFRaw)
 	}

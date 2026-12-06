@@ -299,7 +299,7 @@ func cmdHookSessionStart(dataDir string, verbose bool) error {
 	}
 	defer rt.closeFn()
 	_, _ = rt.mem.EnsureWelcome(ctx)
-	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Limit: 8})
+	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Limit: 8, AllowUnanchoredDraft: true})
 	if txt := formatHookMemoryBullets("nektar session-start memory", map[string]any{"shards": shards, "items": items}); txt != "" {
 		fmt.Print(txt)
 	}
@@ -352,7 +352,7 @@ func runOfflineHookPrefetch(dataDir, query string) bool {
 	if rErr != nil {
 		return true
 	}
-	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Query: query, Limit: 6})
+	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Query: query, Limit: 6, AllowUnanchoredDraft: true})
 	rt.closeFn()
 	if txt := formatHookMemoryBullets("nektar prefetch", map[string]any{"shards": shards, "items": items}); txt != "" {
 		fmt.Print(txt)

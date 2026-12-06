@@ -352,22 +352,15 @@ func (m *Monitor) scanWoCFundAddress(ctx context.Context) (int, map[string]bool,
 		base = fmt.Sprintf("https://api.whatsonchain.com/v1/bsv/%s", netSeg)
 	}
 	urlStr := fmt.Sprintf("%s/address/%s/unspent/all", base, m.engine.FundAddress())
-	req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
-	if rErr != nil {
-		return 0, nil, false, rErr
-	}
-	if m.engine.cfg.WoC.Key != "" {
-		req.Header.Set("Authorization", m.engine.cfg.WoC.Key)
-	}
 	cli := m.httpCli
 	if m.engine.cfg.WoC.Client != nil {
 		cli = m.engine.cfg.WoC.Client
 	}
-	resp, dErr := cli.Do(req)
+	resp, dErr := doWoCGetWithRetry(ctx, cli, urlStr, m.engine.cfg.WoC.Key)
 	if dErr != nil {
 		return 0, nil, false, dErr
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return 0, nil, false, fmt.Errorf("wallet sync: WoC HTTP %d: %s", resp.StatusCode, string(body))
@@ -378,6 +371,7 @@ func (m *Monitor) scanWoCFundAddress(ctx context.Context) (int, map[string]bool,
 	}
 	liveOutpoints := make(map[string]bool, len(parsed.Result))
 	seenTx := make(map[string]bool)
+	var pending []PendingDeposit
 	added := 0
 	for _, u := range parsed.Result {
 		if u.TxHash == "" || u.Value == 0 {
@@ -391,11 +385,81 @@ func (m *Monitor) scanWoCFundAddress(ctx context.Context) (int, map[string]bool,
 		res, iErr := m.engine.ImportTxID(ctx, u.TxHash)
 		if iErr != nil {
 			m.engine.logf("wallet sync: import %s skipped: %v", u.TxHash, iErr)
+			pending = append(pending, PendingDeposit{
+				TxID:   u.TxHash,
+				Vout:   u.TxPos,
+				Sats:   u.Value,
+				Height: u.Height,
+				Reason: summarizeImportSkipReason(iErr, u.Height),
+			})
 			continue
 		}
 		added += res.Outputs
 	}
+	m.mu.Lock()
+	m.lastPending = pending
+	m.mu.Unlock()
 	return added, liveOutpoints, true, nil
+}
+
+func doWoCGetWithRetry(ctx context.Context, cli *http.Client, urlStr, apiKey string) (*http.Response, error) {
+	backoffs := []time.Duration{600 * time.Millisecond, 1200 * time.Millisecond}
+	var lastResp *http.Response
+	var lastErr error
+	for attempt := 0; attempt <= len(backoffs); attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+		if err != nil {
+			return nil, err
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", apiKey)
+		}
+		resp, err := cli.Do(req)
+		switch {
+		case err != nil:
+			lastErr = err
+		case resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode != http.StatusServiceUnavailable:
+			return resp, nil
+		default:
+			lastResp = resp
+			if attempt < len(backoffs) {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+			}
+		}
+		if attempt >= len(backoffs) {
+			break
+		}
+		t := time.NewTimer(backoffs[attempt])
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if lastResp != nil {
+		return lastResp, nil
+	}
+	return nil, lastErr
+}
+
+func summarizeImportSkipReason(err error, height uint32) string {
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "429") || strings.Contains(low, "rate"):
+		return "rate-limited fetching ancestor proof — retrying automatically"
+	case strings.Contains(low, "depth"):
+		return "deep unconfirmed sender chain — will internalize once mined"
+	case height == 0:
+		return "unconfirmed deposit detected — awaiting block confirmation / ancestor proof"
+	default:
+		return "detected on-chain — awaiting SPV proof (" + msg + ")"
+	}
 }
 
 func (m *Monitor) pruneExternallySpentFunding(ctx context.Context, liveOutpoints map[string]bool, haveLiveSet bool) int {

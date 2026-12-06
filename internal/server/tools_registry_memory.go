@@ -583,8 +583,9 @@ func (tb *Toolbox) tryRecallMarketFallback(
 		Shard:        fbRes.TargetShard,
 		Query:        in.Query,
 		Principal:    in.Principal,
-		DisallowBorg: in.DisallowBorg,
-		Limit:        max(in.Limit, len(fbRes.Items)),
+		DisallowBorg:         in.DisallowBorg,
+		AllowUnanchoredDraft: true,
+		Limit:                max(in.Limit, len(fbRes.Items)),
 	})
 	if len(recalledFB) > 0 {
 		items = recalledFB

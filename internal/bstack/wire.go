@@ -18,7 +18,10 @@ import (
 )
 
 const (
-	MaxPayload = 16384
+	// MaxPayload caps encoded nkt1 CBOR records at 64 KiB so live Testnet/Mainnet
+	// bilateral nektarrep2.* attestations carrying multi-hop SPV PaymentBEEFs and
+	// 0-conf KindBboxRelay envelopes fit cleanly without truncating SPV proofs.
+	MaxPayload = 65536
 	// SingleDatagramPayloadTarget (Paper 013 §2.2, DEV-15) is the recommended CBOR payload ceiling
 	// so the complete PushDrop carrier + AtomicBEEF fits in a single 1308 B WireGuard UDP datagram
 	// without IP fragmentation or multi-frame reassembly overhead.

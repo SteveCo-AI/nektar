@@ -776,6 +776,9 @@ func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleSto
 		log.Printf("market: save pending sale %s: %v", in.offerID, err)
 		return false
 	}
+	// Refresh elected topics (including 0-conf KindBboxRelay lane) and wake lookupHostLoop so
+	// an idle SSE-connected NAT seller immediately hears incoming purchase_beef relays.
+	b.ReconnectStreams()
 	return true
 }
 

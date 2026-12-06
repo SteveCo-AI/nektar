@@ -487,12 +487,23 @@ type ImportResult struct {
 }
 
 // SyncReport summarizes a Monitor reconciliation pass.
+// PendingDeposit describes an incoming external deposit seen at FundAddress() that could not yet
+// be SPV-internalized (for example, awaiting block confirmation or ancestor BEEF proof).
+type PendingDeposit struct {
+	TxID   string `json:"txid"`
+	Vout   uint32 `json:"vout"`
+	Sats   uint64 `json:"sats"`
+	Height uint32 `json:"height"`
+	Reason string `json:"reason"`
+}
+
 type SyncReport struct {
-	AddedOutputs int `json:"addedOutputs"`
-	ProvedTxs    int `json:"provedTxs"`
-	SentWaiting  int `json:"sentWaiting"`
-	AbortedStale int `json:"abortedStale"`
-	PrunedSpent  int `json:"prunedSpent"`
+	AddedOutputs    int              `json:"addedOutputs"`
+	ProvedTxs       int              `json:"provedTxs"`
+	SentWaiting     int              `json:"sentWaiting"`
+	AbortedStale    int              `json:"abortedStale"`
+	PrunedSpent     int              `json:"prunedSpent"`
+	PendingExternal []PendingDeposit `json:"pendingExternal,omitempty"`
 }
 
 // IsSpendingBasket reports whether basket is part of the wallet's spendable balance.

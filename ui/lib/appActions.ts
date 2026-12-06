@@ -1,5 +1,4 @@
 import type { MarketTapeEvent, NavTab, RoleMode, State } from './types'
-import { fmtSats } from './format'
 import { operatorFetch, postJSON } from './api'
 
 export function createAppEventSource(handlers: {
@@ -50,17 +49,6 @@ export interface AppCommandItem {
   label: string
   hint: string
   run: () => void
-}
-
-export async function requestFaucetAction(deps: AppActionDeps): Promise<void> {
-  const r = await fetch('/v1/onboard/faucet', { method: 'POST' })
-  const j = (await r.json().catch(() => ({}))) as { sats?: number; error?: string }
-  if (!r.ok) {
-    deps.showToast(j.error ?? `Faucet failed (${r.status})`, true)
-    return
-  }
-  deps.showToast(`Received +${fmtSats(j.sats ?? 2000)} test sats`)
-  await deps.load()
 }
 
 export async function approveStarterPolicyAction(network: string | undefined, deps: AppActionDeps): Promise<void> {
@@ -117,7 +105,6 @@ export function buildAppCommands(ctx: {
   openHubs: () => void
   openSystem: () => void
   openMemoryRepo: (repo: string) => void
-  requestFaucet: () => void
   approveStarterPolicy: () => void
 }): AppCommandItem[] {
   const { s, roleMode } = ctx
@@ -144,9 +131,7 @@ export function buildAppCommands(ctx: {
       hint: `${r.commitCount} rev`,
       run: () => ctx.openMemoryRepo(r.repo)
     })),
-    ...(s?.network === 'testnet'
-      ? [{ id: 'faucet', label: 'Claim free Testnet sats', hint: 'Faucet', run: ctx.requestFaucet }]
-      : []),
+    { id: 'deposit', label: 'Deposit funds (address / QR / TxID)', hint: 'Wallet', run: () => ctx.setTab('wallet') },
     { id: 'policy', label: 'Enable starter trading limits', hint: 'Wallet', run: ctx.approveStarterPolicy }
   ]
 }

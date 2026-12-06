@@ -688,6 +688,7 @@ func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, promp
 		DisallowBorg:         true,
 		DisallowPrivate:      publicOnly,
 		ExcludeShardPrefixes: excludeCode,
+		AllowUnanchoredDraft: true,
 		Limit:                8,
 	})
 	if err != nil || len(frags) == 0 {

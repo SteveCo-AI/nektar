@@ -35,6 +35,7 @@ func (a *App) handleWalletSync(w http.ResponseWriter, r *http.Request) {
 		"sentWaiting":     rep.SentWaiting,
 		"abortedStale":    rep.AbortedStale,
 		"prunedSpent":     rep.PrunedSpent,
+		"pendingExternal": rep.PendingExternal,
 		"upgradedAnchors": upgraded,
 		"balanceSats":     bal.SpendableSats,
 		"confirmedSats":   bal.ConfirmedSats,

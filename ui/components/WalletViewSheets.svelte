@@ -1,3 +1,13 @@
+<script lang="ts" module>
+  export interface PendingExternalDeposit {
+    txid: string
+    vout: number
+    sats: number
+    height: number
+    reason: string
+  }
+</script>
+
 <script lang="ts">
   import type { State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
@@ -9,7 +19,7 @@
     busy: boolean
     onCloseSheet: () => void
     onSetBusy: (v: boolean) => void
-    onSync: () => Promise<void>
+    onSync: (silent?: boolean) => Promise<void>
     onRefreshAll: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
     onConfirm: (title: string, detail: string) => Promise<boolean>
@@ -24,6 +34,8 @@
   let qrMode = $state<'uri' | 'raw'>('uri')
   let qrSvg = $state('')
   let qrPayload = $state('')
+  let importInput = $state('')
+  let importing = $state(false)
 
   async function loadQR(mode: 'uri' | 'raw') {
     try {
@@ -41,6 +53,41 @@
       void loadQR(qrMode)
     }
   })
+
+  // Auto-check for incoming deposits every 5s while the Receive sheet is open.
+  $effect(() => {
+    if (sheet !== 'receive') return
+    const timer = setInterval(() => {
+      if (!busy && !importing) void onSync(true)
+    }, 5000)
+    return () => clearInterval(timer)
+  })
+
+  async function importTxOrBeef() {
+    const raw = importInput.trim()
+    if (!raw) return
+    importing = true
+    try {
+      const isTxID = /^[0-9a-fA-F]{64}$/.test(raw)
+      const payload = isTxID ? { txid: raw.toLowerCase() } : { beefHex: raw }
+      const r = await fetch('/v1/wallet/import', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'X-Nektar-CSRF': '1' },
+        body: JSON.stringify(payload)
+      })
+      const j = (await r.json().catch(() => ({}))) as { import?: { sats?: number; outputs?: number }; error?: string }
+      if (!r.ok) {
+        onToast(j.error ?? `Import failed (${r.status})`, true)
+        return
+      }
+      importInput = ''
+      const sats = j.import?.sats ?? 0
+      onToast(sats > 0 ? `+${fmtSats(sats)} sats internalized ✓` : 'Transaction imported ✓')
+      await onRefreshAll()
+    } finally {
+      importing = false
+    }
+  }
 
   async function copyAddr() {
     if (!s.treasury.address) return
@@ -146,8 +193,27 @@
     <div class="addr-row">
       <code class="mono">{qrPayload || s.treasury.address || 'Initializing…'}</code>
       <button class="mini" onclick={copyAddr}>{copiedAddr ? 'Copied ✓' : 'Copy'}</button>
-      <button class="mini" onclick={onSync} disabled={busy}>{busy ? 'Checking…' : 'Check Deposit'}</button>
+      <button class="mini" onclick={() => void onSync(false)} disabled={busy}>{busy ? 'Checking…' : 'Check Now'}</button>
     </div>
+
+    <div class="listen-note">Auto-checking for incoming deposits every 5s while this panel is open…</div>
+
+    <form
+      class="import-row"
+      onsubmit={(e) => {
+        e.preventDefault()
+        void importTxOrBeef()
+      }}
+    >
+      <input
+        class="in"
+        bind:value={importInput}
+        placeholder="Already sent? Paste 64-char TxID or BEEF hex to import immediately"
+      />
+      <button type="submit" class="mini" disabled={importing || !importInput.trim()}>
+        {importing ? 'Importing…' : 'Import'}
+      </button>
+    </form>
   </section>
 {:else if sheet === 'desktop'}
   <section class="sheet">
@@ -228,4 +294,6 @@
   .sweep-links { display: flex; gap: 0.5rem; align-items: center; font-size: 12.5px; color: var(--mut2); }
   .txt-btn { background: none; border: 0; color: var(--mut); font: inherit; font-size: 12.5px; cursor: pointer; padding: 0; }
   .txt-btn:hover { color: var(--amber); }
+  .listen-note { font-size: 12px; color: var(--ok); }
+  .import-row { display: flex; gap: 0.5rem; align-items: center; padding-top: 0.45rem; border-top: 1px solid var(--line); }
 </style>

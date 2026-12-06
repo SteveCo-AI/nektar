@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +19,8 @@ import (
 	"github.com/lightwebinc/bcommon/chaintoken"
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/nodeapi"
+
+	"github.com/kryptokrates/nektar/internal/core"
 )
 
 const blockHeaderBytesLen = 80
@@ -407,6 +411,11 @@ func (s *chainSync) GetBEEF(ctx context.Context, txID string, _ []string) (*tran
 			}
 		}
 	}
+	if s.cfg.WoC != nil {
+		if b, ok := s.fetchWoCBEEF(ctx, txID); ok {
+			return b, nil
+		}
+	}
 	tx, err := s.fetchHydratedTx(ctx, txID, make(map[string]bool), 0)
 	if err != nil {
 		return nil, err
@@ -416,6 +425,61 @@ func (s *chainSync) GetBEEF(ctx context.Context, txID string, _ []string) (*tran
 		return nil, fmt.Errorf("wallet: assemble complete BEEF for %s: %w", txID, err)
 	}
 	return beef, nil
+}
+
+// fetchWoCBEEF attempts a single-request BEEF fetch from WhatsOnChain (`/tx/{txid}/beef`),
+// avoiding recursive parent-by-parent HTTP walks and rate-limit bursts on external deposits.
+func (s *chainSync) fetchWoCBEEF(ctx context.Context, txID string) (*transaction.Beef, bool) {
+	if s.cfg.WoC == nil || len(txID) != 64 {
+		return nil, false
+	}
+	netSeg := "test"
+	if s.cfg.Mainnet {
+		netSeg = "main"
+	}
+	if s.cfg.WoC.Network != "" {
+		netSeg = s.cfg.WoC.Network
+	}
+	base := strings.TrimRight(s.cfg.WoC.Base, "/")
+	if base == "" {
+		base = fmt.Sprintf("https://api.whatsonchain.com/v1/bsv/%s", netSeg)
+	}
+	cli := s.cfg.WoC.Client
+	if cli == nil {
+		netName := "testnet"
+		if s.cfg.Mainnet {
+			netName = "main"
+		}
+		cli = core.SafeHTTPClientForNetwork(netName, 12*time.Second)
+	}
+	resp, err := doWoCGetWithRetry(ctx, cli, base+"/tx/"+txID+"/beef", s.cfg.WoC.Key)
+	if err != nil || resp == nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil || len(body) == 0 {
+		return nil, false
+	}
+	rawBeef, err := hex.DecodeString(strings.TrimSpace(string(body)))
+	if err != nil || len(rawBeef) == 0 {
+		return nil, false
+	}
+	b, tx, _, err := guard.ParseBEEF(rawBeef, guard.DefaultBound)
+	if err != nil || b == nil {
+		return nil, false
+	}
+	if tx == nil {
+		tx = b.FindTransaction(txID)
+	}
+	if tx == nil || !strings.EqualFold(tx.TxID().String(), txID) {
+		return nil, false
+	}
+	hydrateInputs(tx, b, s.txCache, s.dbLoader(ctx), 0, s.maxDepth())
+	return b, true
 }
 
 func (s *chainSync) fetchHydratedTx(ctx context.Context, txID string, visiting map[string]bool, depth int) (*transaction.Transaction, error) {

@@ -21,8 +21,7 @@
     buildAppCommands,
     createAppEventSource,
     decideApprovalAction,
-    forgetMemoryAction,
-    requestFaucetAction
+    forgetMemoryAction
   } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
   import Sidebar from './components/Sidebar.svelte'
@@ -52,7 +51,6 @@
   let dragDepth = $state(0)
   let openRepoRequest = $state<{ repo: string; seq: number } | null>(null)
   let openRepoSeq = 0
-  let faucetBusy = $state(false)
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -154,15 +152,6 @@
     marketModeReq = { mode, domain, sats, seq: marketModeSeq }
   }
 
-  async function requestFaucet() {
-    faucetBusy = true
-    try {
-      await requestFaucetAction(actionDeps)
-    } finally {
-      faucetBusy = false
-    }
-  }
-
   function openMemoryRepo(repoName: string) {
     tab = 'memories'
     openRepoSeq += 1
@@ -237,7 +226,6 @@
         selectTab('system')
       },
       openMemoryRepo,
-      requestFaucet: () => void requestFaucet(),
       approveStarterPolicy: () => void approveStarterPolicyAction(s?.network, actionDeps)
     })
   )
@@ -420,14 +408,12 @@
           {live}
           {pulse}
           {dockedApps}
-          {faucetBusy}
           onNavigate={selectTab}
           onRoleModeChange={setRoleMode}
           onOpenRepo={openMemoryRepo}
           onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
           onInspectReceipt={(r: Receipt) => (drawer = { kind: 'receipt', item: r })}
           onInspectDeal={(d: DealFeedEntry) => (drawer = { kind: 'deal', item: d })}
-          onRequestFaucet={() => void requestFaucet()}
           onRefresh={load}
           onToast={showToast}
         />

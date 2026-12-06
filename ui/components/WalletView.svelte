@@ -659,10 +659,6 @@
     gap: 0.45rem;
     flex-wrap: wrap;
   }
-  .guard-line {
-    font-size: 12px;
-    color: var(--mut2);
-  }
   .phead {
     display: flex;
     align-items: baseline;

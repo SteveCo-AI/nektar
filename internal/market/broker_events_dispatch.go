@@ -138,13 +138,13 @@ func (b *Broker) dispatchVerifiedWant(ctx context.Context, body []byte, myNet st
 	quoteBase := ctx
 	b.startMu.Lock()
 	if b.runCtx != nil {
-		quoteBase = b.runCtx
+		quoteBase = b.runCtx //nolint:contextcheck // detach async quote from transient stream ctx onto broker lifecycle
 	}
 	b.startMu.Unlock()
 	b.wg.Add(1)
 	go func(w bstack.WantAd) {
 		defer b.wg.Done()
-		qCtx, cancel := context.WithTimeout(quoteBase, 45*time.Second)
+		qCtx, cancel := context.WithTimeout(quoteBase, 45*time.Second) //nolint:contextcheck // inherits detached broker lifecycle ctx
 		defer cancel()
 		if b.quoteSem != nil {
 			select {

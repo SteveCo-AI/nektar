@@ -64,7 +64,7 @@ func TestDockAntigravityAndOpenAISDKIdempotentAndUninstall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing Antigravity SKILL.md: %v", err)
 	}
-	for _, verb := range []string{"buyCapsule", "sellCapsule", "importCapsule"} {
+	for _, verb := range []string{"recall", "groundedAnswer", "verify", "memory", "market", "box", "network", "node"} {
 		if !strings.Contains(string(skillRaw), verb) {
 			t.Fatalf("embedded SKILL.md missing %q", verb)
 		}

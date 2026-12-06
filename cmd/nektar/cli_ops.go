@@ -18,7 +18,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/lightwebinc/bcommon/sanitize"
+	"github.com/lightwebinc/bcommon/termsafe"
+
 	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
@@ -402,13 +404,13 @@ func printPeersHuman(raw any) {
 		out.WriteString("  (0 peers cached yet — publish a capsule with `nektar sell` to announce your handle)\n")
 	} else {
 		for _, p := range doc.Peers {
-			label := bstack.SanitizeTerminal(p.Handle)
+			label := termsafe.Text(sanitize.Filter(p.Handle))
 			if label == "" && len(p.Pub) >= 12 {
-				label = bstack.SanitizeTerminal(p.Pub[:12]) + "…"
+				label = termsafe.Text(sanitize.Filter(p.Pub[:12])) + "…"
 			}
 			safeDoms := make([]string, 0, len(p.SellDomains))
 			for _, d := range p.SellDomains {
-				safeDoms = append(safeDoms, bstack.SanitizeTerminal(d))
+				safeDoms = append(safeDoms, termsafe.Text(sanitize.Filter(d)))
 			}
 			fmt.Fprintf(&out, "  • %-28s sell=%v hub=%v\n", label, safeDoms, p.IsHub)
 		}

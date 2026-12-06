@@ -560,54 +560,63 @@ func (b *Broker) callHostedSkillHTTP402(
 	if wantSeller != "" && payMeta.ServerIdentity != "" && !strings.EqualFold(payMeta.ServerIdentity, wantSeller) {
 		return nil, fmt.Errorf("market: 402 payee identity %s != signed manifest sellerPub %s", payMeta.ServerIdentity, wantSeller)
 	}
+	wantTxID := strings.ToLower(strings.TrimSpace(payMeta.TxID))
+	return b.finalizeHostedSkillResponse(ctx, paidResp, man, commitHash, expectedInput, wantSeller, wantTxID, payMeta.PaidSats, payMeta.OutputIndex, payMeta.PaymentBEEF, payMeta.DerivationPrefix, payMeta.DerivationSuffix, "")
+}
 
-	emitHostedFault := func(detail string) {
-		if b.engine != nil && payMeta.TxID != "" && len(payMeta.PaymentBEEF) > 0 && payMeta.PaidSats > 0 {
+func (b *Broker) finalizeHostedSkillResponse(
+	ctx context.Context,
+	paidResp *http.Response,
+	man sandbox.SkillManifest,
+	commitHash string,
+	expectedInput []byte,
+	sellerPub, paymentTxID string,
+	paidSats uint64,
+	paymentVout uint32,
+	paymentBEEF []byte,
+	derivPrefix, derivSuffix, labelPrefix string,
+) (*CallTEESkillResult, error) {
+	emitFault := func(detail string) {
+		if b.engine != nil && paymentTxID != "" && len(paymentBEEF) > 0 && paidSats > 0 {
 			_, _ = b.engine.EmitBoxPostPayFault(ctx, BoxPostPayFaultInput{
 				Manifest:    man,
-				SellerPub:   wantSeller,
-				PaymentTxID: payMeta.TxID,
-				PaymentVout: payMeta.OutputIndex,
-				PaymentBEEF: payMeta.PaymentBEEF,
-				PaidSats:    payMeta.PaidSats,
-				DerivPrefix: payMeta.DerivationPrefix,
-				DerivSuffix: payMeta.DerivationSuffix,
-				FaultDetail: detail,
+				SellerPub:   sellerPub,
+				PaymentTxID: paymentTxID,
+				PaymentVout: paymentVout,
+				PaymentBEEF: paymentBEEF,
+				PaidSats:    paidSats,
+				DerivPrefix: derivPrefix,
+				DerivSuffix: derivSuffix,
+				FaultDetail: labelPrefix + detail,
 			})
 		}
 	}
-
 	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
 	if paidResp.StatusCode != http.StatusOK {
-		emitHostedFault(fmt.Sprintf("http %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp))))
-		return nil, fmt.Errorf("market: paid /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
+		emitFault(fmt.Sprintf("http %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp))))
+		return nil, fmt.Errorf("market: paid %s/v1/boxes/invoke HTTP %d: %s", labelPrefix, paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
 	}
 	var parsed hostedSkillInvokeResp
 	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
-		emitHostedFault("malformed or ok=false response")
-		return nil, fmt.Errorf("market: decode /v1/boxes/invoke response: %w", err)
+		emitFault("malformed or ok=false response")
+		return nil, fmt.Errorf("market: decode %s/v1/boxes/invoke response: %w", labelPrefix, err)
 	}
-
-	wantTxID := strings.ToLower(strings.TrimSpace(payMeta.TxID))
+	wantTxID := strings.ToLower(strings.TrimSpace(paymentTxID))
 	if wantTxID == "" {
 		wantTxID = strings.ToLower(strings.TrimSpace(parsed.PaymentTxID))
 	}
-	paidSats := payMeta.PaidSats
 	if paidSats == 0 {
 		paidSats = parsed.PaidSats
 	}
-
-	// Offline-verify the Seller's signed nektarx1.* Receipt v2 against our input, output, WASM hash, network & payment tx!
 	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, paidSats, b.mem.Chain().Network(), &parsed)
 	if err != nil {
-		emitHostedFault("invalid box receipt: " + err.Error())
+		emitFault("invalid box receipt: " + err.Error())
 		return nil, err
 	}
-
 	b.recordBoxBuyerEconomics(paidSats, wantTxID)
 	if b.engine != nil && parsed.ReceiptToken != "" {
 		_, _ = b.engine.EmitPostBoxAttestation(ctx, parsed.ReceiptToken, reputation.BoxEvalInput{
-			SellerPub:          wantSeller,
+			SellerPub:          sellerPub,
 			ReceiptVerified:    true,
 			SchemaValid:        true,
 			DeterministicMatch: true,
@@ -615,7 +624,6 @@ func (b *Broker) callHostedSkillHTTP402(
 			ElapsedMs:          parsed.ElapsedMs,
 		}, []string{"boxes"})
 	}
-
 	outBytes := []byte(parsed.Output)
 	return &CallTEESkillResult{
 		OK:            true,
@@ -628,7 +636,7 @@ func (b *Broker) callHostedSkillHTTP402(
 		OutputBase64:  base64.StdEncoding.EncodeToString(outBytes),
 		PaidSats:      paidSats,
 		PaymentTxID:   wantTxID,
-		SellerPub:     wantSeller,
+		SellerPub:     sellerPub,
 		ElapsedMs:     parsed.ElapsedMs,
 		Receipt:       verRec,
 		ReceiptToken:  parsed.ReceiptToken,
@@ -733,12 +741,13 @@ func (b *Broker) callHostedSkillMultiPayee402(
 	}
 	paidReq.Header.Set("Content-Type", "application/json")
 	paidReq.Header.Set("X-BSV-Payment", string(payHdr))
-	emitSplitFault := func(detail string) {
-		if b.engine != nil && sendRes != nil && sendRes.TxID != "" {
-			beefBytes := sendRes.BEEF
-			if len(beefBytes) == 0 && sendRes.BEEFHex != "" {
-				beefBytes, _ = hex.DecodeString(strings.TrimSpace(sendRes.BEEFHex))
-			}
+	beefBytes := sendRes.BEEF
+	if len(beefBytes) == 0 && sendRes.BEEFHex != "" {
+		beefBytes, _ = hex.DecodeString(strings.TrimSpace(sendRes.BEEFHex))
+	}
+	paidResp, err := hc.Do(paidReq)
+	if err != nil {
+		if b.engine != nil && sendRes.TxID != "" {
 			_, _ = b.engine.EmitBoxPostPayFault(ctx, BoxPostPayFaultInput{
 				Manifest:    man,
 				SellerPub:   primaryPub,
@@ -748,60 +757,13 @@ func (b *Broker) callHostedSkillMultiPayee402(
 				PaidSats:    man.CallPriceSats,
 				DerivPrefix: prefixB64,
 				DerivSuffix: baseSuffixB64,
-				FaultDetail: detail,
+				FaultDetail: "multi-payee transport error: " + err.Error(),
 			})
 		}
-	}
-	paidResp, err := hc.Do(paidReq)
-	if err != nil {
-		emitSplitFault("multi-payee transport error: " + err.Error())
 		return nil, fmt.Errorf("market: paid multi-payee POST /v1/boxes/invoke: %w", err)
 	}
 	defer paidResp.Body.Close()
-	rawResp, _ := io.ReadAll(io.LimitReader(paidResp.Body, 2<<20))
-	if paidResp.StatusCode != http.StatusOK {
-		emitSplitFault(fmt.Sprintf("multi-payee http %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp))))
-		return nil, fmt.Errorf("market: paid multi-payee /v1/boxes/invoke HTTP %d: %s", paidResp.StatusCode, strings.TrimSpace(string(rawResp)))
-	}
-	var parsed hostedSkillInvokeResp
-	if err := json.Unmarshal(rawResp, &parsed); err != nil || !parsed.OK {
-		emitSplitFault("multi-payee malformed or ok=false response")
-		return nil, fmt.Errorf("market: decode multi-payee /v1/boxes/invoke response: %w", err)
-	}
-	wantTxID := strings.ToLower(strings.TrimSpace(sendRes.TxID))
-	verRec, err := verifyHostedInvokeReceipt(man, commitHash, expectedInput, wantTxID, man.CallPriceSats, b.mem.Chain().Network(), &parsed)
-	if err != nil {
-		emitSplitFault("multi-payee invalid box receipt: " + err.Error())
-		return nil, err
-	}
-	b.recordBoxBuyerEconomics(man.CallPriceSats, wantTxID)
-	if b.engine != nil && parsed.ReceiptToken != "" {
-		_, _ = b.engine.EmitPostBoxAttestation(ctx, parsed.ReceiptToken, reputation.BoxEvalInput{
-			SellerPub:          primaryPub,
-			ReceiptVerified:    true,
-			SchemaValid:        true,
-			DeterministicMatch: true,
-			TEEAttested:        verRec != nil && verRec.TEEScheme != "",
-			ElapsedMs:          parsed.ElapsedMs,
-		}, []string{"boxes"})
-	}
-	outBytes := []byte(parsed.Output)
-	return &CallTEESkillResult{
-		OK:            true,
-		Skill:         man.Name,
-		SkillVersion:  man.Version,
-		CommitHash:    commitHash,
-		WasmSHA256:    man.WasmSHA256,
-		ExecutionMode: sandbox.ExecutionModeHosted,
-		Output:        parsed.Output,
-		OutputBase64:  base64.StdEncoding.EncodeToString(outBytes),
-		PaidSats:      man.CallPriceSats,
-		PaymentTxID:   wantTxID,
-		SellerPub:     strings.ToLower(strings.TrimSpace(man.SellerPubHex)),
-		ElapsedMs:     parsed.ElapsedMs,
-		Receipt:       verRec,
-		ReceiptToken:  parsed.ReceiptToken,
-	}, nil
+	return b.finalizeHostedSkillResponse(ctx, paidResp, man, commitHash, expectedInput, strings.ToLower(strings.TrimSpace(primaryPub)), sendRes.TxID, man.CallPriceSats, sellerVout, beefBytes, prefixB64, baseSuffixB64, "multi-payee ")
 }
 
 func verifyHostedInvokeReceipt(

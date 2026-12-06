@@ -472,6 +472,20 @@ func (b *BSVBroadcaster) broadcastOnEndpoint(ctx context.Context, ep *broadcaste
 	return done, retryErr, fatalErr
 }
 
+func isRetryableEndpointHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusGone,
+		http.StatusTooManyRequests:
+		return true
+	default:
+		return code >= 500
+	}
+}
+
 func postSingleTxWithBreaker(ctx context.Context, ep *broadcaster.Arc, cb *gobreaker.CircuitBreaker[any], rawTx string) (int, []byte, error) {
 	doPost := func() (int, []byte, error) {
 		payload, err := json.Marshal(arcBatchReq{RawTx: rawTx})
@@ -516,7 +530,7 @@ func postSingleTxWithBreaker(ctx context.Context, ep *broadcaster.Arc, cb *gobre
 		if err != nil {
 			return nil, err
 		}
-		if code == http.StatusTooManyRequests || code >= 500 {
+		if isRetryableEndpointHTTPStatus(code) {
 			return nil, fmt.Errorf("HTTP %d", code)
 		}
 		return nil, nil
@@ -555,7 +569,7 @@ func (b *BSVBroadcaster) interpretSingleTxResponse(ctx context.Context, ep *broa
 		}
 		return false, fmt.Errorf("%s [%s]: %s", ep.ApiUrl, parsed.TxStatus, detail), nil
 	}
-	if statusCode == http.StatusTooManyRequests || statusCode >= 500 {
+	if isRetryableEndpointHTTPStatus(statusCode) {
 		return false, fmt.Errorf("%s [HTTP %d]: %s", ep.ApiUrl, statusCode, detail), nil
 	}
 	f := &transaction.BroadcastFailure{

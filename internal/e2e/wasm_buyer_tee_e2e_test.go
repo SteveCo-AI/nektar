@@ -364,9 +364,15 @@ func TestBuyerTEE_Chaos_SeveredBboxAbortsWasm_AndAtomicOPReturnRecoversFunds(t *
 	})
 	require.NoError(t, err)
 	require.True(t, firstRes.OK)
-	seller.broker.DrainBboxInboxNow(ctx)
-	_, err = seller.mem.Chain().Sweep(ctx, nwallet.SweepArgs{ToAddress: burnAddr, OverrideGuard: true})
-	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		seller.broker.DrainBboxInboxNow(ctx)
+		if seller.mem.Chain().BalanceSats() == 0 {
+			return false
+		}
+		// publishBboxReceiptAsync may briefly reserve the sole remittance UTXO while retiring the bbox receipt.
+		_, sweepErr := seller.mem.Chain().Sweep(ctx, nwallet.SweepArgs{ToAddress: burnAddr, OverrideGuard: true})
+		return sweepErr == nil
+	}, 5*time.Second, 50*time.Millisecond, "seller must receive and sweep initial skill remittance")
 	require.Equal(t, uint64(0), seller.mem.Chain().BalanceSats())
 
 	// CHAOS: Shut down Seller AND point Buyer's Hub to a dead/severed localhost port so tm_bbox ACK fails!

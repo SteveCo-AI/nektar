@@ -262,6 +262,23 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 		return nil, 0, errors.New("bstack: wallet required for carrier postage")
 	}
 
+	treeTx, vout, err := p.spendSlotLocked(ctx, protoWallet)
+	if err != nil {
+		return nil, 0, err
+	}
+	if treeTx != nil && treeTx.MerklePath == nil && p.cfg.LookupProof != nil {
+		txid := treeTx.TxID().String()
+		if mp, h, ok := p.cfg.LookupProof(ctx, txid); ok && mp != nil {
+			p.OnTxMined(txid, h, mp)
+			cp := *treeTx
+			cp.MerklePath = mp
+			treeTx = &cp
+		}
+	}
+	return stripMinedFundAncestors(treeTx), vout, nil
+}
+
+func (p *CarrierPostage) spendSlotLocked(ctx context.Context, protoWallet sdkwallet.Interface) (*transaction.Transaction, uint32, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -289,26 +306,7 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 		p.trees.Ahead = max(uint32(1), p.state.cur.Count/4)
 	}
 
-	p.trees.Fund = func(fCtx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
-		if p.cfg.Fund == nil {
-			return nil, nil, 0, errors.New("bstack: carrier postage Fund callback not configured")
-		}
-		tx, mp, h, fErr := p.cfg.Fund(fCtx, fundLock, count)
-		if fErr != nil {
-			return nil, nil, 0, fErr
-		}
-		if mp != nil && p.cfg.VerifyRoot != nil {
-			root, rErr := mp.ComputeRoot(tx.TxID())
-			if rErr != nil || root == nil || !p.cfg.VerifyRoot(fCtx, root, mp.BlockHeight) {
-				mp = nil
-				tx.MerklePath = nil
-			}
-		}
-		if actual := countLeadingMatchingOutputs(tx, fundLock); actual > 0 && p.trees.Ahead >= actual {
-			p.trees.Ahead = max(uint32(1), actual/4)
-		}
-		return tx, mp, h, nil
-	}
+	p.trees.Fund = p.makeFundCallback(fundLock)
 
 	treeTx, vout, err := p.trees.Spend(ctx, 1)
 	if err != nil {
@@ -338,6 +336,29 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 		}
 	}
 	return treeTx, vout, nil
+}
+
+func (p *CarrierPostage) makeFundCallback(fundLock *script.Script) func(context.Context, int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+	return func(fCtx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+		if p.cfg.Fund == nil {
+			return nil, nil, 0, errors.New("bstack: carrier postage Fund callback not configured")
+		}
+		tx, mp, h, fErr := p.cfg.Fund(fCtx, fundLock, count)
+		if fErr != nil {
+			return nil, nil, 0, fErr
+		}
+		if mp != nil && p.cfg.VerifyRoot != nil {
+			root, rErr := mp.ComputeRoot(tx.TxID())
+			if rErr != nil || root == nil || !p.cfg.VerifyRoot(fCtx, root, mp.BlockHeight) {
+				mp = nil
+				tx.MerklePath = nil
+			}
+		}
+		if actual := countLeadingMatchingOutputs(tx, fundLock); actual > 0 && p.trees.Ahead >= actual {
+			p.trees.Ahead = max(uint32(1), actual/4)
+		}
+		return tx, mp, h, nil
+	}
 }
 
 // stripMinedFundAncestors returns a shallow clone of a mined funding-tree tx whose

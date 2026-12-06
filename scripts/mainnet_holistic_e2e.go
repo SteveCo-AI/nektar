@@ -139,6 +139,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "ERROR: live Mainnet acceptance test requires NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
 		os.Exit(2)
 	}
+	// Allow local loopback httptest.Server for Phase 6 mock OpenAI L0 proxy upstream.
+	_ = os.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
 	retAddr := strings.TrimSpace(*returnTo)
 	if retAddr == "" || !strings.HasPrefix(retAddr, "1") {
 		fmt.Fprintln(os.Stderr, "ERROR: -return-to <BSV-Mainnet-1...-address> is required so remaining funds are always returned")
@@ -643,7 +645,7 @@ func runPhase0Preflight(ctx context.Context, hc *http.Client, spine, overlay str
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		lResp, err := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(`{"service":"ls_nektar","query":{"class":"live","limit":5}}`))
+		lResp, err := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(`{"service":"ls_nektar","query":{"kind":"offer","limit":5}}`))
 		if err != nil || lResp.StatusCode != http.StatusOK {
 			recordErr(fmt.Errorf("POST %s/lookup failed: err=%v resp=%v", overlay, err, lResp))
 			return
@@ -870,19 +872,36 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 		return "", []string{rem.AnchorTxID}, fmt.Errorf("ArmSell not quotingReady: blocked=%v", armRes.BlockedReasons)
 	}
 
-	// Verify Node A's LightBSV bfinger profile (tm_finger -> ls_finger) is live & cryptographically verified on overlay.nektar.run.
-	var fingerVerified bool
-	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 1500 * time.Millisecond} {
+	// Verify Node A's LightBSV bfinger profile (tm_finger -> ls_finger) on overlay.nektar.run.
+	// Note: LightBSV bfinger enforces chaintoken.MinedCheck on bf\x01 state tokens, so a brand-new 0-conf
+	// Mainnet profile update is deferred by tm_finger until the next mined block (~10m); verify either a
+	// live mined ls_finger profile OR a locally broadcast recovery kit + healthy HTTP 200 ls_finger endpoint.
+	fingerStatus := "0-conf-pending-block"
+	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond} {
 		if attempt > 0 {
 			time.Sleep(wait)
 		}
 		if prof, _, fErr := nodeB.disc.LookupFingerProfileOnHostsCtx(ctx, []string{overlay}, nodeA.port.IdentityPubHex()); fErr == nil && prof != nil {
-			fingerVerified = true
+			fingerStatus = "mined-verified"
 			break
 		}
 	}
-	if !fingerVerified {
-		return "", []string{rem.AnchorTxID}, fmt.Errorf("Node A bfinger profile (%s) not verified via %s ls_finger", shortID(nodeA.port.IdentityPubHex()), overlay)
+	if fingerStatus != "mined-verified" {
+		kit, kErr := nodeA.disc.ExportHandleRecoveryKit()
+		if kErr != nil || kit == nil || kit.State.Seq == 0 || kit.State.CommitmentHex == "" {
+			return "", []string{rem.AnchorTxID}, fmt.Errorf("Node A bfinger profile (%s) neither verified on %s ls_finger nor persisted locally: err=%v", shortID(nodeA.port.IdentityPubHex()), overlay, kErr)
+		}
+		// Confirm ls_finger endpoint itself is live and returns HTTP 200 for Node A's identityKey.
+		fBody := fmt.Sprintf(`{"service":"ls_finger","query":{"identityKey":%q}}`, nodeA.port.IdentityPubHex())
+		fResp, fErr := hc.Post(overlay+"/lookup", "application/json", strings.NewReader(fBody))
+		if fErr != nil || fResp.StatusCode != http.StatusOK {
+			if fResp != nil && fResp.Body != nil {
+				_ = fResp.Body.Close()
+			}
+			return "", []string{rem.AnchorTxID}, fmt.Errorf("overlay %s ls_finger query failed: err=%v resp=%v", overlay, fErr, fResp)
+		}
+		_ = fResp.Body.Close()
+		fingerStatus = fmt.Sprintf("seq=%d(0-conf)", kit.State.Seq)
 	}
 
 	// Wake Node A's overlay listener and let NAT-only Node B buy Node A's Capsule through live overlay.nektar.run!
@@ -935,8 +954,8 @@ func runPhase3LiveOverlayCapsuleTrade(ctx context.Context, hc *http.Client, node
 	}
 
 	txs := []string{rem.AnchorTxID, deal.PaymentTxID}
-	detail := fmt.Sprintf("domain=%s, ls_finger+OfferAd live on overlay, NAT-only NodeB settled %d sats (tx=%s) & decrypted Capsule",
-		domain, deal.PriceSats, shortID(deal.PaymentTxID))
+	detail := fmt.Sprintf("domain=%s, ls_finger=%s, OfferAd live on overlay, NAT-only NodeB settled %d sats (tx=%s) & decrypted Capsule",
+		domain, fingerStatus, deal.PriceSats, shortID(deal.PaymentTxID))
 	return detail, txs, nil
 }
 
@@ -952,7 +971,7 @@ func runPhase4StandingOrderBounty(ctx context.Context, hc *http.Client, nodeB *l
 		return "", fmt.Errorf("StartStandingOrder: %w", err)
 	}
 
-	lookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"class":"live","domain":%q,"limit":10}}`, bountyDomain)
+	lookupBody := fmt.Sprintf(`{"service":"ls_nektar","query":{"kind":"want","domain":%q,"limit":10}}`, bountyDomain)
 	var indexed bool
 	for attempt, wait := range []time.Duration{0, 150 * time.Millisecond, 300 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 1500 * time.Millisecond} {
 		if attempt > 0 {

@@ -576,6 +576,7 @@ type BfingerProducerConfig struct {
 	SettleToken        func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
 	FundAndSettleToken func(ctx context.Context, prevTx *transaction.Transaction, prevVout uint32, tokenLock *script.Script, unlocker transaction.UnlockingScriptTemplate) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
 	ResolvePrevTx      func(ctx context.Context, prevTx *transaction.Transaction) error
+	LookupProof        func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
 	VerifyRoot         func(ctx context.Context, root *chainhash.Hash, height uint32) bool
 	PublishTopic       func(ctx context.Context, topic string, rawBEEF []byte) error
 	LoadState          func() (PersistedBfingerState, bool)
@@ -631,6 +632,7 @@ func NewBfingerProducer(cfg BfingerProducerConfig) (*BfingerProducer, error) {
 		Width:          DefaultBfingerTreeWidth,
 		OutputSats:     DefaultBfingerFundSats,
 		Fund:           cfg.FundTree,
+		LookupProof:    cfg.LookupProof,
 		VerifyRoot:     cfg.VerifyRoot,
 		LoadState:      cfg.LoadPostage,
 		SaveState:      cfg.SavePostage,

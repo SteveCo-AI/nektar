@@ -89,11 +89,10 @@ func mineStubHeader(height uint32, prev, merkleRoot chainhash.Hash, ts uint32) *
 }
 
 func TestWitnessedTrackerHeaderIndependenceAndCircularRejection(t *testing.T) {
-	// 0. DefaultSettleSpec and NormalizeSettleSpec must resolve to multi-vendor Mainnet ARC endpoints (BSVA US + BSVA EU + GorillaPool + TAAL).
+	// 0. DefaultSettleSpec and NormalizeSettleSpec must resolve to multi-vendor Mainnet ARC endpoints (BSVA US + BSVA EU + GorillaPool).
 	wantMain := "broadcaster:" + DefaultBroadcasterMainnet +
 		",broadcaster:" + DefaultBroadcasterMainnetEU +
-		",arc:" + DefaultBroadcasterGorillaPool +
-		",arc:" + DefaultBroadcasterTAAL
+		",arc:" + DefaultBroadcasterGorillaPool
 	if got := DefaultSettleSpec("main"); got != wantMain {
 		t.Fatalf("unexpected DefaultSettleSpec(main): %q (want %q)", got, wantMain)
 	}

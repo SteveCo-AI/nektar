@@ -21,15 +21,15 @@ const (
 )
 
 // DefaultSettleSpec returns the default BSV Broadcaster settlement spec for network.
-// Mainnet defaults to 4 independent multi-vendor ARC settlers (BSVA US + BSVA EU + GorillaPool ARC + TAAL ARC)
+// Mainnet defaults to 3 live independent multi-vendor ARC settlers (BSVA US + BSVA EU + GorillaPool ARC)
 // for zero-single-vendor outage failover and dynamic fee-quote consensus.
+// (TAAL public arc.taal.com was retired with HTTP 410 Gone.)
 func DefaultSettleSpec(network string) string {
 	switch strings.ToLower(strings.TrimSpace(network)) {
 	case "main", "mainnet":
 		return "broadcaster:" + DefaultBroadcasterMainnet +
 			",broadcaster:" + DefaultBroadcasterMainnetEU +
-			",arc:" + DefaultBroadcasterGorillaPool +
-			",arc:" + DefaultBroadcasterTAAL
+			",arc:" + DefaultBroadcasterGorillaPool
 	case "testnet", "test":
 		return "broadcaster:" + DefaultBroadcasterTestnet
 	default:
@@ -52,7 +52,6 @@ func NormalizeSettleSpec(spec string) string {
 				"broadcaster:"+DefaultBroadcasterMainnet,
 				"broadcaster:"+DefaultBroadcasterMainnetEU,
 				"arc:"+DefaultBroadcasterGorillaPool,
-				"arc:"+DefaultBroadcasterTAAL,
 			)
 		case s == "arcade:test", s == "arcade:testnet", s == "broadcaster:test", s == "broadcaster:testnet":
 			out = append(out, "broadcaster:"+DefaultBroadcasterTestnet)

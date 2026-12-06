@@ -105,6 +105,53 @@ func TestBSVBroadcasterImmediateAcceptAndFailover(t *testing.T) {
 	}
 }
 
+func TestBSVBroadcaster410GoneFailsOverToHealthyVendor(t *testing.T) {
+	ctx := context.Background()
+	tx := makeDummyTx(t)
+	txid := tx.TxID().String()
+
+	var goneHits, healthyHits atomic.Int32
+	srvGone := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		goneHits.Add(1)
+		w.WriteHeader(http.StatusGone)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": 410,
+			"title":  "Gone",
+			"detail": "This ARC service has been shut down.",
+		})
+	}))
+	defer srvGone.Close()
+
+	srvHealthy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		healthyHits.Add(1)
+		if r.Method == http.MethodPost && r.URL.Path == "/tx" {
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"txid":     txid,
+				"txStatus": "RECEIVED",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srvHealthy.Close()
+
+	bcast, _, err := ParseBroadcaster("arc:"+srvGone.URL+",broadcaster:"+srvHealthy.URL, BroadcasterOptions{
+		Client: srvGone.Client(),
+	})
+	if err != nil {
+		t.Fatalf("ParseBroadcaster: %v", err)
+	}
+
+	// Retired vendor returning HTTP 410 Gone must fail over immediately instead of aborting the tx.
+	if err := bcast.Broadcast(ctx, tx); err != nil {
+		t.Fatalf("expected 410 Gone to fail over to healthy broadcaster, got %v", err)
+	}
+	if goneHits.Load() != 1 || healthyHits.Load() != 1 {
+		t.Fatalf("expected 1 hit on gone vendor and 1 on healthy vendor, got %d/%d", goneHits.Load(), healthyHits.Load())
+	}
+}
+
 func TestBSVBroadcasterDeterministicRejectionDoesNotFailoverAndAll5xxIsUnknown(t *testing.T) {
 	ctx := context.Background()
 	tx := makeDummyTx(t)

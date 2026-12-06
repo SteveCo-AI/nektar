@@ -1001,6 +1001,9 @@ func (s *Service) ensureFingerProducer() (*bstack.BfingerProducer, error) {
 			}
 			return nil
 		},
+		LookupProof: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
+			return port.Proof(ctx, txid)
+		},
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if port.Tracker() == nil || root == nil {
 				return true

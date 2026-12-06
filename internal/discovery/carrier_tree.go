@@ -80,6 +80,12 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 		Width:          DefaultFundingTreeWidth,
 		Ahead:          DefaultFundingTreeAheadThreshold,
 		Fund:           m.fundCarrierTree,
+		LookupProof: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
+			if m.port == nil {
+				return nil, 0, false
+			}
+			return m.port.Proof(ctx, txid)
+		},
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if m.port == nil || m.port.Tracker() == nil {
 				return true
@@ -102,6 +108,11 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 			return db.SetJSON(carrierTreeKVKey, st)
 		},
 	})
+	if m.port != nil {
+		m.port.OnTxMined(func(txid string, height uint32, mp *transaction.MerklePath) {
+			m.OnTxMined(txid, height, mp)
+		})
+	}
 	return m
 }
 

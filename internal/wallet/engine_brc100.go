@@ -490,7 +490,9 @@ func basketRank(basket string, order []string) int {
 }
 
 // pickBestUTXOs chooses a single fitting proven UTXO first (minimizing tx size & BEEF size),
-// falling back to single fitting unproven UTXO, then multi-input accumulation largest-first.
+// then a small set of proven UTXOs (keeping resulting child depth at 1 instead of chaining deep
+// unproven ancestry that can depth-cap both sender change and recipient wallets), then a single
+// shallowest-depth unproven UTXO, and finally shallowest-then-largest multi-input accumulation.
 func pickBestUTXOs(cands []reservedUTXO, target uint64, order []string) ([]reservedUTXO, uint64) {
 	if len(cands) == 0 {
 		return nil, 0
@@ -510,6 +512,35 @@ func pickBestUTXOs(cands []reservedUTXO, target uint64, order []string) ([]reser
 	if bestIdx >= 0 {
 		return []reservedUTXO{cands[bestIdx]}, cands[bestIdx].Satoshis
 	}
+	// 1b. Up to 8 proven coins >= target (largest-first) so confirmed depth-0 liquidity is always
+	// preferred over chaining a single deep unproven UTXO toward MaxUnprovenDepth.
+	var minedOnly []reservedUTXO
+	for _, c := range cands {
+		if c.UTXOStatus == "mined" {
+			minedOnly = append(minedOnly, c)
+		}
+	}
+	if len(minedOnly) >= 2 {
+		slices.SortStableFunc(minedOnly, func(a, b reservedUTXO) int {
+			if a.Satoshis != b.Satoshis {
+				if a.Satoshis > b.Satoshis {
+					return -1
+				}
+				return 1
+			}
+			return int(a.ID - b.ID)
+		})
+		const maxProvenCombine = 8
+		var mOut []reservedUTXO
+		var mSum uint64
+		for i := 0; i < len(minedOnly) && i < maxProvenCombine; i++ {
+			mOut = append(mOut, minedOnly[i])
+			mSum += minedOnly[i].Satoshis
+			if mSum >= target {
+				return mOut, mSum
+			}
+		}
+	}
 	// 2. Single unproven coin >= target (shallowest depth first, then smallest fitting).
 	for i, c := range cands {
 		if c.Satoshis < target {
@@ -524,13 +555,19 @@ func pickBestUTXOs(cands []reservedUTXO, target uint64, order []string) ([]reser
 	if bestIdx >= 0 {
 		return []reservedUTXO{cands[bestIdx]}, cands[bestIdx].Satoshis
 	}
-	// 3. Multi-input accumulation: proven first, then largest satoshis first so input count stays minimal.
+	// 3. Multi-input accumulation: proven first, then shallowest unproven depth, then largest satoshis.
 	sorted := slices.Clone(cands)
 	slices.SortStableFunc(sorted, func(a, b reservedUTXO) int {
 		aMined := a.UTXOStatus == "mined"
 		bMined := b.UTXOStatus == "mined"
 		if aMined != bMined {
 			if aMined {
+				return -1
+			}
+			return 1
+		}
+		if !aMined && a.UnprovenDepth != b.UnprovenDepth {
+			if a.UnprovenDepth < b.UnprovenDepth {
 				return -1
 			}
 			return 1

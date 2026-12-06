@@ -229,8 +229,9 @@ func prefanoutTreasury(ctx context.Context, port *chain.Port, addr string) {
 	if err != nil || bal.ConfirmedSats < 200_000 {
 		return
 	}
-	// Only fan out if we don't already have plenty of shallow UTXOs or if maxUnprovenDepth crept up.
-	if bal.SpendableCount >= 24 && bal.MaxUnprovenDepth <= 1 {
+	// Fan out 30 independent depth-1 6,500-sat UTXOs from confirmed funds when available so
+	// all 10 sequential suites stay at shallow depth 1-2 instead of chaining a single change UTXO.
+	if bal.ConfirmedSats < 250_000 {
 		return
 	}
 	dst, err := script.NewAddressFromString(addr)
@@ -243,7 +244,7 @@ func prefanoutTreasury(ctx context.Context, port *chain.Port, addr string) {
 	}
 	outs := make([]*transaction.TransactionOutput, 30)
 	for i := range outs {
-		outs[i] = &transaction.TransactionOutput{Satoshis: 5_000, LockingScript: lock}
+		outs[i] = &transaction.TransactionOutput{Satoshis: 6_500, LockingScript: lock}
 	}
 	tx, fee, spend, err := port.BuildFundedTx(ctx, outs)
 	if err != nil {

@@ -30,6 +30,8 @@ func (a *App) Telemetry() *telemetry.Collector {
 func (a *App) registerMetricsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /metrics", a.handlePublicGuardedMetrics)
 	mux.Handle("GET /v1/metrics", a.withAuth(http.HandlerFunc(a.handleMetrics)))
+	mux.Handle("GET /v1/metrics/summary", a.withAuth(http.HandlerFunc(a.handleMetricsSummary)))
+	mux.Handle("POST /v1/metrics/hub-token", a.withOperatorAuth(http.HandlerFunc(a.handleSetHubMetricsToken)))
 	mux.HandleFunc("GET /v1/badge/{token}", a.handleVerifyBadge)
 }
 

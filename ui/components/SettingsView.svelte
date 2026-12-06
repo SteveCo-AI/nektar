@@ -3,18 +3,19 @@
   import type { HubCatalogEntry, PulseSignal, State } from '../lib/types'
   import { operatorFetch } from '../lib/api'
   import { fmtBytes, isInternalTopicId, shortHash, shortHost } from '../lib/format'
+  import TelemetryPanel from './TelemetryPanel.svelte'
 
   interface Props {
     s: State
     live: boolean
     pulse: PulseSignal | null
-    sub?: 'system' | 'hubs'
+    sub?: 'system' | 'telemetry' | 'hubs'
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
   // Defaults to System health & backups — Hubs are intentionally secondary & optional!
-  let { s, live, pulse, sub = $bindable<'system' | 'hubs'>('system'), onRefresh, onToast }: Props = $props()
+  let { s, live, pulse, sub = $bindable<'system' | 'telemetry' | 'hubs'>('system'), onRefresh, onToast }: Props = $props()
 
   let hubs = $state<HubCatalogEntry[]>([])
   let loadingHubs = $state(false)
@@ -261,11 +262,14 @@
     </div>
     <div class="seg" role="tablist">
       <button type="button" role="tab" aria-selected={sub === 'system'} class:on={sub === 'system'} onclick={() => (sub = 'system')}>System</button>
+      <button type="button" role="tab" aria-selected={sub === 'telemetry'} class:on={sub === 'telemetry'} onclick={() => (sub = 'telemetry')}>Telemetry</button>
       <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs (optional)</button>
     </div>
   </header>
 
-  {#if sub === 'system'}
+  {#if sub === 'telemetry'}
+    <TelemetryPanel {onToast} />
+  {:else if sub === 'system'}
     <section class="card-block">
       <h2>Node status</h2>
       <dl class="kv">
@@ -279,6 +283,8 @@
         <dd class="mono">{shortHash(s.pub, 14, 10)}</dd>
         <dt>Connected Hubs</dt>
         <dd class="num">{s.net.hosts?.length ?? 0} active <button type="button" class="inline-link" onclick={() => (sub = 'hubs')}>Manage →</button></dd>
+        <dt>Prometheus</dt>
+        <dd><code class="mono">/v1/metrics</code> live <button type="button" class="inline-link" onclick={() => (sub = 'telemetry')}>Open Telemetry →</button></dd>
         {#if s.hub?.overlayOrigin}
           <dt>Embedded Hub</dt>
           <dd class="mono">{s.hub.overlayOrigin}</dd>

@@ -41,7 +41,7 @@
   let live = $state(false)
   let tab = $state<NavTab>('overview')
   let roleMode = $state<RoleMode>('operator')
-  let settingsSub = $state<'system' | 'hubs'>('system')
+  let settingsSub = $state<'system' | 'telemetry' | 'hubs'>('system')
   let marketModeReq = $state<{ mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null>(null)
   let marketModeSeq = 0
   let hashVerifyToken = $state<string>('')

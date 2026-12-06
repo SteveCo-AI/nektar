@@ -1,31 +1,54 @@
 <script lang="ts">
   import type {
     PulseSignal,
+    Receipt,
     RepoAnchorSummary,
     RepoBlob,
     RepoCommit,
     RepoTreeEntry,
-    UnifiedFileDiff
+    UnifiedFileDiff,
+    VerifyReceiptPayload
   } from '../lib/types'
   import { operatorFetch, operatorJSON } from '../lib/api'
-  import { agoUnix, decodeInline, fmtBytes, prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import { agoMs, agoUnix, decodeInline, firstLine, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import ReceiptXRay from './ReceiptXRay.svelte'
+
+  export type MemoryDrawerTab = 'files' | 'history' | 'anchors' | 'receipts'
 
   interface Props {
     repo: string | null
+    initialPath?: string | null
+    initialTab?: MemoryDrawerTab
+    openSeq?: number
+    fallbackReceipts?: Receipt[]
     pulse: PulseSignal | null
     onClose: () => void
     onSell: (repo: string) => void
+    onOpenSource?: (shard: string, path?: string) => void
     onToast: (msg: string, isErr?: boolean) => void
     onRefresh: () => Promise<void>
   }
 
-  let { repo, pulse, onClose, onSell, onToast, onRefresh }: Props = $props()
+  let {
+    repo,
+    initialPath = null,
+    initialTab = 'files',
+    openSeq = 0,
+    fallbackReceipts = [],
+    pulse,
+    onClose,
+    onSell,
+    onOpenSource,
+    onToast,
+    onRefresh
+  }: Props = $props()
 
-  let tab = $state<'files' | 'history' | 'proof'>('files')
+  let tab = $state<MemoryDrawerTab>('files')
   let branch = $state('main')
   let branches = $state<string[]>([])
   let commits = $state<RepoCommit[]>([])
   let anchors = $state<RepoAnchorSummary[]>([])
+  let repoReceipts = $state<Receipt[]>([])
   let entries = $state<RepoTreeEntry[]>([])
   let blobs = $state<Record<string, RepoBlob>>({})
   let loading = $state(false)
@@ -33,6 +56,7 @@
 
   // File view / inline edit
   let selectedPath = $state<string | null>(null)
+  let openedFromCitation = $state(false)
   let editContent = $state('')
   let editing = $state(false)
   let addingNote = $state(false)
@@ -44,7 +68,47 @@
   let diffs = $state<UnifiedFileDiff[]>([])
   let diffLoading = $state(false)
 
-  async function loadRepo(target: string, br: string) {
+  // Inline Receipt X-Ray inside this Memory
+  let expandedReceiptKey = $state<string | null>(null)
+  let verifyCache = $state<Record<string, VerifyReceiptPayload>>({})
+  let verifyLoadingKey = $state<string | null>(null)
+
+  function receiptKey(r: Receipt): string {
+    return r.token || r.url || `${r.seq}-${r.at ?? 0}`
+  }
+
+  const displayReceipts = $derived.by<Receipt[]>(() => {
+    const seen = new Set<string>()
+    const merged: Receipt[] = []
+    for (const r of repoReceipts) {
+      const k = receiptKey(r)
+      if (!seen.has(k)) {
+        seen.add(k)
+        merged.push(r)
+      }
+    }
+    if (repo) {
+      for (const r of fallbackReceipts) {
+        if (!r.shards.includes(repo)) continue
+        const k = receiptKey(r)
+        if (!seen.has(k)) {
+          seen.add(k)
+          merged.push(r)
+        }
+      }
+    }
+    return merged.sort((a, b) => (b.at ?? 0) - (a.at ?? 0))
+  })
+
+  function findMatchingPath(list: RepoTreeEntry[], wanted: string | null): string | null {
+    if (!wanted) return null
+    const clean = wanted.trim().replace(/^\/+/, '')
+    if (!clean) return null
+    const exact = list.find((e) => e.path === clean || e.path.replace(/^\/+/, '') === clean)
+    return exact ? exact.path : null
+  }
+
+  async function loadRepo(target: string, br: string, wantedPath: string | null = null) {
     loading = true
     try {
       const r = await fetch(`/v1/repos/${encodeURIComponent(target)}?branch=${encodeURIComponent(br)}`)
@@ -57,37 +121,92 @@
         branches?: string[]
         commits?: RepoCommit[]
         anchors?: RepoAnchorSummary[]
+        receipts?: Receipt[]
+        tree?: { entries?: RepoTreeEntry[] }
+        blobs?: Record<string, RepoBlob>
       }
       branch = data.branch || br || 'main'
       branches = data.branches ?? [branch]
       commits = data.commits ?? []
       anchors = data.anchors ?? []
+      repoReceipts = data.receipts ?? []
 
-      const head = commits[0]?.commitHash
-      if (head) {
-        const tr = await fetch(`/v1/repos/${encodeURIComponent(target)}/tree?commit=${encodeURIComponent(head)}`)
-        if (tr.ok) {
-          const td = (await tr.json()) as { tree?: { entries?: RepoTreeEntry[] }; blobs?: Record<string, RepoBlob> }
-          entries = td.tree?.entries ?? []
-          blobs = td.blobs ?? {}
-        }
+      if (data.tree?.entries) {
+        entries = data.tree.entries
+        blobs = data.blobs ?? {}
       } else {
-        entries = []
-        blobs = {}
+        const head = commits[0]?.commitHash
+        if (head) {
+          const tr = await fetch(`/v1/repos/${encodeURIComponent(target)}/tree?commit=${encodeURIComponent(head)}`)
+          if (tr.ok) {
+            const td = (await tr.json()) as { tree?: { entries?: RepoTreeEntry[] }; blobs?: Record<string, RepoBlob> }
+            entries = td.tree?.entries ?? []
+            blobs = td.blobs ?? {}
+          }
+        } else {
+          entries = []
+          blobs = {}
+        }
+      }
+
+      if (wantedPath) {
+        const match = findMatchingPath(entries, wantedPath)
+        if (match) {
+          tab = 'files'
+          selectedPath = match
+          openedFromCitation = true
+        }
       }
     } finally {
       loading = false
     }
   }
 
-  $effect(() => {
-    if (repo) {
+  async function toggleReceipt(r: Receipt) {
+    const key = receiptKey(r)
+    if (expandedReceiptKey === key) {
+      expandedReceiptKey = null
+      return
+    }
+    expandedReceiptKey = key
+    if (verifyCache[key]) return
+    const url = r.url || (r.token ? `/v1/verify/${encodeURIComponent(r.token)}` : '')
+    if (!url) return
+    verifyLoadingKey = key
+    try {
+      const res = await fetch(url, { headers: { accept: 'application/json' } })
+      if (res.ok) {
+        const j = (await res.json()) as VerifyReceiptPayload
+        verifyCache = { ...verifyCache, [key]: j }
+      }
+    } finally {
+      if (verifyLoadingKey === key) verifyLoadingKey = null
+    }
+  }
+
+  function handleInlineSourceClick(shard: string, path?: string) {
+    if (repo && shard === repo) {
+      const match = findMatchingPath(entries, path ?? null)
       tab = 'files'
+      editing = false
+      selectedPath = match
+      openedFromCitation = Boolean(match)
+      return
+    }
+    onOpenSource?.(shard, path)
+  }
+
+  $effect(() => {
+    void openSeq
+    if (repo) {
+      tab = initialPath ? 'files' : initialTab
       selectedPath = null
+      openedFromCitation = false
       selectedCommit = null
+      expandedReceiptKey = null
       editing = false
       addingNote = false
-      void loadRepo(repo, 'main')
+      void loadRepo(repo, 'main', initialPath)
     }
   })
 
@@ -95,10 +214,21 @@
   $effect(() => {
     if (!repo || !pulse || pulse.seq === lastPulseSeq) return
     lastPulseSeq = pulse.seq
-    if (pulse.event === 'remember' || pulse.event === 'anchor' || pulse.event === 'repo_merge' || pulse.event === 'repo_import') {
+    if (
+      pulse.event === 'remember' ||
+      pulse.event === 'anchor' ||
+      pulse.event === 'repo_merge' ||
+      pulse.event === 'repo_import' ||
+      pulse.event === 'receipt' ||
+      pulse.event === 'grounded'
+    ) {
       void loadRepo(repo, branch)
     }
   })
+
+  function onKey(e: KeyboardEvent) {
+    if (e.key === 'Escape' && repo) onClose()
+  }
 
   const activeEntry = $derived(entries.find((e) => e.path === selectedPath) ?? null)
   const activeBlob = $derived(activeEntry ? blobs[activeEntry.blobHash] : null)
@@ -230,6 +360,8 @@
   }
 </script>
 
+<svelte:window onkeydown={onKey} />
+
 {#if repo}
   <div class="backdrop" role="presentation" onclick={onClose}></div>
   <aside class="drawer" aria-label="Memory details">
@@ -250,14 +382,17 @@
     </header>
 
     <div class="dtabs">
-      <button type="button" class:on={tab === 'files'} onclick={() => { tab = 'files'; selectedPath = null }}>
+      <button type="button" class:on={tab === 'files'} onclick={() => { tab = 'files'; selectedPath = null; openedFromCitation = false }}>
         Files <span class="num">{entries.length}</span>
       </button>
       <button type="button" class:on={tab === 'history'} onclick={() => { tab = 'history'; selectedCommit = null }}>
         History <span class="num">{commits.length}</span>
       </button>
-      <button type="button" class:on={tab === 'proof'} onclick={() => (tab = 'proof')}>
-        Proof <span class="num">{anchors.length}</span>
+      <button type="button" class:on={tab === 'anchors'} onclick={() => (tab = 'anchors')}>
+        Anchors <span class="num">{anchors.length}</span>
+      </button>
+      <button type="button" class:on={tab === 'receipts'} onclick={() => (tab = 'receipts')}>
+        Receipts <span class="num">{displayReceipts.length}</span>
       </button>
     </div>
 
@@ -267,12 +402,20 @@
       {:else if tab === 'files'}
         {#if selectedPath && activeEntry}
           <div class="subhead">
-            <button type="button" class="back-btn" onclick={() => { selectedPath = null; editing = false }}>← All files</button>
+            <button type="button" class="back-btn" onclick={() => { selectedPath = null; editing = false; openedFromCitation = false }}>← All files</button>
             <span class="mono path-lbl">{activeEntry.path}</span>
             {#if !editing}
               <button type="button" class="btn-sec sm" onclick={() => { editContent = activeText; editing = true }}>Edit</button>
             {/if}
           </div>
+          {#if openedFromCitation}
+            <div class="cite-banner">
+              <span>Opened directly from a cited Receipt</span>
+              <button type="button" class="cite-link" onclick={() => (tab = 'receipts')}>
+                View all Receipts ({displayReceipts.length}) →
+              </button>
+            </div>
+          {/if}
           {#if editing}
             <textarea class="editor mono" rows="14" bind:value={editContent}></textarea>
             <div class="ed-foot">
@@ -303,7 +446,7 @@
           {:else}
             <div class="flist">
               {#each entries as e (e.path)}
-                <button type="button" class="frow" onclick={() => (selectedPath = e.path)}>
+                <button type="button" class="frow" onclick={() => { selectedPath = e.path; openedFromCitation = false }}>
                   <span class="mono">{e.path}</span>
                   <span class="mut num">{fmtBytes(e.size)}</span>
                 </button>
@@ -349,13 +492,14 @@
             {/each}
           </div>
         {/if}
-      {:else}
+      {:else if tab === 'anchors'}
         <div class="subhead">
-          <span class="mut">{anchors.length} on-chain {anchors.length === 1 ? 'anchor' : 'anchors'}</span>
+          <span class="mut">{anchors.length} BSV on-chain {anchors.length === 1 ? 'anchor' : 'anchors'}</span>
           <button type="button" class="btn-pri sm" disabled={busy} onclick={anchorNow}>
             {busy ? 'Anchoring…' : 'Anchor now'}
           </button>
         </div>
+        <p class="tab-hint">BSV Anchors timestamp this Memory's Merkle root on-chain so nobody can silently alter its facts later.</p>
         {#if anchors.length === 0}
           <p class="mut">This Memory has not been anchored on-chain yet. Click "Anchor now" once your wallet is funded.</p>
         {:else}
@@ -367,6 +511,63 @@
                   <span class:ok={a.settled} class:amber={!a.settled}>{a.settled ? `Block ${a.blockHeight}` : 'Broadcast'}</span>
                 </div>
                 <span class="mut mono sm-txt">{shortHash(a.txid, 18, 10)}</span>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      {:else}
+        <div class="subhead">
+          <span class="mut">{displayReceipts.length} {displayReceipts.length === 1 ? 'Receipt' : 'Receipts'} citing this Memory</span>
+        </div>
+        <p class="tab-hint">Signed citation slips issued whenever an AI answer quoted facts from this Memory. Click any Receipt to inspect its X-Ray proof inline.</p>
+        {#if displayReceipts.length === 0}
+          <p class="mut">No AI answers have cited this Memory yet. Ask a question about it in Memories or from a docked AI app to generate a verifiable Receipt.</p>
+        {:else}
+          <div class="rlist">
+            {#each displayReceipts as r (receiptKey(r))}
+              {@const key = receiptKey(r)}
+              {@const isOpen = expandedReceiptKey === key}
+              {@const otherShards = r.shards.filter((sh) => sh !== repo)}
+              <div class="rcp-item" class:open={isOpen}>
+                <button type="button" class="rcp-head" onclick={() => void toggleReceipt(r)} aria-expanded={isOpen}>
+                  <div class="rcp-top">
+                    <span class="rcp-title">
+                      <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
+                      <span>{firstLine(r.answer || `Verified answer citing ${prettyMemoryName(repo)}`, 110)}</span>
+                    </span>
+                    <span class="rcp-chev mut">{isOpen ? '▾' : '▸'}</span>
+                  </div>
+                  <div class="rcp-meta">
+                    <span class:ok={r.verdict === 'green' || r.anchored}>{r.anchored ? 'Anchored ✓' : 'Local'}</span>
+                    {#if otherShards.length > 0}
+                      <span>· also cites {otherShards.map(prettyMemoryName).join(', ')}</span>
+                    {/if}
+                    {#if r.sats && r.sats > 0}
+                      <span class="ok num">· +{fmtSats(r.sats)} sats</span>
+                    {/if}
+                    {#if r.at}
+                      <span>· {agoMs(r.at)}</span>
+                    {/if}
+                  </div>
+                </button>
+                {#if isOpen}
+                  <div class="rcp-body">
+                    {#if verifyLoadingKey === key}
+                      <p class="mut sm-txt">Loading Receipt X-Ray…</p>
+                    {:else if verifyCache[key]}
+                      <ReceiptXRay
+                        data={verifyCache[key]}
+                        token={r.token ?? ''}
+                        verifyUrl={r.url ?? ''}
+                        compact
+                        onOpenSource={handleInlineSourceClick}
+                        {onToast}
+                      />
+                    {:else}
+                      <p class="mut sm-txt">Could not load full Receipt details.</p>
+                    {/if}
+                  </div>
+                {/if}
               </div>
             {/each}
           </div>
@@ -595,6 +796,102 @@
   }
   .btn-sec:hover { border-color: var(--amber); color: var(--ink); }
   .sm { padding: 0.32rem 0.68rem; font-size: 12.5px; }
+  .tab-hint {
+    margin: -0.25rem 0 0;
+    font-size: 12.5px;
+    color: var(--mut);
+    line-height: 1.5;
+  }
+  .cite-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    padding: 0.48rem 0.72rem;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    border-radius: 8px;
+    font-size: 12px;
+    color: var(--ink2);
+  }
+  .cite-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--amber);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .cite-link:hover { text-decoration: underline; }
+  .rlist {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+  .rcp-item {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: var(--surf);
+    overflow: hidden;
+  }
+  .rcp-item.open {
+    border-color: var(--amber-line);
+  }
+  .rcp-head {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
+    padding: 0.7rem 0.85rem;
+    color: var(--ink);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+  .rcp-head:hover { background: var(--surf2); }
+  .rcp-top {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .rcp-title {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    line-height: 1.45;
+  }
+  .rcp-chev { font-size: 12px; flex-shrink: 0; }
+  .rcp-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--mut);
+    padding-left: 0.85rem;
+  }
+  .rcp-body {
+    padding: 0.25rem 0.65rem 0.7rem;
+    border-top: 1px solid var(--line);
+    background: var(--bg);
+  }
+  .rdot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    display: inline-block;
+    flex-shrink: 0;
+    transform: translateY(-1px);
+  }
+  .rdot.ok { background: var(--ok); }
+  .rdot.bad { background: var(--bad); }
   .mut { color: var(--mut); }
   .ok { color: var(--ok); }
   .amber { color: var(--amber); }

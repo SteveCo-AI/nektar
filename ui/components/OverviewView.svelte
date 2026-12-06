@@ -13,6 +13,7 @@
   import { postJSON } from '../lib/api'
   import { agoMs, agoUnix, firstLine, fmtCompactSats, fmtSats, prettyMemoryName } from '../lib/format'
   import ReceiptXRay from './ReceiptXRay.svelte'
+  import type { MemoryDrawerTab } from './MemoryDrawer.svelte'
 
   interface Props {
     s: State
@@ -21,8 +22,9 @@
     pulse: PulseSignal | null
     dockedApps: DockClient[]
     onNavigate: (t: NavTab) => void
+    onOpenMemoriesTab: (listTab: 'memories' | 'receipts') => void
     onRoleModeChange: (m: RoleMode) => void
-    onOpenRepo: (repo: string) => void
+    onOpenRepo: (repo: string, path?: string, tab?: MemoryDrawerTab) => void
     onInspectMemory: (m: FeedFragment) => void
     onInspectReceipt: (r: Receipt) => void
     onInspectDeal: (d: DealFeedEntry) => void
@@ -37,6 +39,7 @@
     pulse,
     dockedApps,
     onNavigate,
+    onOpenMemoriesTab,
     onRoleModeChange,
     onOpenRepo,
     onInspectMemory,
@@ -74,7 +77,7 @@
   let barError = $state('')
   let verifyResult = $state<{ data: VerifyReceiptPayload; token: string; url: string } | null>(null)
   let pulseFlash = $state(false)
-  let lastEventLabel = $state('Ready for grounded recall and proofs')
+  let lastEventLabel = $state('Memories ready — ask to issue verified Receipts')
   let flashTimer: ReturnType<typeof setTimeout> | null = null
   let lastPulseSeq = 0
 
@@ -98,7 +101,17 @@
   const isDesktopCustody = $derived((s.treasury.walletMode ?? 'embedded') === 'client')
   const memoryCount = $derived(Math.max(s.repos?.length ?? 0, s.memory?.shards ?? 0))
   const anchoredCount = $derived(s.memory?.anchored ?? 0)
+  const receiptCount = $derived(Math.max(s.receipts?.count ?? 0, (s.receipts?.list ?? []).length))
   const receiptList = $derived((s.receipts?.list ?? []).slice(0, 5))
+  const localReceiptCountByShard = $derived.by(() => {
+    const counts = new Map<string, number>()
+    for (const r of s.receipts?.list ?? []) {
+      for (const sh of new Set(r.shards)) {
+        counts.set(sh, (counts.get(sh) ?? 0) + 1)
+      }
+    }
+    return counts
+  })
   const dealList = $derived((s.automation?.deals ?? []).slice(0, 5))
   const recentRepos = $derived((s.repos ?? []).slice().sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 5))
   const activeListings = $derived((s.market ?? []).filter((m) => m.active).length)
@@ -239,9 +252,9 @@
           <span class="stat-val num" class:ok={connectedApps.length > 0}>{connectedApps.length}</span>
           <span class="stat-lbl">AI apps docked</span>
         </button>
-        <button type="button" class="stat-cell" onclick={() => onNavigate('memories')}>
+        <button type="button" class="stat-cell" onclick={() => onOpenMemoriesTab('memories')}>
           <span class="stat-val num">{anchoredCount}</span>
-          <span class="stat-lbl">anchored proofs</span>
+          <span class="stat-lbl">BSV anchored facts</span>
         </button>
         {#if roleMode === 'operator'}
           <button type="button" class="stat-cell" onclick={() => onNavigate('market')}>
@@ -298,7 +311,7 @@
 
     <!-- Right: Reactive Living Nektar Core (logo.svg drop & orb + real signal paths) -->
     <div class="deck-visual" aria-label="Live node flow visualization">
-      <svg viewBox="0 0 460 260" class="core-svg" role="img" aria-label="Connected AI apps flowing through Nektar Core to Memories and Proofs">
+      <svg viewBox="0 0 460 260" class="core-svg" role="img" aria-label="Connected AI apps flowing through Nektar Core to Memories and Receipts">
         <defs>
           <radialGradient id="honeyAura" cx="50%" cy="50%" r="50%">
             <stop offset="0%" stop-color="#f7991b" stop-opacity="0.28" />
@@ -330,23 +343,23 @@
           </g>
         {/each}
 
-        <!-- Right conduits (Core -> Memories / BSV Proofs / Market) -->
+        <!-- Right conduits (Core -> Memories / Receipts / Market) -->
         <path d="M 266 126 C 296 126, 306 72, 336 72" fill="none" stroke="rgba(246,241,231,0.22)" stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
-        <path d="M 266 126 C 296 126, 306 126, 336 126" fill="none" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.45)' : 'rgba(246,241,231,0.16)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
+        <path d="M 266 126 C 296 126, 306 126, 336 126" fill="none" stroke={receiptCount > 0 ? 'rgba(74,222,128,0.45)' : 'rgba(246,241,231,0.16)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
         <path d="M 266 126 C 296 126, 306 180, 336 180" fill="none" stroke={roleMode === 'operator' ? 'rgba(247,153,27,0.42)' : 'rgba(246,241,231,0.14)'} stroke-width="1.5" class="conduit" class:lit={pulseFlash} />
 
         <!-- Right output nodes -->
-        <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
+        <g class="svg-node" role="button" tabindex="0" onclick={() => onOpenMemoriesTab('memories')} onkeydown={(e) => e.key === 'Enter' && onOpenMemoriesTab('memories')}>
           <rect x="336" y="56" width="116" height="32" rx="8" fill="#161312" stroke="rgba(246,241,231,0.15)" />
           <text x="348" y="76" fill="#f6f1e7" font-size="11.5" font-weight="600">Memories</text>
           <text x="440" y="76" fill="#a3998d" font-size="11" text-anchor="end">{memoryCount}</text>
         </g>
 
-        <g class="svg-node" role="button" tabindex="0" onclick={() => onNavigate('memories')} onkeydown={(e) => e.key === 'Enter' && onNavigate('memories')}>
-          <rect x="336" y="110" width="116" height="32" rx="8" fill="#161312" stroke={anchoredCount > 0 ? 'rgba(74,222,128,0.38)' : 'rgba(246,241,231,0.14)'} />
-          <circle cx="348" cy="126" r="3.5" fill={anchoredCount > 0 ? '#4ade80' : '#7e756b'} />
-          <text x="358" y="130" fill="#f6f1e7" font-size="11.5" font-weight="600">Proofs</text>
-          <text x="440" y="130" fill="#4ade80" font-size="11" text-anchor="end">{anchoredCount}</text>
+        <g class="svg-node" role="button" tabindex="0" onclick={() => onOpenMemoriesTab('receipts')} onkeydown={(e) => e.key === 'Enter' && onOpenMemoriesTab('receipts')}>
+          <rect x="336" y="110" width="116" height="32" rx="8" fill="#161312" stroke={receiptCount > 0 ? 'rgba(74,222,128,0.38)' : 'rgba(246,241,231,0.14)'} />
+          <circle cx="348" cy="126" r="3.5" fill={receiptCount > 0 ? '#4ade80' : '#7e756b'} />
+          <text x="358" y="130" fill="#f6f1e7" font-size="11.5" font-weight="600">Receipts</text>
+          <text x="440" y="130" fill="#4ade80" font-size="11" text-anchor="end">{receiptCount}</text>
         </g>
 
         <g
@@ -391,16 +404,22 @@
         type="text"
         class="main-in"
         bind:value={query}
-        placeholder="Ask Memories or paste receipt…"
+        placeholder="Ask your Memories (issues a Receipt) or paste a receipt token…"
         disabled={busy}
       />
       <button type="submit" class="btn-pri" disabled={busy || !query.trim()}>
-        {busy ? 'Proving…' : 'Prove'}
+        {busy ? 'Checking…' : query.trim().startsWith('nektar') ? 'Verify' : 'Ask'}
       </button>
     </form>
     {#if barError}<p class="bar-err">{barError}</p>{/if}
     {#if verifyResult}
-      <ReceiptXRay data={verifyResult.data} token={verifyResult.token} verifyUrl={verifyResult.url} {onToast} />
+      <ReceiptXRay
+        data={verifyResult.data}
+        token={verifyResult.token}
+        verifyUrl={verifyResult.url}
+        onOpenSource={(shard, path) => onOpenRepo(shard, path, 'files')}
+        {onToast}
+      />
     {/if}
   </section>
 
@@ -408,28 +427,54 @@
   <section class="feed-grid">
     <div class="panel">
       <div class="phead">
-        <h2>Recent Memories &amp; Receipts</h2>
-        <button type="button" class="link-btn" onclick={() => onNavigate('memories')}>View all →</button>
+        <h2>Memories &amp; Receipts</h2>
+        <button type="button" class="link-btn" onclick={() => onOpenMemoriesTab('memories')}>View all →</button>
       </div>
       {#if receiptList.length === 0 && recentRepos.length === 0}
         <div class="empty">No Memories or Receipts yet. Save a note or dock an AI app to start building provable context.</div>
       {:else}
-        <div class="rows">
-          {#each receiptList.slice(0, 3) as r (r.url || `${r.seq}-${r.at}`)}
-            <button type="button" class="row" onclick={() => onInspectReceipt(r)}>
-              <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
-              <span class="rtxt">{firstLine(r.answer || `Verified receipt (${r.shards.map(prettyMemoryName).join(', ')})`, 78)}</span>
-              <span class="rmeta">{r.at ? agoMs(r.at) : 'Proof'}</span>
-            </button>
-          {/each}
-          {#each recentRepos.slice(0, 3) as repo (repo.repo)}
-            <button type="button" class="row" onclick={() => onOpenRepo(repo.repo)}>
-              <span class="rdot mem"></span>
-              <span class="rtxt">{prettyMemoryName(repo.repo)} <span class="mut">· {repo.commitCount} rev</span></span>
-              <span class="rmeta">{repo.updatedAt ? agoUnix(repo.updatedAt) : ''}</span>
-            </button>
-          {/each}
-        </div>
+        {#if receiptList.length > 0}
+          <div class="subbar">
+            <span>Latest Receipts <span class="subbar-hint">· Cited AI answers</span></span>
+            <button type="button" class="subbar-link" onclick={() => onOpenMemoriesTab('receipts')}>All Receipts →</button>
+          </div>
+          <div class="rows">
+            {#each receiptList.slice(0, 3) as r (r.url || `${r.seq}-${r.at}`)}
+              <button type="button" class="row" onclick={() => onInspectReceipt(r)}>
+                <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
+                <span class="rcol">
+                  <span class="rtxt">{firstLine(r.answer || `Verified answer (${r.shards.map(prettyMemoryName).join(', ')})`, 74)}</span>
+                  {#if r.shards.length > 0}
+                    <span class="rfrom">from {r.shards.map(prettyMemoryName).join(', ')}</span>
+                  {/if}
+                </span>
+                <span class="rmeta">{r.at ? agoMs(r.at) : 'Receipt'}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if recentRepos.length > 0}
+          <div class="subbar">
+            <span>Active Memories <span class="subbar-hint">· Source notebooks</span></span>
+            <button type="button" class="subbar-link" onclick={() => onOpenMemoriesTab('memories')}>All Memories →</button>
+          </div>
+          <div class="rows">
+            {#each recentRepos.slice(0, 3) as repo (repo.repo)}
+              {@const rcpCnt = Math.max(repo.receiptCount ?? 0, localReceiptCountByShard.get(repo.repo) ?? 0)}
+              <button type="button" class="row" onclick={() => onOpenRepo(repo.repo, undefined, 'files')}>
+                <span class="rdot mem"></span>
+                <span class="rtxt">
+                  {prettyMemoryName(repo.repo)}
+                  <span class="mut">· {repo.commitCount} rev</span>
+                  {#if repo.anchorCount > 0}<span class="ok-txt"> · Anchored ✓</span>{/if}
+                  {#if rcpCnt > 0}<span class="amber-txt num"> · {rcpCnt} {rcpCnt === 1 ? 'receipt' : 'receipts'}</span>{/if}
+                </span>
+                <span class="rmeta">{repo.updatedAt ? agoUnix(repo.updatedAt) : ''}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
       {/if}
     </div>
 
@@ -801,7 +846,52 @@
   }
   .rdot.mem {
     background: var(--mut2);
+    border-radius: 2px;
   }
+  .subbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 1.1rem;
+    background: var(--bg);
+    border-bottom: 1px solid var(--line);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink2);
+  }
+  .subbar-hint {
+    font-weight: 400;
+    color: var(--mut2);
+  }
+  .subbar-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .subbar-link:hover {
+    color: var(--amber);
+  }
+  .rcol {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+  .rfrom {
+    font-size: 11.5px;
+    color: var(--amber);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ok-txt { color: var(--ok); }
+  .amber-txt { color: var(--amber); }
   .rtxt {
     flex: 1;
     min-width: 0;

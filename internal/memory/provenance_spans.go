@@ -544,6 +544,9 @@ func (s *Service) buildCitedSources(
 		if f, err := s.db.GetFragment(ref.Shard, ref.Seq); err == nil {
 			cs.Path = f.Path
 			cs.Label = friendlySourceLabel(ref.Shard, ref.Seq, f.Path)
+			if cs.Path == "" && ref.Seq > 0 {
+				cs.Path = fmt.Sprintf("facts/%04d.md", ref.Seq)
+			}
 			cs.HDP = f.HDP
 			cs.Leaf = f.Leaf
 			cs.CommitHash = shortCommitSHA(f.CommitHash)

@@ -25,6 +25,7 @@ type RepoSummary struct {
 	CommitCount    int                 `json:"commitCount"`
 	FileCount      int                 `json:"fileCount"`
 	FragmentCount  int                 `json:"fragmentCount"`
+	ReceiptCount   int                 `json:"receiptCount"`
 	AnchorCount    int                 `json:"anchorCount"`
 	SettledAnchors int                 `json:"settledAnchors"`
 	HeadAnchorTxID string              `json:"headAnchorTxid,omitempty"`
@@ -96,6 +97,7 @@ func (s *Service) GetRepoSummaryAuthorized(ctx context.Context, repo string, pri
 	commitCount, _ := s.db.CountMemCommits(repo)
 	latestCommits, _ := s.db.ListMemCommits(repo, "", 1)
 	fragCount, _ := s.db.CountShardFragments(repo)
+	rcpCount, _ := s.db.CountReceiptsForShard(repo)
 	anchors, _ := s.db.ListAnchorSummaries(repo)
 
 	branchNames := make([]string, 0, len(branches))
@@ -129,6 +131,7 @@ func (s *Service) GetRepoSummaryAuthorized(ctx context.Context, repo string, pri
 		GenesisShardID: genID,
 		CommitCount:    commitCount,
 		FragmentCount:  fragCount,
+		ReceiptCount:   rcpCount,
 		AnchorCount:    len(anchors),
 		HeadAnchorN:    -1,
 	}

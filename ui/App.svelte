@@ -49,8 +49,15 @@
   let incomingCapsule = $state<File | null>(null)
   let incomingFiles = $state<File[]>([])
   let dragDepth = $state(0)
-  let openRepoRequest = $state<{ repo: string; seq: number } | null>(null)
+  let openRepoRequest = $state<{
+    repo: string
+    path?: string
+    tab?: 'files' | 'history' | 'anchors' | 'receipts'
+    seq: number
+  } | null>(null)
   let openRepoSeq = 0
+  let memoriesTabRequest = $state<{ listTab: 'memories' | 'receipts'; seq: number } | null>(null)
+  let memoriesTabSeq = 0
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -152,10 +159,22 @@
     marketModeReq = { mode, domain, sats, seq: marketModeSeq }
   }
 
-  function openMemoryRepo(repoName: string) {
+  function openMemoryRepo(
+    repoName: string,
+    path?: string,
+    drawerTab?: 'files' | 'history' | 'anchors' | 'receipts'
+  ) {
+    drawer = null
     tab = 'memories'
     openRepoSeq += 1
-    openRepoRequest = { repo: repoName, seq: openRepoSeq }
+    openRepoRequest = { repo: repoName, path, tab: drawerTab, seq: openRepoSeq }
+  }
+
+  function openMemoriesTab(listTab: 'memories' | 'receipts') {
+    drawer = null
+    tab = 'memories'
+    memoriesTabSeq += 1
+    memoriesTabRequest = { listTab, seq: memoriesTabSeq }
   }
 
   function readHashToken() {
@@ -409,6 +428,7 @@
           {pulse}
           {dockedApps}
           onNavigate={selectTab}
+          onOpenMemoriesTab={openMemoriesTab}
           onRoleModeChange={setRoleMode}
           onOpenRepo={openMemoryRepo}
           onInspectMemory={(m: FeedFragment) => (drawer = { kind: 'memory', item: m })}
@@ -423,6 +443,7 @@
           {pulse}
           initialVerifyToken={hashVerifyToken}
           {openRepoRequest}
+          {memoriesTabRequest}
           {incomingFiles}
           {incomingCapsule}
           onClearVerifyToken={() => (hashVerifyToken = '')}
@@ -478,6 +499,7 @@
     {modalDetail}
     {toast}
     onCloseDrawer={() => (drawer = null)}
+    onOpenRepo={(repoName, path) => openMemoryRepo(repoName, path, 'files')}
     onClosePalette={() => (paletteOpen = false)}
     onResolveToken={(v) => {
       modalMode = 'none'

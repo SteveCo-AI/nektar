@@ -41,6 +41,22 @@ func (a *App) buildDashboardReceipts(
 	return sec
 }
 
+// buildShardReceipts returns dashboard-shaped receipt rows citing the given memory shard, newest first.
+func (a *App) buildShardReceipts(ctx context.Context, shard string, limit int) []map[string]any {
+	rcps, err := a.mem.DB().ListReceiptsForShard(shard, limit)
+	if err != nil || len(rcps) == 0 {
+		return []map[string]any{}
+	}
+	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
+	sec := dashboardReceiptsSection{
+		list: make([]map[string]any, 0, len(rcps)),
+	}
+	for idx, r := range rcps {
+		sec.list = append(sec.list, a.buildDashboardReceiptRow(ctx, idx, r, cutoff24h, &sec))
+	}
+	return sec.list
+}
+
 func (a *App) buildDashboardReceiptRow(
 	ctx context.Context,
 	idx int,

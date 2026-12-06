@@ -16,6 +16,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/memrepo"
+	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -239,4 +240,149 @@ func TestHTTPReposAuthIsolationAndSecurityRegressions(t *testing.T) {
 	}
 	_ = rem
 	_ = json.Valid(capRaw)
+}
+
+func TestHTTPReposPerMemoryReceiptsAndSourcePath(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer port.Close()
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r1, err := mem.Remember(ctx, memory.RememberInput{
+		Shard: "ops-demo",
+		Path:  "runbook/deploy.md",
+		Text:  "Deploy port is 18430 on testnet.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2, err := mem.Remember(ctx, memory.RememberInput{
+		Shard: "ops-demo",
+		Text:  "Fallback rollback window is 15 minutes.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.Remember(ctx, memory.RememberInput{
+		Shard: "other-demo",
+		Text:  "Unrelated note.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mem.AnchorShard(ctx, "ops-demo"); err != nil {
+		t.Fatalf("AnchorShard(ops-demo): %v", err)
+	}
+
+	ga, err := mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
+		Claims: []reasoning.Claim{
+			{
+				Text:   "Deploy port is 18430 on testnet.",
+				Cites:  []reasoning.FragmentRef{{Shard: "ops-demo", Seq: r1.Seq}},
+				Quotes: []reasoning.QuoteCite{{Quote: "Deploy port is 18430 on testnet.", Shard: "ops-demo", Seq: r1.Seq}},
+			},
+			{
+				Text:   "Fallback rollback window is 15 minutes.",
+				Cites:  []reasoning.FragmentRef{{Shard: "ops-demo", Seq: r2.Seq}},
+				Quotes: []reasoning.QuoteCite{{Quote: "Fallback rollback window is 15 minutes.", Shard: "ops-demo", Seq: r2.Seq}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("GroundedAnswer: %v", err)
+	}
+	if ga.Ungrounded || ga.ReceiptToken == "" {
+		t.Fatalf("expected grounded receipt, got ungrounded=%v reason=%q", ga.Ungrounded, ga.UngroundedReason)
+	}
+
+	mkt := market.NewEngine(mem, market.DefaultPolicy())
+	app, err := NewApp(mem, mkt, Config{
+		APIToken:      "agent-tok",
+		OperatorToken: "op-tok",
+		ToolProfile:   "operator",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(app.Handler())
+	defer ts.Close()
+
+	getJSON := func(path, tok string) map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+		req.Header.Set("Accept", "application/json")
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, resp.StatusCode, string(raw))
+		}
+		var out map[string]any
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		return out
+	}
+
+	// Operator gets full per-Memory receipt history and accurate receiptCount.
+	opsResp := getJSON("/v1/memories/ops-demo", "op-tok")
+	summary, _ := opsResp["summary"].(map[string]any)
+	if got := int(summary["receiptCount"].(float64)); got != 1 {
+		t.Fatalf("expected ops-demo receiptCount=1, got %d", got)
+	}
+	rcps, _ := opsResp["receipts"].([]any)
+	if len(rcps) != 1 {
+		t.Fatalf("expected 1 receipt for ops-demo, got %d", len(rcps))
+	}
+	rcp0, _ := rcps[0].(map[string]any)
+	if rcp0["token"] != ga.ReceiptToken {
+		t.Fatalf("expected receipt token %q, got %v", ga.ReceiptToken, rcp0["token"])
+	}
+
+	// Uncited Memory returns receiptCount=0 and empty receipts list.
+	otherResp := getJSON("/v1/memories/other-demo", "op-tok")
+	otherSummary, _ := otherResp["summary"].(map[string]any)
+	if got := int(otherSummary["receiptCount"].(float64)); got != 0 {
+		t.Fatalf("expected other-demo receiptCount=0, got %d", got)
+	}
+	if otherRcps, _ := otherResp["receipts"].([]any); len(otherRcps) != 0 {
+		t.Fatalf("expected 0 receipts for other-demo, got %d", len(otherRcps))
+	}
+
+	// Non-operator agent token does not receive cross-shard receipt prose on /v1/memories/{repo}.
+	agentResp := getJSON("/v1/memories/ops-demo", "agent-tok")
+	if agentRcps, _ := agentResp["receipts"].([]any); len(agentRcps) != 0 {
+		t.Fatalf("expected non-operator receipts to be redacted (len 0), got %d", len(agentRcps))
+	}
+
+	// /v1/verify returns both explicit and default repo file paths on CitedSource.
+	verResp := getJSON("/v1/verify/"+ga.ReceiptToken, "op-tok")
+	sources, _ := verResp["sources"].([]any)
+	if len(sources) != 2 {
+		t.Fatalf("expected 2 cited sources, got %d", len(sources))
+	}
+	s0, _ := sources[0].(map[string]any)
+	s1, _ := sources[1].(map[string]any)
+	if s0["path"] != "runbook/deploy.md" {
+		t.Fatalf("expected explicit source path runbook/deploy.md, got %v", s0["path"])
+	}
+	if s1["path"] != "facts/0002.md" {
+		t.Fatalf("expected default source path facts/0002.md, got %v", s1["path"])
+	}
 }

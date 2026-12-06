@@ -69,6 +69,11 @@ func (a *App) handleRepoInspect(w http.ResponseWriter, r *http.Request) {
 		commits, _ = a.mem.RepoLogAuthorized(r.Context(), repo, "", 50, cc.Principal)
 	}
 	_, tree, blobs, _ := a.mem.RepoTreeAuthorized(r.Context(), repo, branch, "", cc.Principal, cc.DisallowBorg)
+	receipts := []map[string]any{}
+	isOp := cc.Principal.ID == "" || cc.Principal.ID == "owner" || cc.Principal.Level >= 100
+	if isOp {
+		receipts = a.buildShardReceipts(r.Context(), repo, 50)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary":  sum,
 		"branches": sum.Branches,
@@ -76,6 +81,7 @@ func (a *App) handleRepoInspect(w http.ResponseWriter, r *http.Request) {
 		"commits":  commits,
 		"tree":     tree,
 		"blobs":    blobs,
+		"receipts": receipts,
 	})
 }
 

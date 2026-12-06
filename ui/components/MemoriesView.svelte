@@ -11,7 +11,7 @@
   import { operatorJSON, postJSON } from '../lib/api'
   import { agoUnix, bytesToBase64, decodeInline, firstLine, fmtBytes, fmtSats, prettyMemoryName, shortSha } from '../lib/format'
   import ReceiptXRay from './ReceiptXRay.svelte'
-  import MemoryDrawer from './MemoryDrawer.svelte'
+  import MemoryDrawer, { type MemoryDrawerTab } from './MemoryDrawer.svelte'
 
   interface IngestPreviewFile {
     path: string
@@ -38,7 +38,8 @@
     s: State
     pulse: PulseSignal | null
     initialVerifyToken?: string
-    openRepoRequest?: { repo: string; seq: number } | null
+    openRepoRequest?: { repo: string; path?: string; tab?: MemoryDrawerTab; seq: number } | null
+    memoriesTabRequest?: { listTab: 'memories' | 'receipts'; seq: number } | null
     incomingFiles?: File[]
     incomingCapsule?: File | null
     onClearVerifyToken: () => void
@@ -56,6 +57,7 @@
     pulse,
     initialVerifyToken = '',
     openRepoRequest = null,
+    memoriesTabRequest = null,
     incomingFiles = [],
     incomingCapsule = null,
     onClearVerifyToken,
@@ -72,6 +74,25 @@
   let inlineTool = $state<'none' | 'import' | 'capsule'>('none')
   let listTab = $state<'memories' | 'receipts'>('memories')
   let filterText = $state('')
+  let hideConceptStrip = $state(false)
+
+  try {
+    hideConceptStrip = localStorage.getItem('nektar-hide-concept-strip') === '1'
+  } catch {}
+
+  function dismissConceptStrip() {
+    hideConceptStrip = true
+    try {
+      localStorage.setItem('nektar-hide-concept-strip', '1')
+    } catch {}
+  }
+
+  function restoreConceptStrip() {
+    hideConceptStrip = false
+    try {
+      localStorage.removeItem('nektar-hide-concept-strip')
+    } catch {}
+  }
 
   // Ask / Save / Verify state
   let askQuery = $state('')
@@ -108,12 +129,30 @@
 
   // Memory drawer state
   let inspectRepo = $state<string | null>(null)
+  let inspectPath = $state<string | null>(null)
+  let inspectTab = $state<MemoryDrawerTab>('files')
+  let inspectSeq = $state(0)
   let lastOpenRepoSeq = 0
+  let lastMemoriesTabSeq = 0
+
+  function openMemoryTarget(repo: string, path: string | null = null, tab: MemoryDrawerTab = 'files') {
+    inspectRepo = repo
+    inspectPath = path
+    inspectTab = tab
+    inspectSeq += 1
+  }
 
   $effect(() => {
     if (openRepoRequest && openRepoRequest.seq !== lastOpenRepoSeq) {
       lastOpenRepoSeq = openRepoRequest.seq
-      inspectRepo = openRepoRequest.repo
+      openMemoryTarget(openRepoRequest.repo, openRepoRequest.path ?? null, openRepoRequest.tab ?? 'files')
+    }
+  })
+
+  $effect(() => {
+    if (memoriesTabRequest && memoriesTabRequest.seq !== lastMemoriesTabSeq) {
+      lastMemoriesTabSeq = memoriesTabRequest.seq
+      listTab = memoriesTabRequest.listTab
     }
   })
 
@@ -151,6 +190,7 @@
     name: string
     preview: string
     count: number
+    receiptCount: number
     anchored: boolean
     updatedAt: number
     priceSats?: number
@@ -164,6 +204,12 @@
     for (const m of s.market ?? []) {
       if (m.active && (m.priceSats ?? 0) > 0) priceByShard.set(m.shard, m.priceSats ?? 0)
     }
+    const localReceiptCount = new Map<string, number>()
+    for (const r of s.receipts?.list ?? []) {
+      for (const sh of new Set(r.shards)) {
+        localReceiptCount.set(sh, (localReceiptCount.get(sh) ?? 0) + 1)
+      }
+    }
 
     function isInternalCommitMsg(msg: string): boolean {
       const m = msg.trim().toLowerCase()
@@ -176,6 +222,7 @@
         name: prettyMemoryName(r.repo),
         preview: firstLine(r.latestMessage || '', 130),
         count: Math.max(r.fragmentCount || 0, r.fileCount || 0, r.commitCount || 0),
+        receiptCount: Math.max(r.receiptCount || 0, localReceiptCount.get(r.repo) || 0),
         anchored: (r.anchorCount || 0) > 0,
         updatedAt: r.updatedAt || 0,
         priceSats: priceByShard.get(r.repo),
@@ -192,6 +239,7 @@
           name: prettyMemoryName(f.shard),
           preview: fragPreview,
           count: 1,
+          receiptCount: localReceiptCount.get(f.shard) || 0,
           anchored: Boolean(f.anchorTxid || f.settled),
           updatedAt: f.createdAt || 0,
           priceSats: priceByShard.get(f.shard),
@@ -469,14 +517,14 @@
       capFile = null
       capResult = null
       await onRefresh()
-      inspectRepo = clean
+      openMemoryTarget(clean, null, 'files')
     } finally {
       capBusy = false
     }
   }
 
-  function openMemoryItem(m: MemoryItem) {
-    if (m.hasRepo) inspectRepo = m.id
+  function openMemoryItem(m: MemoryItem, tab: MemoryDrawerTab = 'files') {
+    if (m.hasRepo) openMemoryTarget(m.id, null, tab)
     else if (m.latestFrag) onInspectMemory(m.latestFrag)
   }
 </script>
@@ -501,9 +549,14 @@
   <header class="head">
     <div>
       <h1>Memories</h1>
-      <p class="sub">Git-versioned local knowledge shared across all connected AI tools. Drop files or .nkt capsules anywhere to import inline.</p>
+      <p class="sub">Your saved knowledge notebooks shared across AI tools. Seal revisions with BSV Anchors and get signed Receipts whenever AI answers cite them.</p>
     </div>
     <div class="head-acts">
+      {#if hideConceptStrip}
+        <button type="button" class="btn-sec" onclick={restoreConceptStrip} title="Show how Memories, Anchors, and Receipts connect">
+          How it works
+        </button>
+      {/if}
       <button type="button" class="btn-sec" class:on={inlineTool === 'import'} onclick={() => (inlineTool = inlineTool === 'import' ? 'none' : 'import')}>
         Import files / repo
       </button>
@@ -512,6 +565,28 @@
       </button>
     </div>
   </header>
+
+  {#if !hideConceptStrip}
+    <section class="concept-strip" aria-label="How Memories, BSV Anchors, and Receipts work together">
+      <div class="cs-flow">
+        <div class="cs-step">
+          <span class="cs-badge mem">1. Memory</span>
+          <span class="cs-txt">Your saved facts &amp; files</span>
+        </div>
+        <span class="cs-arrow" aria-hidden="true">→</span>
+        <div class="cs-step">
+          <span class="cs-badge anc">2. BSV Anchor</span>
+          <span class="cs-txt">Tamper-proof timestamp</span>
+        </div>
+        <span class="cs-arrow" aria-hidden="true">→</span>
+        <div class="cs-step">
+          <span class="cs-badge rcp">3. Receipt</span>
+          <span class="cs-txt">Signed proof an AI quoted your Memory</span>
+        </div>
+      </div>
+      <button type="button" class="cs-close" onclick={dismissConceptStrip} aria-label="Dismiss guide">✕</button>
+    </section>
+  {/if}
 
   <!-- Inline Import Panel (Zero Modal Bloat) -->
   {#if inlineTool === 'import'}
@@ -574,7 +649,7 @@
           <div class="wlist">
             {#each watchedRepos as wr (wr.rootPath)}
               <div class="witem">
-                <button type="button" class="wjump" onclick={() => (inspectRepo = wr.shard)}>
+                <button type="button" class="wjump" onclick={() => openMemoryTarget(wr.shard, null, 'files')}>
                   <code class="mono">{wr.shard}</code>
                   <span class="mut sm-txt">{wr.rootPath} · {shortSha(wr.headCommit)}</span>
                 </button>
@@ -743,11 +818,17 @@
     {#if barError}<p class="bar-err">{barError}</p>{/if}
 
     {#if verifyResult}
-      <ReceiptXRay data={verifyResult.data} token={verifyResult.token} verifyUrl={verifyResult.url} {onToast} />
+      <ReceiptXRay
+        data={verifyResult.data}
+        token={verifyResult.token}
+        verifyUrl={verifyResult.url}
+        onOpenSource={(shard, path) => openMemoryTarget(shard, path ?? null, 'files')}
+        {onToast}
+      />
     {/if}
   </section>
 
-  <!-- Memories / Receipts List -->
+  <!-- Memories / All Receipts List -->
   <section class="list-sec">
     <div class="list-head">
       <div class="tabs" role="tablist">
@@ -755,7 +836,7 @@
           Memories <span class="cnt num">{memories.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={listTab === 'receipts'} class:on={listTab === 'receipts'} onclick={() => (listTab = 'receipts')}>
-          Receipts <span class="cnt num">{receipts.length}</span>
+          All Receipts <span class="cnt num">{receipts.length}</span>
         </button>
       </div>
       <input
@@ -765,6 +846,13 @@
         placeholder={listTab === 'memories' ? 'Filter memories…' : 'Filter receipts…'}
       />
     </div>
+    <p class="list-sub">
+      {#if listTab === 'memories'}
+        Your saved source notebooks — open any Memory to browse its files, BSV Anchors, and AI Receipts that cited it.
+      {:else}
+        Signed citation slips proving AI answers quoted your Memories (<code>nektarr1.*</code>). Click any source pill to jump straight to that Memory.
+      {/if}
+    </p>
 
     {#if listTab === 'memories'}
       {#if memories.length === 0}
@@ -776,13 +864,17 @@
         <div class="rows">
           {#each memories as m (m.id)}
             <div class="row-item">
-              <button type="button" class="row-main" onclick={() => openMemoryItem(m)}>
+              <button type="button" class="row-main" onclick={() => openMemoryItem(m, 'files')}>
                 <div class="row-top">
                   <span class="row-title">{m.name}</span>
                   <span class="row-meta">
                     <span class="num">{m.count} {m.count === 1 ? 'entry' : 'entries'}</span>
                     <span>·</span>
-                    <span class:ok={m.anchored}>{m.anchored ? 'Anchored ✓' : 'Local'}</span>
+                    <span class:ok={m.anchored}>{m.anchored ? 'BSV Anchored ✓' : 'Local'}</span>
+                    {#if m.receiptCount > 0}
+                      <span>·</span>
+                      <span class="amber num">{m.receiptCount} {m.receiptCount === 1 ? 'receipt' : 'receipts'}</span>
+                    {/if}
                     {#if m.priceSats}
                       <span>·</span>
                       <span class="amber num">{fmtSats(m.priceSats)} sats</span>
@@ -798,6 +890,11 @@
                 {/if}
               </button>
               <div class="row-acts">
+                {#if m.hasRepo && m.receiptCount > 0}
+                  <button type="button" class="row-btn rcp-btn" onclick={() => openMemoryItem(m, 'receipts')}>
+                    Receipts ({m.receiptCount})
+                  </button>
+                {/if}
                 <button type="button" class="row-btn" onclick={() => onSellMemory(m.id)}>Sell</button>
                 {#if m.latestFrag && !m.hasRepo}
                   <button type="button" class="row-btn danger" onclick={() => onForgetMemory(m.latestFrag!.shard, m.latestFrag!.seq)}>Forget</button>
@@ -811,26 +908,40 @@
       {#if receipts.length === 0}
         <div class="empty">
           <p>No Receipts issued yet.</p>
-          <span>Ask a question above or ask any connected AI app to recall a Memory.</span>
+          <span>Ask a question above or ask any connected AI app to recall a Memory — Nektar will issue a signed citation slip tied to its source Memory.</span>
         </div>
       {:else}
         <div class="rows">
           {#each receipts as r (r.url || `${r.seq}-${r.at}`)}
-            <button type="button" class="row-item clickable" onclick={() => onInspectReceipt(r)}>
-              <div class="row-main">
-                <div class="row-top">
-                  <span class="row-title">
-                    <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
-                    {firstLine(r.answer || `Verified answer (${r.shards.map(prettyMemoryName).join(', ')})`, 110)}
-                  </span>
-                  <span class="row-meta">
-                    {#if r.sats && r.sats > 0}<span class="ok num">+{fmtSats(r.sats)} sats</span> · {/if}
-                    <span>{r.anchored ? 'Anchored ✓' : 'Recorded'}</span>
-                    {#if r.at}<span>· {agoUnix(Math.floor(r.at / 1000))}</span>{/if}
-                  </span>
-                </div>
+            {@const isBoxRcp = (r.token ?? '').startsWith('nektarx1.')}
+            <div class="row-item rcp-row">
+              <div class="rcp-col">
+                <button type="button" class="row-main" onclick={() => onInspectReceipt(r)}>
+                  <div class="row-top">
+                    <span class="row-title">
+                      <span class="rdot" class:ok={r.verdict === 'green' || r.anchored} class:bad={r.verdict === 'red'}></span>
+                      <span class="kind-pill" class:box={isBoxRcp}>{isBoxRcp ? 'Box Receipt' : 'Memory Receipt'}</span>
+                      <span class="rcp-ans">{firstLine(r.answer || `Verified answer (${r.shards.map(prettyMemoryName).join(', ')})`, 105)}</span>
+                    </span>
+                    <span class="row-meta">
+                      {#if r.sats && r.sats > 0}<span class="ok num">+{fmtSats(r.sats)} sats</span> · {/if}
+                      <span class:ok={r.verdict === 'green' || r.anchored}>{r.anchored ? 'Anchored ✓' : 'Local'}</span>
+                      {#if r.at}<span>· {agoUnix(Math.floor(r.at / 1000))}</span>{/if}
+                    </span>
+                  </div>
+                </button>
+                {#if r.shards.length > 0}
+                  <div class="src-pills">
+                    <span class="from-lbl">from</span>
+                    {#each r.shards as sh}
+                      <button type="button" class="src-pill" onclick={() => openMemoryTarget(sh, null, 'files')}>
+                        {prettyMemoryName(sh)} →
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
               </div>
-            </button>
+            </div>
           {/each}
         </div>
       {/if}
@@ -840,12 +951,21 @@
 
 <MemoryDrawer
   repo={inspectRepo}
+  initialPath={inspectPath}
+  initialTab={inspectTab}
+  openSeq={inspectSeq}
+  fallbackReceipts={s.receipts?.list ?? []}
   {pulse}
-  onClose={() => (inspectRepo = null)}
+  onClose={() => {
+    inspectRepo = null
+    inspectPath = null
+  }}
   onSell={(r) => {
     inspectRepo = null
+    inspectPath = null
     onSellMemory(r)
   }}
+  onOpenSource={(shard, path) => openMemoryTarget(shard, path ?? null, 'files')}
   {onToast}
   {onRefresh}
 />
@@ -1137,7 +1257,6 @@
     transition: background-color 140ms var(--ease);
   }
   .row-item:hover { background: var(--surf); }
-  .row-item.clickable { cursor: pointer; }
   .row-main {
     flex: 1;
     min-width: 0;
@@ -1166,7 +1285,119 @@
     cursor: pointer;
   }
   .row-btn:hover { border-color: var(--amber); color: var(--ink); }
+  .row-btn.rcp-btn { border-color: var(--amber-line); color: var(--amber); }
+  .row-btn.rcp-btn:hover { background: var(--amber-soft); }
   .row-btn.danger:hover { border-color: var(--bad); color: var(--bad); }
+  .concept-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.6rem 0.9rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .cs-flow {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+  }
+  .cs-step {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.42rem;
+  }
+  .cs-badge {
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 0.14rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid var(--line2);
+    color: var(--ink);
+    background: var(--bg);
+  }
+  .cs-badge.anc { border-color: rgba(74, 222, 128, 0.35); color: var(--ok); }
+  .cs-badge.rcp { border-color: var(--amber-line); color: var(--amber); }
+  .cs-txt { color: var(--mut); }
+  .cs-arrow { color: var(--mut2); font-size: 12px; }
+  .cs-close {
+    background: none;
+    border: 0;
+    color: var(--mut2);
+    font-size: 13px;
+    cursor: pointer;
+    padding: 0.15rem 0.3rem;
+    flex-shrink: 0;
+  }
+  .cs-close:hover { color: var(--ink); }
+  .list-sub {
+    margin: -0.25rem 0 0;
+    font-size: 12.5px;
+    color: var(--mut);
+    line-height: 1.45;
+  }
+  .list-sub code {
+    font-family: 'JetBrains Mono', ui-monospace, monospace;
+    font-size: 11.5px;
+    color: var(--ink2);
+  }
+  .rcp-row { align-items: stretch; }
+  .rcp-col {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+  }
+  .rcp-ans {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kind-pill {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 0.1rem 0.44rem;
+    border-radius: 999px;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+  .kind-pill.box {
+    background: rgba(96, 165, 250, 0.12);
+    border-color: rgba(96, 165, 250, 0.32);
+    color: #93c5fd;
+  }
+  .src-pills {
+    display: flex;
+    align-items: center;
+    gap: 0.38rem;
+    flex-wrap: wrap;
+    padding-left: 0.9rem;
+  }
+  .from-lbl {
+    font-size: 11.5px;
+    color: var(--mut2);
+  }
+  .src-pill {
+    background: var(--bg);
+    border: 1px solid var(--line2);
+    border-radius: 999px;
+    padding: 0.12rem 0.55rem;
+    color: var(--ink2);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .src-pill:hover {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
   .rdot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); display: inline-block; flex-shrink: 0; }
   .rdot.ok { background: var(--ok); }
   .rdot.bad { background: var(--bad); }

@@ -124,6 +124,7 @@ type RepoSummary = {
   commitCount: number
   fileCount: number
   fragmentCount: number
+  receiptCount?: number
   anchorCount: number
   settledAnchors: number
   headAnchorTxid?: string
@@ -811,12 +812,17 @@ export type CitedSource = {
   index: number
   shard: string
   seq: number
+  label?: string
+  path?: string
   snippet?: string
+  matchedText?: string
   matchedQuote?: string
   settled?: boolean
   anchorTxid?: string
+  author?: string
   authorHandle?: string
   authorPub?: string
+  authorVerified?: boolean
   modelId?: string
   createdAt?: number
 }

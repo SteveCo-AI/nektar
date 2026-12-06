@@ -41,6 +41,44 @@ func (d *DB) CountReceipts() (int64, error) {
 	return n, err
 }
 
+// ListReceiptsForShard returns committed receipts that cite the given shard/memory, newest first.
+func (d *DB) ListReceiptsForShard(shard string, limit int) ([]ReceiptRecord, error) {
+	rdb, release := d.rdb()
+	defer release()
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := rdb.QueryContext(context.Background(), `
+		SELECT DISTINCT r.receipt_hash, r.shard_seq, r.body_json, r.anchor_txid, r.created_at
+		FROM receipts r
+		JOIN citations c ON c.receipt_hash = r.receipt_hash
+		WHERE c.shard = ?
+		ORDER BY r.created_at DESC, r.shard_seq DESC
+		LIMIT ?`, shard, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ReceiptRecord
+	for rows.Next() {
+		var r ReceiptRecord
+		if err := rows.Scan(&r.ReceiptHash, &r.ShardSeq, &r.BodyJSON, &r.AnchorTxID, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// CountReceiptsForShard returns the distinct count of receipts citing the given shard/memory.
+func (d *DB) CountReceiptsForShard(shard string) (int, error) {
+	rdb, release := d.rdb()
+	defer release()
+	var n int
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(DISTINCT receipt_hash) FROM citations WHERE shard = ?`, shard).Scan(&n)
+	return n, err
+}
+
 // CountFragments returns total fragments and settled-anchored (mined BUMP) fragments across non-system shards.
 func (d *DB) CountFragments() (total int, anchored int, err error) {
 	rdb, release := d.rdb()

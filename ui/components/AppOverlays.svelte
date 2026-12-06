@@ -16,6 +16,7 @@
     modalDetail: string
     toast: { msg: string; isErr: boolean } | null
     onCloseDrawer: () => void
+    onOpenRepo: (repo: string, path?: string) => void
     onClosePalette: () => void
     onResolveToken: (v: string | null) => void
     onResolveConfirm: (ok: boolean) => void
@@ -33,6 +34,7 @@
     modalDetail,
     toast,
     onCloseDrawer,
+    onOpenRepo,
     onClosePalette,
     onResolveToken,
     onResolveConfirm,
@@ -48,7 +50,7 @@
   </div>
 {/if}
 
-<DetailDrawer target={drawer} {pulse} {onToast} onClose={onCloseDrawer} />
+<DetailDrawer target={drawer} {pulse} {onOpenRepo} {onToast} onClose={onCloseDrawer} />
 <CommandPalette open={paletteOpen} {commands} onClose={onClosePalette} />
 <OperatorModal
   mode={modalMode}

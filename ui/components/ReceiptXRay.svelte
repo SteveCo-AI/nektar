@@ -7,10 +7,11 @@
     token?: string
     verifyUrl?: string
     compact?: boolean
+    onOpenSource?: (shard: string, path?: string) => void
     onToast?: (msg: string, isErr?: boolean) => void
   }
 
-  let { data, token = '', verifyUrl = '', compact = false, onToast }: Props = $props()
+  let { data, token = '', verifyUrl = '', compact = false, onOpenSource, onToast }: Props = $props()
 
   let xray = $state(false)
   let activeCite = $state<number | null>(null)
@@ -29,13 +30,13 @@
   const verdictLabel = $derived(
     isBox
       ? data.verdict === 'green'
-        ? 'Verified Box Receipt'
-        : 'Box Verification Failed'
+        ? 'Box Receipt · Verified'
+        : 'Box Receipt · Failed'
       : data.verdict === 'green'
-        ? 'Verified · Anchored'
+        ? 'Memory Receipt · Anchored ✓'
         : data.verdict === 'amber'
-          ? 'Verified · Local'
-          : 'Unverified'
+          ? 'Memory Receipt · Local'
+          : 'Memory Receipt · Unverified'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
@@ -126,26 +127,52 @@
   {/if}
 
   {#if sources.length > 0}
-    <div class="sources">
-      {#each sources as src}
-        <div
-          class="src-row"
-          class:glow={activeCite === src.index}
-          onmouseenter={() => (activeCite = src.index)}
-          onmouseleave={() => (activeCite = null)}
-          role="listitem"
-        >
-          <div class="src-top">
-            <span class="src-mem">{prettyMemoryName(src.shard)}</span>
-            <span class="src-meta">
-              {#if src.authorHandle}{src.authorHandle} · {/if}
-              {src.settled ? 'Anchored ✓' : 'Recorded locally'}
-            </span>
-          </div>
-          {#if src.snippet}
-            <p class="src-snip">{src.snippet}</p>
+    {#snippet sourceBody(src: CitedSource)}
+      <div class="src-top">
+        <span class="src-left">
+          <span class="src-mem">{prettyMemoryName(src.shard)}</span>
+          {#if src.path}
+            <span class="src-path mono">{src.path}</span>
           {/if}
-        </div>
+        </span>
+        <span class="src-meta">
+          {#if src.author || src.authorHandle}{src.author || src.authorHandle} · {/if}
+          {src.settled ? 'BSV Anchored ✓' : 'Local Memory'}
+          {#if onOpenSource}<span class="src-open">Open →</span>{/if}
+        </span>
+      </div>
+      {#if src.snippet}
+        <p class="src-snip">{src.snippet}</p>
+      {/if}
+    {/snippet}
+
+    <div class="sources" role="list">
+      <div class="src-head">
+        Cited from {sources.length === 1 ? 'Memory' : `${sources.length} Memories`}
+      </div>
+      {#each sources as src (src.index)}
+        {#if onOpenSource}
+          <button
+            type="button"
+            class="src-row clickable"
+            class:glow={activeCite === src.index}
+            onmouseenter={() => (activeCite = src.index)}
+            onmouseleave={() => (activeCite = null)}
+            onclick={() => onOpenSource?.(src.shard, src.path)}
+          >
+            {@render sourceBody(src)}
+          </button>
+        {:else}
+          <div
+            class="src-row"
+            class:glow={activeCite === src.index}
+            onmouseenter={() => (activeCite = src.index)}
+            onmouseleave={() => (activeCite = null)}
+            role="listitem"
+          >
+            {@render sourceBody(src)}
+          </div>
+        {/if}
       {/each}
     </div>
   {/if}
@@ -321,15 +348,34 @@
   .sources {
     display: flex;
     flex-direction: column;
+    gap: 0.2rem;
     border-top: 1px solid var(--line);
     padding-top: 0.55rem;
   }
+  .src-head {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--mut2);
+    padding: 0 0.65rem 0.2rem;
+  }
   .src-row {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
     padding: 0.55rem 0.65rem;
     border-left: 2px solid transparent;
     border-radius: 0 6px 6px 0;
+    color: inherit;
+    font: inherit;
     transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
   }
+  .src-row.clickable {
+    cursor: pointer;
+  }
+  .src-row.clickable:hover,
   .src-row.glow {
     border-left-color: var(--amber);
     background: var(--amber-soft);
@@ -339,15 +385,39 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
+    flex-wrap: wrap;
     font-size: var(--text-sm);
+  }
+  .src-left {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    min-width: 0;
+    flex-wrap: wrap;
   }
   .src-mem {
     font-weight: 600;
     color: var(--ink);
   }
+  .src-path {
+    font-size: 11.5px;
+    color: var(--mut);
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 0.05rem 0.35rem;
+  }
   .src-meta {
     color: var(--mut);
     font-size: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .src-open {
+    color: var(--amber);
+    font-weight: 600;
+    margin-left: 0.15rem;
   }
   .src-snip {
     margin: 0.25rem 0 0;

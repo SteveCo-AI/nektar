@@ -7,11 +7,12 @@
   interface Props {
     target: DrawerTarget
     pulse?: PulseSignal | null
+    onOpenRepo?: (repo: string, path?: string) => void
     onToast: (msg: string, isErr?: boolean) => void
     onClose: () => void
   }
 
-  let { target, pulse = null, onToast, onClose }: Props = $props()
+  let { target, pulse = null, onOpenRepo, onToast, onClose }: Props = $props()
 
   let proofData = $state<Record<string, unknown> | null>(null)
   let verifyData = $state<VerifyReceiptPayload | null>(null)
@@ -61,17 +62,28 @@
   <div class="backdrop" role="presentation" onclick={onClose}></div>
   <aside class="drawer" aria-label="Details">
     <header class="dhead">
-      <h2>
-        {#if target.kind === 'memory'}
-          {prettyMemoryName(target.item.shard)}
-        {:else if target.kind === 'receipt'}
-          Receipt
-        {:else if target.kind === 'deal'}
-          Deal
-        {:else}
-          {target.item.handle || 'Network peer'}
+      <div class="dtitle-wrap">
+        <h2>
+          {#if target.kind === 'memory'}
+            {prettyMemoryName(target.item.shard)}
+          {:else if target.kind === 'receipt'}
+            {(target.item.token ?? '').startsWith('nektarx1.') || verifyData?.kind === 'box' ? 'Box Receipt' : 'Memory Receipt'}
+          {:else if target.kind === 'deal'}
+            Deal
+          {:else}
+            {target.item.handle || 'Network peer'}
+          {/if}
+        </h2>
+        {#if target.kind === 'receipt'}
+          <span class="dsub">
+            {(target.item.token ?? '').startsWith('nektarx1.') || verifyData?.kind === 'box'
+              ? 'Signed WASM Box execution proof'
+              : 'Signed proof an AI answer quoted your Memories'}
+          </span>
+        {:else if target.kind === 'memory'}
+          <span class="dsub">Saved Memory entry</span>
         {/if}
-      </h2>
+      </div>
       <button type="button" class="close-btn" onclick={onClose} aria-label="Close">✕</button>
     </header>
 
@@ -80,9 +92,26 @@
         {#if loading}
           <p class="mut">Verifying receipt…</p>
         {:else if verifyData}
-          <ReceiptXRay data={verifyData} token={target.item.token ?? ''} verifyUrl={target.item.url ?? ''} compact {onToast} />
+          <ReceiptXRay
+            data={verifyData}
+            token={target.item.token ?? ''}
+            verifyUrl={target.item.url ?? ''}
+            compact
+            onOpenSource={onOpenRepo ? (shard, path) => onOpenRepo(shard, path) : undefined}
+            {onToast}
+          />
         {:else}
           <p class="body-txt">{target.item.answer || 'Receipt details unavailable.'}</p>
+          {#if target.item.shards.length > 0 && onOpenRepo}
+            <div class="cite-pills">
+              <span class="mut">From</span>
+              {#each target.item.shards as sh}
+                <button type="button" class="pill-btn" onclick={() => onOpenRepo(sh)}>
+                  {prettyMemoryName(sh)} →
+                </button>
+              {/each}
+            </div>
+          {/if}
           {#if target.item.url}
             <button type="button" class="btn-sec" onclick={() => void copy(target.item.url, 'Verify URL')}>Copy verify link</button>
           {/if}
@@ -173,12 +202,38 @@
   }
   .dhead {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
+    gap: 0.75rem;
     padding: 1rem 1.25rem;
     border-bottom: 1px solid var(--line);
   }
+  .dtitle-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-width: 0;
+  }
   h2 { margin: 0; font-size: 16px; font-weight: 700; }
+  .dsub { font-size: 12px; color: var(--mut); }
+  .cite-pills {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    font-size: var(--text-sm);
+  }
+  .pill-btn {
+    background: var(--surf);
+    border: 1px solid var(--line2);
+    border-radius: 999px;
+    padding: 0.18rem 0.6rem;
+    color: var(--amber);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .pill-btn:hover { border-color: var(--amber); }
   .close-btn {
     background: none;
     border: 0;

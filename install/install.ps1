@@ -1,9 +1,11 @@
 ﻿# nektar v0.1 zero-Docker native Windows installer:
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND
-#   irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex
+#   irm https://nektar.run/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
+#   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -NoUp
 param(
   [switch]$Up,
+  [switch]$NoUp,
+  [switch]$BinaryOnly,
   [switch]$Embed,
   [switch]$Mainnet,
   [string]$Confirm = '',
@@ -86,8 +88,9 @@ if (-not $userPath -or ($userPath -split ';' | Where-Object { $_ -ieq $InstallDi
 }
 
 $exe = Join-Path $InstallDir 'nektar.exe'
+$shouldUp = (-not $NoUp) -and (-not $BinaryOnly) -and ((-not $Dock) -or $Up)
 
-if ($Up) {
+if ($shouldUp) {
   $upArgs = @('up')
   if ($Mainnet) {
     $conf = if ($Confirm) { $Confirm } else { $env:NEKTAR_MAINNET_CONFIRM }
@@ -112,12 +115,7 @@ if ($Up) {
 } elseif ($Dock) {
   & $exe dock auto
 } else {
-  Write-Output "`nNext (zero Docker, zero sidecars):"
-  Write-Output "  nektar init            # < 3s zero-daemon onboarding + auto-dock AI apps + offline receipt check"
-  Write-Output "  nektar up              # start background Testnet daemon (:18430) + auto-dock AI apps"
-  Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet (:18420, isolated ~/.nektar/main)"
-  Write-Output "  nektar embed setup     # enable local private-safe multilingual bge-m3 semantic recall (via Ollama)"
-  Write-Output "  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub"
-  Write-Output "  nektar open            # open Dashboard (1-click recall, capsules, wallet & Hubs)"
-  Write-Output "  nektar doctor          # check wallet, obligations, policies, Hubs & cohort health`n"
+  Write-Output "`nNext:"
+  Write-Output "  nektar up                                  # start Testnet daemon (:18430), auto-dock AI apps & open Dashboard"
+  Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND # start BSV Mainnet daemon (:18420, isolated ~/.nektar/main)`n"
 }

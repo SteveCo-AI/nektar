@@ -14,8 +14,8 @@ Versioned **Memories**, tradable **Capsules**, pay-per-call WebAssembly **Boxes*
 ## 1. Zero-Config Onboarding & Docking (25 Seconds, Zero Sidecars)
 
 - **Agent-driven setup (Claude Code, Hermes Agent, Codex CLI, Antigravity, Open WebUI, Postman, Roo Code):**
-  1. Install single binary (`install/install.sh` on macOS/Linux or `install/install.ps1` on Windows).
-  2. Run `nektar init` (`< 3s` zero-daemon onboarding + auto-dock + offline receipt check) or `nektar up --no-open --json` (starts detached Testnet daemon on `127.0.0.1:18430` in `~/.nektar/test`, auto-claims Testnet sats, auto-arms bounded buyer+seller trading policy, auto-docks installed AI apps, and verifies a live `nektarr1.*` receipt).
+  1. Install & start in 1 line (`curl -fsSL https://nektar.run/install.sh | sh` on macOS/Linux or `irm https://nektar.run/install.ps1 | iex` on Windows; pass `--no-up` / `-NoUp` for binary only).
+  2. Or run `nektar init` (`< 3s` zero-daemon onboarding + auto-dock + offline receipt check) or `nektar up --no-open --json` (starts detached Testnet daemon on `127.0.0.1:18430` in `~/.nektar/test`, auto-arms bounded buyer+seller trading policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt at 0 sats, and prints the deposit address + QR for optional on-chain funding).
   3. **Mainnet 1-liner:** `nektar up --mainnet --confirm I_UNDERSTAND` (isolated `~/.nektar/main` on deterministic port `127.0.0.1:18420`, auto-arms zero-risk seller policy immediately, unlocks bounded buying once funded via QR or BSV Desktop on `127.0.0.1:3321`). Toggle profiles anytime via `nektar switch-network test` or `nektar switch-network main --confirm I_UNDERSTAND`.
   4. **OpenAI SDK / Responses / True-Streaming SSE L0 Proxy:** `nektar dock openai` writes `~/.nektar/openai.env` (`OPENAI_BASE_URL=http://127.0.0.1:18430/v1/proxy/openai/v1`) + `~/.nektar/openai-mcp.json`.
   5. **SEP-1865 Interactive MCP Apps (`text/html;profile=mcp-app`):** Exposes `ui://nektar/provenance-inspector`, `ui://nektar/wallet-switchboard`, and `ui://nektar/market-explorer` inline inside MCP-capable hosts.

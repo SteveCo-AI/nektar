@@ -239,10 +239,10 @@ func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
 
 // cmdUp is the flagship 1-command zero-config onboarding path (`nektar up`):
 //  1. Starts (or attaches to) the detached background pure-Go Nektar daemon
-//  2. Auto-funds Testnet faucet (on 0 sats) and auto-arms safe bounded trading policy
+//  2. Auto-arms safe bounded trading policy
 //  3. Auto-docks all detected AI apps (Claude, Codex, Hermes, OpenClaw, Antigravity, Cursor, VS Code…)
-//  4. Runs a live remember/recall/groundedAnswer/verifyReceipt probe (Magic Moment #1)
-//  5. Prints Mainnet funding QR if needed and opens the paired Dashboard
+//  4. Runs a live remember/recall/groundedAnswer/verifyReceipt probe (Magic Moment #1 — works free at 0 sats)
+//  5. Prints optional funding address & QR when balance is 0 and opens the paired Dashboard
 func cmdUp(args []string) error {
 	t0 := time.Now()
 	cfg := parseUpFlags(args)
@@ -467,18 +467,18 @@ func printUpSummaryCard(v upSummaryView) {
 	if (v.info.Network == "main" || v.info.Network == "testnet") && v.activeWalletMode != "client" && v.balanceSats == 0 && v.fundAddr != "" {
 		if qr, qErr := core.RenderTerminalQR("bitcoin:" + v.fundAddr); qErr == nil {
 			if v.info.Network == "main" {
-				fmt.Printf("\nSend BSV Mainnet funds to %s (recommended starter: 5,000–10,000 sats):\n", v.fundAddr)
+				fmt.Printf("\nOptional funding (local Memories, AI recall & Receipts already work free at 0 sats):\nSend BSV Mainnet funds to %s (5,000–10,000 sats is a few cents) to anchor on-chain or buy Capsules:\n", v.fundAddr)
 			} else {
-				fmt.Printf("\nSend BSV Testnet funds to %s to fund anchoring & trades:\n", v.fundAddr)
+				fmt.Printf("\nOptional funding (local Memories, AI recall & Receipts already work free at 0 sats):\nSend BSV Testnet funds to %s when you're ready to anchor on-chain or trade Capsules:\n", v.fundAddr)
 			}
 			fmt.Print(qr)
 		}
 	}
 
 	fmt.Println("\nNext:")
-	fmt.Println("  1. Restart your docked AI app (Claude Code / Codex / Hermes / Antigravity / OpenClaw / Cursor).")
-	fmt.Println(`  2. Ask it: "Sell what we just debugged as an #ops capsule for 50 sats" or "Buy a verified #ops capsule."`)
-	fmt.Println(formatConsoleText("  3. Discover Hubs with `nektar peers` · Deploy your own Hub with `nektar hub up` · Stop with `nektar stop`"))
+	fmt.Println("  1. Restart your docked AI app (Claude Code / Cursor / Codex / Antigravity / VS Code / Hermes / OpenClaw).")
+	fmt.Println(`  2. Ask it: "Remember that our API listens on port 8080, then recall it with a verifiable receipt." (works free at 0 sats)`)
+	fmt.Println(formatConsoleText("  3. Open the Dashboard anytime with `nektar open` · Discover Hubs with `nektar peers` · Stop with `nektar stop`"))
 }
 
 func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSeller bool) {

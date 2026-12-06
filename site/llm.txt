@@ -40,7 +40,7 @@ Before running commands, determine which role matches the user's goal so you nev
 ### Role A: AI Agent User ("I just want my AI tools to share provable memory")
 - **Needs:** `nektar up`, `nektar dock`, `nektar open` (switch UI focus to `AI user`), MCP tools (`recall`, `remember`, `groundedAnswer`, `verifyReceipt`, `ingest`, `watchWorkspace`, `memory`).
 - **Does NOT need:** Hub hosting (`nektar hub up`), `bstore-provider`, `payee`, `bweb`, `vault`, `bond`, or manual UTXO management.
-- **Default network:** Free Testnet (`nektar up` auto-claims test sats, auto-docks installed AI apps, and verifies a live receipt in ~25 seconds).
+- **Default network:** Testnet (`nektar up` starts on `:18430`, auto-docks installed AI apps, and verifies a live receipt in ~25 seconds — local Memories & Receipts work free at `0 sats`; fund the printed deposit address only when anchoring on-chain or trading).
 
 ### Role B: Node & Market Operator ("I want to operate a node, sell Capsules/Boxes, and earn/spend sats")
 - **Needs:** Everything in Role A + Mainnet setup (`nektar up --mainnet --confirm I_UNDERSTAND`), wallet custody (`embedded` SQLite or BSV Desktop `:3321`), spending policies (`nektar policy`), `nektar sell` / `nektar buy` / `nektar box publish` / `nektar box call`, `nektar backup`, `nektar service install`, `nektar open` (`Operator` focus).
@@ -56,17 +56,20 @@ Before running commands, determine which role matches the user's goal so you nev
 
 ### 3.1 One-Line Install & Start (Testnet — 25 Seconds)
 ```sh
-# macOS / Linux (add --embed to also pull local private-safe bge-m3 via Ollama)
-curl -fsSL https://nektar.run/install.sh | sh -s -- --up
+# macOS / Linux (auto-runs `nektar up`; pass --embed for local bge-m3 or --no-up for binary only)
+curl -fsSL https://nektar.run/install.sh | sh
 
-# Windows (PowerShell; add -Embed for local bge-m3 via Ollama)
-& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up
+# Windows (PowerShell; auto-runs `nektar up`)
+irm https://nektar.run/install.ps1 | iex
+
+# Optional 1-line Docker container (Dashboard & MCP on http://127.0.0.1:18430)
+docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge
 
 # Optional all-in-one Docker Compose default kit (Nektar + internal-only Ollama bge-m3)
 docker compose up -d
 ```
 
-Headless / AI-agent friendly onboarding (starts detached daemon on `127.0.0.1:18420`, claims free Testnet sats, arms bounded starter buyer+seller policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt, prints structured JSON):
+Headless / AI-agent friendly onboarding (starts detached daemon on `127.0.0.1:18430`, arms bounded starter buyer+seller policy, auto-docks installed AI apps, verifies a live `nektarr1.*` receipt at `0 sats`, prints deposit address + structured JSON):
 ```sh
 nektar up --no-open --json
 ```
@@ -75,10 +78,10 @@ nektar up --no-open --json
 Mainnet always requires explicit acknowledgement (`--confirm I_UNDERSTAND` or `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`) and stores state in an isolated directory (`~/.nektar/main`):
 ```sh
 # macOS / Linux
-curl -fsSL https://nektar.run/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND
+curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
 
 # Windows (PowerShell)
-& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND
+& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
 
 # Already installed binary:
 nektar up --mainnet --confirm I_UNDERSTAND --no-open --json
@@ -437,7 +440,7 @@ nektar box publish --wasm ./pricing.wasm --name pricing-v1 --price 25 \
 
 ### Recipe 1: First-Time Autonomous Setup (Zero Prompting)
 ```sh
-curl -fsSL https://nektar.run/install.sh | sh -s -- --up
+curl -fsSL https://nektar.run/install.sh | sh
 nektar doctor --json
 ```
 Check `ok: true` and verify `dockedCount >= 1` or run `nektar dock --client auto`.

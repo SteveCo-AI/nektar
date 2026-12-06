@@ -1,12 +1,13 @@
 #!/usr/bin/env sh
 # nektar v0.1 zero-Docker native installer (macOS & Linux):
-#   curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up
-#   curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND
-#   curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --dock
+#   curl -fsSL https://nektar.run/install.sh | sh
+#   curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
+#   curl -fsSL https://nektar.run/install.sh | sh -s -- --no-up
 set -eu
 
 BIN_DIR="${NEKTAR_BIN_DIR:-$HOME/.local/bin}"
-DO_UP=0
+DO_UP=1
+EXPLICIT_UP=0
 DO_DOCK=0
 DO_EMBED=0
 USE_MAINNET=0
@@ -16,7 +17,8 @@ INSTALL_SERVICE=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --up|--start) DO_UP=1 ;;
+    --up|--start) DO_UP=1; EXPLICIT_UP=1 ;;
+    --no-up|--binary-only) DO_UP=0 ;;
     --dock) DO_DOCK=1 ;;
     --embed) DO_EMBED=1 ;;
     --native) ;;
@@ -37,9 +39,9 @@ while [ "$#" -gt 0 ]; do
       ;;
     --install-service) INSTALL_SERVICE=1 ;;
     -h|--help)
-      printf 'Usage: install.sh [--up] [--embed] [--mainnet --confirm I_UNDERSTAND] [--install-service] [--dock]\n'
-      printf '  default:           downloads the single zero-CGO static Go binary (~27 MB, zero Docker, zero sidecars)\n'
-      printf '  --up:              start background daemon + auto-arm sandbox policy + auto-dock AI apps + live receipt check\n'
+      printf 'Usage: install.sh [--no-up] [--embed] [--mainnet --confirm I_UNDERSTAND] [--install-service] [--dock]\n'
+      printf '  default:           downloads the single static Go binary (~27 MB), starts nektar up, auto-docks AI apps & verifies a Receipt\n'
+      printf '  --no-up:           install the binary only without starting the daemon\n'
       printf '  --embed:           also pull & activate local private-safe multilingual bge-m3 embeddings (via Ollama)\n'
       printf '  --mainnet:         boot on BSV Mainnet (isolated ~/.nektar/main; requires --confirm I_UNDERSTAND)\n'
       printf '  --install-service: also install login autostart service (launchd / systemd --user)\n'
@@ -49,6 +51,10 @@ while [ "$#" -gt 0 ]; do
   esac
   shift
 done
+
+if [ "$DO_DOCK" = "1" ] && [ "$EXPLICIT_UP" = "0" ]; then
+  DO_UP=0
+fi
 
 if [ "$USE_MAINNET" = "1" ] && [ "$MAINNET_CONFIRM" != "I_UNDERSTAND" ]; then
   printf 'ERROR: --mainnet spends REAL BSV and requires explicit --confirm I_UNDERSTAND (or NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND).\n' >&2
@@ -118,11 +124,13 @@ persist_path() {
   printf '✓ added %s to PATH in %s\n' "$BIN_DIR" "$rc_file"
 }
 
+PATH_UPDATED=0
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
   *)
     PATH="$BIN_DIR:$PATH"
     export PATH
+    PATH_UPDATED=1
     user_shell="$(basename "${SHELL:-sh}")"
     case "$user_shell" in
       zsh) persist_path "$HOME/.zshrc" ;;
@@ -162,12 +170,11 @@ elif [ "$DO_EMBED" = "1" ]; then
 elif [ "$DO_DOCK" = "1" ]; then
   "$BIN_DIR/nektar" dock auto
 else
-  printf '\nNext (zero Docker, zero sidecars):\n'
-  printf '  nektar init            # < 3s zero-daemon onboarding + auto-dock AI apps + offline receipt check\n'
-  printf '  nektar up              # start background Testnet daemon (:18430) + auto-dock AI apps\n'
-  printf '  nektar up --mainnet --confirm I_UNDERSTAND   # go live on BSV Mainnet (:18420, isolated ~/.nektar/main)\n'
-  printf '  nektar embed setup     # enable local private-safe multilingual bge-m3 semantic recall (via Ollama)\n'
-  printf '  nektar hub up --domain hub.example.com --mainnet --confirm I_UNDERSTAND  # launch a zero-Docker LightBSV Hub\n'
-  printf '  nektar open            # open Dashboard with 1-click pairing\n'
-  printf '  nektar doctor          # check wallet, obligations, policies, Hubs & cohort health\n\n'
+  printf '\nNext:\n'
+  printf '  nektar up                                  # start Testnet daemon (:18430), auto-dock AI apps & open Dashboard\n'
+  printf '  nektar up --mainnet --confirm I_UNDERSTAND # start BSV Mainnet daemon (:18420, isolated ~/.nektar/main)\n\n'
+fi
+
+if [ "$PATH_UPDATED" = "1" ]; then
+  printf 'Note: to run `nektar` in this terminal immediately, run:\n  export PATH="%s:$PATH"\n\n' "$BIN_DIR"
 fi

@@ -93,7 +93,7 @@ pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem
 <p><small>%s</small></p></div>
 <div class="card"><h3>Dock your AI agents in 25 seconds</h3>
 <p>Give Claude Code, Cursor, Codex, Hermes, OpenClaw, and 9 more AI clients shared, verifiable memory &amp; receipts in 1 command:</p>
-<pre>curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up</pre>
+<pre>curl -fsSL https://nektar.run/install.sh | sh</pre>
 <p><small><a href="https://nektar.run">nektar.run ↗</a> · <a href="https://github.com/kryptokrates/nektar">GitHub &amp; Windows installer ↗</a></small></p></div></body></html>`,
 		card["receiptCount"], card["earnedSats"], html.EscapeString(netName),
 		card["receiptCount"], card["earnedSats"], html.EscapeString(netName),

@@ -117,6 +117,7 @@
             <div class="seg" role="tablist" aria-label="Platform">
               <button type="button" id="os-unix" class="on">macOS / Linux</button>
               <button type="button" id="os-win">Windows</button>
+              <button type="button" id="os-docker">Docker</button>
               <button type="button" id="os-agent">Paste to Agent</button>
             </div>
             <div class="seg" id="net-seg" role="tablist" aria-label="Network" hidden>
@@ -126,12 +127,12 @@
           </div>
 
           <div class="inst-cmd-row">
-            <code id="inst-cmd">curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code>
+            <code id="inst-cmd">curl -fsSL https://nektar.run/install.sh | sh</code>
             <button type="button" class="copy-btn" id="copy-btn">Copy</button>
           </div>
 
           <p class="inst-note" id="inst-note">
-            Auto-docks 16 AI apps and verifies your first Receipt. Zero Docker, zero accounts.
+            Installs the single binary, auto-docks 16 AI apps, and verifies your first Receipt — works free at 0 sats.
           </p>
         </div>
 
@@ -183,21 +184,26 @@
 
         const CMDS = {
           test: {
-            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --up',
-            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up',
+            unix: 'curl -fsSL https://nektar.run/install.sh | sh',
+            win: 'irm https://nektar.run/install.ps1 | iex',
+            docker: 'docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge',
             agent: 'Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.'
           },
           main: {
-            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND',
-            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND',
+            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND',
+            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND',
+            docker: 'docker run -d --name nektar-main -p 127.0.0.1:18420:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=main -e NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND -v nektar_main:/data ghcr.io/kryptokrates/nektar:edge',
             agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet (--mainnet --confirm I_UNDERSTAND), dock my AI tools, and show my funding address.'
           }
         };
 
         const NOTES = {
-          ai: 'Auto-docks 16 AI apps and verifies your first Receipt. Zero Docker, zero accounts.',
-          opTest: 'Starts your local daemon with free test sats. Run nektar open for the live Operator cockpit.',
-          opMain: 'Isolated under ~/.nektar/main on BSV Mainnet. Seller mode arms immediately; supports BSV Desktop (:3321).'
+          ai: 'Installs the single binary, auto-docks 16 AI apps, and verifies your first Receipt — works free at 0 sats.',
+          aiDocker: 'Starts Nektar on http://127.0.0.1:18430 (MCP endpoint: /mcp) — local Memories & Receipts work free at 0 sats.',
+          opTest: 'Starts your Testnet daemon (:18430). Local Memories work free; fund your deposit address when ready to anchor or trade.',
+          opTestDocker: 'Starts Testnet on http://127.0.0.1:18430. Open the Dashboard to copy your deposit address or MCP URL.',
+          opMain: 'Isolated under ~/.nektar/main on BSV Mainnet (:18420). Fund via QR or connect BSV Desktop (:3321).',
+          opMainDocker: 'Starts Mainnet on http://127.0.0.1:18420 with isolated volume nektar_main. Open the Dashboard to fund your wallet.'
         };
 
         let role = 'ai';
@@ -219,15 +225,19 @@
           roleOpBtn.setAttribute('aria-selected', String(!isAi));
           netSeg.hidden = isAi;
           const activeNet = isAi ? 'test' : net;
-          ['unix', 'win', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
+          ['unix', 'win', 'docker', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
           ['test', 'main'].forEach((k) => document.getElementById('net-' + k).classList.toggle('on', net === k));
           cmdEl.textContent = CMDS[activeNet][os];
-          noteEl.textContent = isAi ? NOTES.ai : (net === 'main' ? NOTES.opMain : NOTES.opTest);
+          if (os === 'docker') {
+            noteEl.textContent = isAi ? NOTES.aiDocker : (net === 'main' ? NOTES.opMainDocker : NOTES.opTestDocker);
+          } else {
+            noteEl.textContent = isAi ? NOTES.ai : (net === 'main' ? NOTES.opMain : NOTES.opTest);
+          }
         }
 
         roleAiBtn.addEventListener('click', () => { role = 'ai'; sync(); });
         roleOpBtn.addEventListener('click', () => { role = 'op'; sync(); });
-        ['unix', 'win', 'agent'].forEach((k) => {
+        ['unix', 'win', 'docker', 'agent'].forEach((k) => {
           document.getElementById('os-' + k).addEventListener('click', () => { os = k; sync(); });
         });
         ['test', 'main'].forEach((k) => {

@@ -482,7 +482,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
     <div style="margin-top:.75rem;font-size:.82rem">
       %s
       <p class="mut" style="margin-top:.75rem"><strong>Honest boundary:</strong> %s</p>
-      <p class="mut" style="margin-top:.45rem">Verify locally in 25s: <code>curl -fsSL https://nektar.run/install.sh | sh -s -- --up</code></p>
+      <p class="mut" style="margin-top:.45rem">Verify locally in 25s: <code>curl -fsSL https://nektar.run/install.sh | sh</code></p>
     </div>
   </details>
 </div>

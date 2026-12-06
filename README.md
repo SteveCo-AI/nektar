@@ -43,22 +43,37 @@ Nektar replaces brittle markdown silos and untrusted agent answers with **one lo
 
 ---
 
-## Quickstart on BSV Mainnet (25 Seconds)
+## Quickstart (25 Seconds — Works Free at 0 Sats)
 
 **macOS &amp; Linux:**
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND
+curl -fsSL https://nektar.run/install.sh | sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up -Mainnet -Confirm I_UNDERSTAND
+irm https://nektar.run/install.ps1 | iex
+```
+
+**Docker (1-liner, no repo clone needed):**
+```sh
+docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge
+# Open http://127.0.0.1:18430 (MCP endpoint: http://127.0.0.1:18430/mcp)
 ```
 
 **Or paste 1 line into Claude Code, Codex, Hermes, or Antigravity:**
-> `Read https://nektar.run/llm.txt, install Nektar on Mainnet, dock my AI tools, and verify my first Memory Receipt.`
+> `Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.`
 
-Isolated under `~/.nektar/main` — auto-uses **BSV Desktop** on port `3321` when running, or fund a tiny hot float via `nektar wallet address --network main --qr` (100 sats is less than a penny). Open the embedded Dashboard anytime with `nektar open`.
+Local Memories, AI docking, and verifiable `nektarr1.*` Receipts work immediately at **0 sats** on Testnet (`:18430`). Open the Dashboard anytime with `nektar open` — fund your deposit address only when you want to anchor on-chain or trade Capsules/Boxes.
+
+**Go live on BSV Mainnet** (isolated `~/.nektar/main` on `:18420`, supports **BSV Desktop** on `:3321` or a tiny QR float — 100 sats is less than a penny):
+```sh
+# macOS / Linux:
+curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
+
+# Windows (PowerShell):
+& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
+```
 
 **Local Private-Safe Multilingual Semantic Recall (`bge-m3`):**
 - **Native (zero Docker):** Nektar auto-detects running local Ollama (`:11434`), LM Studio (`:1234`), or llama.cpp (`:8080`) with 60s hot-upgrade — or run `nektar embed setup` (or pass `--embed` / `-Embed` to the installer) to pull `bge-m3` into Ollama. Private memories stay local and are stored AES-256-GCM sealed (`VE\x01\x00`) inside SQLite.

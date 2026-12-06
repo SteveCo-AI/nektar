@@ -10,23 +10,23 @@ Connect Claude Code to encrypted, BSV-anchored verifiable memory, Google Mangle 
 
 ### macOS & Linux
 ```sh
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up
+curl -fsSL https://nektar.run/install.sh | sh
 ```
 
 ### Windows (PowerShell)
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Up
+irm https://nektar.run/install.ps1 | iex
 ```
 
 ### Go Live on BSV Mainnet Directly
 ```sh
 # macOS / Linux (isolated in ~/.nektar/main, prints terminal funding QR)
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --up --mainnet --confirm I_UNDERSTAND
+curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
 ```
 
 ### What `nektar up` Does Automatically (L3 Integration)
-1. **Starts a detached background daemon** on `http://127.0.0.1:18420` (survives closing your terminal; add `--install-service` to auto-start on login).
-2. **Auto-arms Testnet sandbox trading** (claims free Testnet sats + approves bounded buyer/seller policy) so `buyCapsule` and `sellCapsule` work on Run #1 with zero external sidecars.
+1. **Starts a detached background daemon** on `http://127.0.0.1:18430` (Testnet) or `:18420` (Mainnet) that survives closing your terminal (add `--install-service` to auto-start on login).
+2. **Works free at 0 sats locally** (verifies a live `nektarr1.*` receipt and arms bounded buyer/seller policy; prints your deposit address + QR for optional on-chain anchoring & Capsule trades).
 3. **Docks Claude Code at full L3** (non-clobbering & reversible via `nektar dock --uninstall`):
    - `~/.claude.json` → `mcpServers.nektar` (`nektar mcp`, auto-bridges stdio to your shared Mainnet or Testnet daemon with zero SQLite lock contention across multiple Claude windows)
    - `~/.claude/settings.json` → native zero-Node Go hooks:

@@ -114,7 +114,7 @@ func TestColdStartHealthEndpointAndEmbeddedAdapters(t *testing.T) {
 		}
 	}
 	vResp.Body.Close()
-	if !strings.Contains(htmlBuf.String(), "install.sh | sh -s -- --up") {
-		t.Fatalf("expected viral 25s --up CTA in verify HTML page")
+	if !strings.Contains(htmlBuf.String(), "install.sh | sh") {
+		t.Fatalf("expected viral 25s install CTA in verify HTML page")
 	}
 }

@@ -602,6 +602,9 @@ func (b *Broker) callHostedSkillViaBbox(
 	if len(hosts) == 0 {
 		return nil, errors.New("market: no reachable Overlay Hub for NAT tm_bbox Box invocation")
 	}
+	if err := b.PreflightNATBoxDelivery(hosts); err != nil {
+		return nil, err
+	}
 
 	callID := randNonceHex()
 	replyCh := make(chan bstack.BboxBoxResultSpec, 1)

@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/lightwebinc/bcommon/unicast"
 
@@ -230,8 +231,21 @@ func OrderHostsRendezvous(hosts []string, key string) []string {
 	return out
 }
 
-// submitSinglePrimary emits at most ONE successful submission (trying secondary hosts only as failover
-// if the primary is unreachable, never fanning out O(N) writes on the plane).
+func isTransientHubSubmitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, perm := range []string{"HTTP 400:", "HTTP 401:", "HTTP 403:", "HTTP 404:", "HTTP 409:", "HTTP 422:"} {
+		if strings.Contains(msg, perm) {
+			return false
+		}
+	}
+	return true
+}
+
+// submitSinglePrimary emits at most ONE successful submission (trying secondary hosts immediately as failover
+// if the primary fails, and retrying transient 429/5xx/transport blips with short backoff while failing fast on 4xx refusals).
 // Primary selection uses Rendezvous Hashing (HRW) so equal-replica hubs share shard-lane load with minimal ~1/N churn.
 func (s *Service) submitSinglePrimary(ctx context.Context, eligibleHosts []string, beef []byte, topics []string) (int, error) {
 	if len(eligibleHosts) == 0 {
@@ -241,13 +255,30 @@ func (s *Service) submitSinglePrimary(ctx context.Context, eligibleHosts []strin
 	if len(eligibleHosts) > 1 && len(topics) > 0 {
 		ordered = OrderHostsRendezvous(eligibleHosts, topics[0])
 	}
+	backoffs := []time.Duration{0, 350 * time.Millisecond, 800 * time.Millisecond}
 	var lastErr error
-	for _, hu := range ordered {
-		err := s.SubmitBEEF(ctx, hu, beef, topics)
-		if err == nil {
-			return 1, nil
+	for pass, wait := range backoffs {
+		if pass > 0 {
+			select {
+			case <-ctx.Done():
+				return 0, lastErr
+			case <-time.After(wait):
+			}
 		}
-		lastErr = err
+		anyTransient := false
+		for _, hu := range ordered {
+			err := s.SubmitBEEF(ctx, hu, beef, topics)
+			if err == nil {
+				return 1, nil
+			}
+			lastErr = err
+			if isTransientHubSubmitError(err) {
+				anyTransient = true
+			}
+		}
+		if !anyTransient || ctx.Err() != nil {
+			break
+		}
 	}
 	return 0, lastErr
 }

@@ -659,6 +659,39 @@ func (p *CarrierPostage) PostageDepth() int {
 	return total
 }
 
+// HasProvenSlot reports whether the active funding.Tree currently holds at least one unused
+// carrier slot backed by a mined BUMP (refreshing via LookupProof once if needed).
+func (p *CarrierPostage) HasProvenSlot(ctx context.Context) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	if p.closed || p.state.cur == nil || p.state.cur.Remaining() == 0 {
+		p.mu.Unlock()
+		return false
+	}
+	if p.state.cur.BumpHex != "" {
+		p.mu.Unlock()
+		return true
+	}
+	txid := p.state.cur.Txid
+	lookup := p.cfg.LookupProof
+	p.mu.Unlock()
+
+	if lookup == nil || txid == "" {
+		return false
+	}
+	mp, h, ok := lookup(ctx, txid)
+	if !ok || mp == nil {
+		return false
+	}
+	p.OnTxMined(txid, h, mp)
+	p.mu.Lock()
+	proven := p.state.cur != nil && p.state.cur.Remaining() > 0 && p.state.cur.BumpHex != ""
+	p.mu.Unlock()
+	return proven
+}
+
 // Close drains any background Ahead mints cleanly.
 func (p *CarrierPostage) Close(ctx context.Context) {
 	if p == nil {

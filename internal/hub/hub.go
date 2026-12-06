@@ -423,7 +423,7 @@ func NewNode(cfg Config) (*Node, error) {
 	if !cfg.DisablePeerPush {
 		pushHTTPS = n.gaspPeers
 	}
-	n.peerPusher = newPeerPushHub(n.modCtx, pushHTTPS, utAddrs, n.httpClient)
+	n.peerPusher = newPeerPushHub(n.modCtx, pushHTTPS, utAddrs, n.httpClient, parsePeerPushWorkers(getenv("OVERLAY_PUSH_WORKERS")))
 	n.ready.Store(true)
 
 	if len(n.gaspPeers) > 0 {

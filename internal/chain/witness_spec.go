@@ -18,6 +18,7 @@ const (
 	DefaultBroadcasterGorillaPool = "https://arc.gorillapool.io"
 	DefaultBroadcasterTAAL        = "https://arc.taal.com"
 	DefaultBroadcasterTestnet     = "https://arcade-testnet-us-1.bsvblockchain.tech"
+	DefaultBroadcasterTestnetEU   = "https://arcade-testnet-eu-1.bsvblockchain.tech"
 )
 
 // DefaultSettleSpec returns the default BSV Broadcaster settlement spec for network.
@@ -107,7 +108,7 @@ func DefaultHubHeaderSources(network string) string {
 	case "main", "mainnet":
 		return "arcade:" + DefaultBroadcasterMainnetEU + ",arcade:" + DefaultBroadcasterMainnet + ",woc:main"
 	case "testnet", "test":
-		return "arcade:" + DefaultBroadcasterTestnet + ",woc:test"
+		return "arcade:" + DefaultBroadcasterTestnetEU + ",arcade:" + DefaultBroadcasterTestnet + ",woc:test"
 	case "regtest":
 		return "native:http://127.0.0.1:8080"
 	default:

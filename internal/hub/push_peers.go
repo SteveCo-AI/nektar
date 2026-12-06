@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,11 +22,27 @@ const (
 	// admits and fans out locally without bouncing it back to sibling peers.
 	PushHopHeader = "X-Nektar-Push-Hop"
 
-	defaultPeerPushQueueDepth = 512
+	defaultPeerPushQueueDepth = 2048
 	defaultPeerPushMaxBytes   = 32 << 20 // 32 MiB bounded async push backlog
-	defaultPeerPushWorkers    = 2
+	defaultPeerPushWorkers    = 16
+	maxPeerPushWorkers        = 64
 	defaultPeerPushTimeout    = 8 * time.Second
 )
+
+func parsePeerPushWorkers(raw string) int {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return defaultPeerPushWorkers
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n <= 0 {
+		return defaultPeerPushWorkers
+	}
+	if n > maxPeerPushWorkers {
+		return maxPeerPushWorkers
+	}
+	return n
+}
 
 type pushHopCtxKey struct{}
 
@@ -87,7 +104,14 @@ func newPeerPushHub(
 	httpsPeers []string,
 	uptunnelAddrs []string,
 	httpClient *http.Client,
+	workers int,
 ) *peerPushHub {
+	if workers <= 0 {
+		workers = defaultPeerPushWorkers
+	}
+	if workers > maxPeerPushWorkers {
+		workers = maxPeerPushWorkers
+	}
 	cleanPeers := make([]string, 0, len(httpsPeers))
 	seen := make(map[string]bool, len(httpsPeers))
 	for _, raw := range httpsPeers {
@@ -121,7 +145,7 @@ func newPeerPushHub(
 	}
 	if len(cleanPeers) > 0 {
 		h.ch = make(chan peerPushJob, defaultPeerPushQueueDepth)
-		for range defaultPeerPushWorkers {
+		for range workers {
 			h.wg.Go(func() { h.runHTTPWorker(ctx) })
 		}
 	}

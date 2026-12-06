@@ -21,16 +21,43 @@ type wocPacingTransport struct {
 	limiter *rate.Limiter
 }
 
+var (
+	globalDefaultWoCLimiter = rate.NewLimiter(rate.Every(400*time.Millisecond), 2)
+	// globalHeaderWoCLimiter isolates latency-critical 80-byte SPV block header consensus
+	// from bulk background wallet UTXO/proof synchronization on unkeyed WhatsOnChain.
+	globalHeaderWoCLimiter = rate.NewLimiter(rate.Every(350*time.Millisecond), 3)
+)
+
+func newHeaderWoCHTTPClient(base *http.Client) *http.Client {
+	if base == nil {
+		return &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: &wocPacingTransport{base: http.DefaultTransport, limiter: globalHeaderWoCLimiter},
+		}
+	}
+	inner := base.Transport
+	if wp, ok := inner.(*wocPacingTransport); ok && wp.base != nil {
+		inner = wp.base
+	}
+	if inner == nil {
+		inner = http.DefaultTransport
+	}
+	cp := *base
+	cp.Transport = &wocPacingTransport{base: inner, limiter: globalHeaderWoCLimiter}
+	return &cp
+}
+
 func newWoCPacingTransport(base http.RoundTripper, minSpacing time.Duration) *wocPacingTransport {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if minSpacing <= 0 {
-		minSpacing = 400 * time.Millisecond
+	lim := globalDefaultWoCLimiter
+	if minSpacing > 0 {
+		lim = rate.NewLimiter(rate.Every(minSpacing), 1)
 	}
 	return &wocPacingTransport{
 		base:    base,
-		limiter: rate.NewLimiter(rate.Every(minSpacing), 1),
+		limiter: lim,
 	}
 }
 

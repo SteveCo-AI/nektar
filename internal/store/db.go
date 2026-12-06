@@ -120,8 +120,17 @@ type DB struct {
 	path        string
 	policyEpoch atomic.Uint64
 	trustEpoch  atomic.Uint64
+	busyErrors  atomic.Uint64
 	trustCache  *lru.Cache[string, cachedTrustItem]
 	closed      atomic.Bool
+}
+
+// BusyErrorCount returns the number of SQLITE_BUSY / lock-timeout errors that escaped busy_timeout.
+func (d *DB) BusyErrorCount() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.busyErrors.Load()
 }
 
 // PolicyEpoch returns a monotonically increasing epoch bumped whenever operator_policies,
@@ -177,15 +186,16 @@ func Open(path string) (*DB, error) {
 			mmapBytes,
 		)
 	}
-	db, err := sql.Open("sqlite", dsn)
+	tc, _ := lru.New[string, cachedTrustItem](64)
+	d := &DB{ path: path, trustCache: tc }
+	db, err := openTrackedSQLite(dsn, &d.busyErrors)
 	if err != nil {
 		return nil, fmt.Errorf("store: open: %w", err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	_, _ = db.ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
-	tc, _ := lru.New[string, cachedTrustItem](64)
-	d := &DB{sql: db, path: path, trustCache: tc}
+	d.sql = db
 	if err := d.migrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -202,7 +212,7 @@ func Open(path string) (*DB, error) {
 			readerCacheKB,
 			mmapBytes,
 		)
-		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
+		if rdb, rErr := openTrackedSQLite(roDSN, &d.busyErrors); rErr == nil {
 			rdb.SetMaxOpenConns(4)
 			rdb.SetMaxIdleConns(2)
 			rdb.SetConnMaxIdleTime(2 * time.Minute)

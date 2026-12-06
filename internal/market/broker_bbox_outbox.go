@@ -29,8 +29,19 @@ type persistedBboxOutboxItem struct {
 }
 
 // PreflightNATDelivery verifies that a NAT buyer/caller has at least one reachable Hub host
-// BEFORE broadcasting BRC-29 payment satoshis (preventing stranded funds on offline nodes).
+// AND (on live networks) a proven mined `bb\x02` carrier funding tree BEFORE broadcasting
+// BRC-29 payment satoshis (preventing stranded funds or false faults before 1st confirmation).
 func (b *Broker) PreflightNATDelivery(hosts []string) error {
+	return b.preflightNATDeliveryWithPostage(hosts, false)
+}
+
+// PreflightNATBoxDelivery verifies NAT `tm_bbox` reachability and proven wallet `bb\x02` postage
+// BEFORE broadcasting a BRC-29 WASM Box payment to a NAT-only Box seller.
+func (b *Broker) PreflightNATBoxDelivery(hosts []string) error {
+	return b.preflightNATDeliveryWithPostage(hosts, true)
+}
+
+func (b *Broker) preflightNATDeliveryWithPostage(hosts []string, useWalletPostage bool) error {
 	if b == nil || b.disc == nil {
 		return errors.New("market: NAT delivery preflight failed: discovery service unavailable")
 	}
@@ -39,6 +50,27 @@ func (b *Broker) PreflightNATDelivery(hosts []string) error {
 	}
 	if len(hosts) == 0 {
 		return errors.New("market: NAT delivery preflight failed: no reachable overlay hub configured (refusing to broadcast payment)")
+	}
+	if b.mem == nil || b.mem.Chain() == nil {
+		return nil
+	}
+	netName := b.mem.Chain().Network()
+	if netName != "main" && netName != "testnet" {
+		return nil
+	}
+	pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if b.bboxPostage == nil {
+		b.WarmPostageTrees(pCtx)
+	}
+	postage := b.ensureBboxPostage()
+	if useWalletPostage {
+		if wp := b.ensureWalletBboxPostage(); wp != nil {
+			postage = wp
+		}
+	}
+	if !postage.HasProvenSlot(pCtx) {
+		return ErrBboxTreeAwaitingBlock
 	}
 	return nil
 }

@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -67,7 +68,7 @@ func (p *Port) initLiveNetwork(cfg Config) error {
 	if cfg.TestTracker != nil {
 		p.tracker = cfg.TestTracker
 	} else {
-		wt, err := NewWitnessedTrackerFromSpec(netName, spec, chainSpec, settleSpec, p.httpClient)
+		wt, err := NewWitnessedTrackerFromSpec(netName, spec, chainSpec, settleSpec, newHeaderWoCHTTPClient(p.httpClient))
 		if err != nil {
 			return fmt.Errorf("chain: witnessed header tracker: %w", err)
 		}
@@ -232,7 +233,7 @@ func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDi
 	prof := nwallet.FuelProfileByName(cfg.WalletProfile)
 	wCfg := nwallet.Config{
 		Dir:           walletDir,
-		InMemoryStore: p.network == "memory",
+		InMemoryStore: p.network == "memory" && !cfg.ForceDiskWalletStore,
 		Mainnet:       p.mainnet,
 		Originator:    Originator,
 		Profile:       NektarWalletProfile,
@@ -262,6 +263,11 @@ func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDi
 	if p.witnessed != nil {
 		wCfg.HeaderBytes = p.witnessed.HeaderBytes
 		wCfg.MedianTimePast = p.witnessed.MedianTimePast
+	} else if p.testChain != nil && cfg.ForceDiskWalletStore {
+		wCfg.HeaderBytes = syntheticTestChainHeaderBytes
+		wCfg.MedianTimePast = func(_ context.Context) (uint32, error) {
+			return uint32(time.Now().Unix()), nil
+		}
 	}
 	if p.testChain != nil && cfg.FastBroadcaster == nil {
 		wCfg.Broadcast = func(_ context.Context, tx *transaction.Transaction) error {
@@ -361,4 +367,13 @@ func (p *Port) seedTestChainCoins(ctx context.Context) error {
 		return errors.New("testchain seeded zero mature coinbase outputs")
 	}
 	return nil
+}
+
+func syntheticTestChainHeaderBytes(_ context.Context, height uint32) ([]byte, error) {
+	hdr := make([]byte, 80)
+	binary.LittleEndian.PutUint32(hdr[0:4], 1)
+	binary.LittleEndian.PutUint32(hdr[68:72], uint32(time.Now().Unix()))
+	binary.LittleEndian.PutUint32(hdr[72:76], 0x1d00ffff)
+	binary.LittleEndian.PutUint32(hdr[76:80], height)
+	return hdr, nil
 }

@@ -71,6 +71,9 @@ type Config struct {
 	// SharedMemoryChain optionally shares one in-process testchain across multiple memory-network nodes
 	// so cross-node BRC-29 SPV verification runs against a single synchronized consensus chain.
 	SharedMemoryChain *SharedMemoryChain
+	// ForceDiskWalletStore forces wallet.sqlite onto disk WAL even when Network == "memory"
+	// so local HFT simulations exercise real disk SQLite WAL locks and FuelKeeper 0-conf depth guards.
+	ForceDiskWalletStore bool
 }
 
 // SharedMemoryChain wraps a bcommon/testchain.Chain with a shared mutex so multiple
@@ -101,6 +104,29 @@ func (s *SharedMemoryChain) CurrentHeight(ctx context.Context) (uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.chain.CurrentHeight(ctx)
+}
+
+// MineTx mines tx into the synchronized in-process testchain under s.mu.
+func (s *SharedMemoryChain) MineTx(tx *transaction.Transaction) error {
+	if s == nil || s.chain == nil || tx == nil {
+		return errors.New("chain: nil SharedMemoryChain or transaction")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.chain.Tx(tx.TxID().String()) != nil {
+		return nil
+	}
+	return s.chain.Send(tx)
+}
+
+// Proof looks up a mined MerklePath and block height on s.chain under s.mu.
+func (s *SharedMemoryChain) Proof(txid string) (*transaction.MerklePath, uint32, bool) {
+	if s == nil || s.chain == nil {
+		return nil, 0, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.chain.Proof(txid)
 }
 
 // Port is the single chain + BRC-100 custody abstraction consumed by the entire Nektar Go runtime.

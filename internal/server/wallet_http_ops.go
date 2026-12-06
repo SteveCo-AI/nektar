@@ -249,8 +249,9 @@ func (a *App) handleWalletConsolidate(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleWalletFuel(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Target int    `json:"target"`
-		Sats   uint64 `json:"sats"`
+		Target      int    `json:"target"`
+		Sats        uint64 `json:"sats"`
+		WarmPostage *bool  `json:"warmPostage,omitempty"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&in)
 	if in.Target <= 0 {
@@ -264,6 +265,13 @@ func (a *App) handleWalletFuel(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "fuel fan-out requires embedded wallet mode"})
 		return
 	}
+	// Warm nk\x02 & bb\x02 carrier postage trees BEFORE FuelKeeper splits unconfirmed deposits so
+	// 0-conf-funded nodes never exceed MaxUnminedFundingTreeDepth (3) on live Overlay Hubs.
+	postageWarmed := false
+	if (in.WarmPostage == nil || *in.WarmPostage) && a.broker != nil {
+		a.broker.WarmPostageTrees(r.Context())
+		postageWarmed = true
+	}
 	minted, err := eng.FuelKeeper().WarmFuel(r.Context(), in.Target, in.Sats)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -276,12 +284,13 @@ func (a *App) handleWalletFuel(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("wallet_fuel")
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"minted":    minted,
-		"fuelSats":  actualDenom,
-		"fuelCount": bal.FuelCount,
-		"utxos":     bal.SpendableCount,
-		"detail":    fmt.Sprintf("minted %d fuel UTXO(s) of %d sats", minted, actualDenom),
+		"ok":            true,
+		"minted":        minted,
+		"fuelSats":      actualDenom,
+		"fuelCount":     bal.FuelCount,
+		"utxos":         bal.SpendableCount,
+		"postageWarmed": postageWarmed,
+		"detail":        fmt.Sprintf("minted %d fuel UTXO(s) of %d sats", minted, actualDenom),
 	})
 }
 

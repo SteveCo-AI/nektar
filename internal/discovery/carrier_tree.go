@@ -20,11 +20,11 @@ import (
 )
 
 const (
-	// DefaultFundingTreeWidth pre-mints 8 equal-valued 1-sat outputs per funding.Tree
-	// (Paper 009 + bcommon/mint guidance: compact trees keep carrier BEEFs small and avoid
-	// wasting ~350+ sats minting 64 outputs on light/ephemeral agent nodes).
-	DefaultFundingTreeWidth = 8
-	// DefaultFundingTreeAheadThreshold pre-mints the next funding.Tree at <=25% remaining slots (2 outputs).
+	// DefaultFundingTreeWidth pre-mints 31 equal-valued 1-sat outputs per funding.Tree
+	// (31 carrier slots + 1 P2PKH change output = 32 total tx outputs == bstack.MaxUnminedFundingTreeOutputs,
+	// giving ~4x carrier capacity per unmined hop while downsizing to 8..16 on <1,500-sat micro-wallets).
+	DefaultFundingTreeWidth = bstack.MaxUnminedFundingTreeOutputs - 1
+	// DefaultFundingTreeAheadThreshold pre-mints the next funding.Tree at <=25% remaining slots (7 outputs).
 	DefaultFundingTreeAheadThreshold = DefaultFundingTreeWidth / 4
 	carrierTreeKVKey                 = "carrier_funding_tree_bcommon_v2"
 )
@@ -123,8 +123,16 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 	if count <= 0 {
 		count = m.width
 	}
-	if bal, err := m.port.BalanceChecked(ctx); err == nil && bal > 0 && bal < 500 && count > 16 {
-		count = 16
+	if bal, err := m.port.BalanceChecked(ctx); err == nil && bal > 0 {
+		switch {
+		case bal < 800 && count > 8:
+			count = 8
+		case bal < 1_500 && count > 16:
+			count = 16
+		}
+	}
+	if count >= bstack.MaxUnminedFundingTreeOutputs {
+		count = bstack.MaxUnminedFundingTreeOutputs - 1
 	}
 	outputs := make([]*transaction.TransactionOutput, count)
 	for i := range outputs {

@@ -151,18 +151,19 @@ func verifySaleDeliverySPV(
 		return nil, "seller SPV ProofBundle leaf mismatches signed offer leaf"
 	}
 	vr, anchorMemo := runSaleProofBundleCheck(ctx, mem, *proofBundle, isLive)
-	zeroConfAnchorOK := isZeroConfAnchorAllowed(isLive, vr, pol, chosen.PriceSats)
+	zeroConfAnchorOK := isZeroConfAnchorAllowed(vr, pol, chosen.PriceSats)
 	if !vr.OK && !zeroConfAnchorOK {
 		return nil, fmt.Sprintf("seller SPV ProofBundle invalid (%s: %s)", vr.Reason, vr.Detail)
 	}
-	if isLive && !vr.Settled {
-		if !zeroConfAnchorOK {
-			return nil, "seller SPV ProofBundle is not settled in a mined block"
-		}
-		if mem != nil && mem.DB() != nil {
-			if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil { //nolint:contextcheck // external non-ctx dependency
-				return nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
+	if !vr.Settled {
+		if zeroConfAnchorOK {
+			if mem != nil && mem.DB() != nil {
+				if rErr := RecordProofUpgradeOwed(mem.DB(), dealID, "buyer", chosen.Pub, proofBundle.Anchor.TxID, chosen.PriceSats); rErr != nil { //nolint:contextcheck // external non-ctx dependency
+					return nil, "record proof_upgrade_owed obligation failed: " + rErr.Error()
+				}
 			}
+		} else if isLive {
+			return nil, "seller SPV ProofBundle is not settled in a mined block"
 		}
 	}
 	return anchorMemo, ""
@@ -179,8 +180,8 @@ func runSaleProofBundleCheck(ctx context.Context, mem *memory.Service, pb contra
 	return vr, anchorMemo
 }
 
-func isZeroConfAnchorAllowed(isLive bool, vr contracts.VerifyResult, pol *Policy, priceSats uint64) bool {
-	if !isLive || vr.OK || !vr.AncestryVerified || pol == nil {
+func isZeroConfAnchorAllowed(vr contracts.VerifyResult, pol *Policy, priceSats uint64) bool {
+	if vr.OK || !vr.AncestryVerified || pol == nil {
 		return false
 	}
 	if vr.Reason != "Unsettled" && vr.Reason != "InsufficientDepth" {

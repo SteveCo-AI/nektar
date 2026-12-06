@@ -323,17 +323,19 @@ func (t *WitnessedTracker) fetchAndLinkHeaderShared(ctx context.Context, height 
 		if hit, ok := t.getCachedHeader(height); ok {
 			return hit, nil
 		}
-		timeout := 15 * time.Second
-		if dl, hasDL := ctx.Deadline(); hasDL {
-			if rem := time.Until(dl); rem > 0 && rem < timeout {
-				timeout = rem
-			}
-		}
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		// Never shrink the shared singleflight fetch budget to a single caller's short remaining
+		// deadline (individual callers already select on <-ctx.Done() below), and only arm the
+		// 15s airplane-mode circuit breaker when no online chain tip has ever been observed.
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		entry, _, err := t.fetchAndLinkHeader(sfCtx, height, true)
 		if err != nil && errors.Is(err, ErrHeaderQuorumUnavailable) {
-			t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+			t.mu.RLock()
+			hasTip := t.cachedTip > 0
+			t.mu.RUnlock()
+			if !hasTip {
+				t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+			}
 		} else if err == nil {
 			t.offlineUntilUnixNano.Store(0)
 		}
@@ -483,17 +485,16 @@ func (t *WitnessedTracker) CurrentHeight(ctx context.Context) (uint32, error) {
 		return 0, ErrHeaderQuorumUnavailable
 	}
 	ch := t.tipSF.DoChan("tip", func() (any, error) {
-		timeout := 15 * time.Second
-		if dl, hasDL := ctx.Deadline(); hasDL {
-			if rem := time.Until(dl); rem > 0 && rem < timeout {
-				timeout = rem
-			}
-		}
-		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		h, err := t.fetchCurrentHeightUncached(sfCtx)
 		if err != nil && errors.Is(err, ErrHeaderQuorumUnavailable) {
-			t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+			t.mu.RLock()
+			hasTip := t.cachedTip > 0
+			t.mu.RUnlock()
+			if !hasTip {
+				t.offlineUntilUnixNano.Store(time.Now().Add(15 * time.Second).UnixNano())
+			}
 		} else if err == nil {
 			t.offlineUntilUnixNano.Store(0)
 		}

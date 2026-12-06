@@ -279,7 +279,7 @@ func (p *Port) Broadcast(ctx context.Context, tx *transaction.Transaction, feeSa
 			return "", err
 		}
 	}
-	if p.testChain != nil {
+	if p.testChain != nil && p.broadcaster == nil {
 		return p.broadcastTestChainTx(tx, txid)
 	}
 	return p.broadcastLiveTx(ctx, tx, txid)
@@ -380,7 +380,7 @@ func (p *Port) RelayExternalTx(ctx context.Context, tx *transaction.Transaction)
 	if p.testChain != nil && p.broadcaster == nil {
 		return p.relayExternalTestChainTx(tx)
 	}
-	if p.network == "memory" {
+	if p.network == "memory" && p.broadcaster == nil {
 		return nil
 	}
 	if p.broadcaster == nil {

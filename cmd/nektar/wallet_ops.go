@@ -283,14 +283,16 @@ func walletFuel(args []string) error {
 	fs := flag.NewFlagSet("wallet fuel", flag.ExitOnError)
 	target := fs.Int("target", 24, "Target number of spendable fuel UTXOs")
 	sats := fs.Uint64("sats", 2000, "Satoshis per fuel UTXO")
+	warmPostage := fs.Bool("warm-postage", true, "Also pre-mint nk/bb carrier postage trees when daemon is active")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
 		out, err := callLiveWallet(info, http.MethodPost, "/v1/wallet/fuel", map[string]any{
-			"target": *target,
-			"sats":   *sats,
+			"target":      *target,
+			"sats":        *sats,
+			"warmPostage": *warmPostage,
 		})
 		if err != nil {
 			return err

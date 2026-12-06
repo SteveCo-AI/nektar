@@ -6,8 +6,10 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -173,6 +175,54 @@ func TestPeerPushHubSubSecondReplicationAndNoPingPong(t *testing.T) {
 	}
 
 	_ = funding.Tree{} // ensure funding import check
+}
+
+func TestPeerPushHubTransatlanticBurstZeroShed(t *testing.T) {
+	ctx := context.Background()
+	var received atomic.Uint64
+	peerTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(PushHopHeader) != "1" {
+			http.Error(w, "missing push hop header", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		time.Sleep(85 * time.Millisecond) // simulated EU <-> US RTT
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer peerTS.Close()
+
+	pusher := newPeerPushHub(
+		ctx,
+		[]string{peerTS.URL},
+		nil,
+		&http.Client{Timeout: 5 * time.Second},
+		defaultPeerPushWorkers,
+	)
+	if pusher == nil {
+		t.Fatal("expected non-nil peerPushHub")
+	}
+	defer pusher.Close()
+
+	const total = 120
+	payload := []byte("simulated-atomic-beef-carrier-payload")
+	start := time.Now()
+	for range total {
+		pusher.Offer([]string{"tm_nektar_main_a"}, payload)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if received.Load() == total && pusher.Stats().Sent == total {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st := pusher.Stats()
+	if st.Shed != 0 || st.Errors != 0 || st.Sent != total || received.Load() != total {
+		t.Fatalf("transatlantic burst mismatch: received=%d stats=%+v", received.Load(), st)
+	}
+	t.Logf("replicated %d carriers across 85ms simulated WAN in %s (stats=%+v)", total, time.Since(start).Round(time.Millisecond), st)
 }
 
 func hexEncode(b []byte) string {

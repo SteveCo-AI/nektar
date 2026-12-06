@@ -58,39 +58,25 @@ var canonicalCLICommands = map[string]func([]string) error{
 	"ops":    cmdOps,
 }
 
-type legacyAlias struct {
-	fn          func([]string) error
-	replacement string
-	silent      bool // true for protocol/runtime entrypoints (stdio MCP, IDE hooks, OS service runner, detached serve)
+// runtimeEntrypoints preserves machine-invoked protocol/infra entrypoints
+// (IDE stdio `nektar mcp`, IDE `nektar hook`, systemd/Docker `nektar serve` / `nektar service`, CI `nektar version`)
+// without polluting the 13-command user-facing `nektar --help`.
+var runtimeEntrypoints = map[string]func([]string) error{
+	"mcp":     cmdMCP,
+	"hook":    cmdHook,
+	"serve":   cmdServe,
+	"service": cmdService,
+	"version": cmdVersion,
 }
 
-// legacyCLIAliases preserves high-muscle-memory commands and machine-invoked entrypoints
-// (e.g. IDE stdio `nektar mcp`, Claude/Cursor `nektar hook ...`, OS `nektar service run`) without cluttering `nektar --help`.
-var legacyCLIAliases = map[string]legacyAlias{
-	"mcp":            {fn: cmdMCP, replacement: "nektar dock mcp", silent: true},
-	"hook":           {fn: cmdHook, replacement: "nektar dock hook", silent: true},
-	"serve":          {fn: cmdServe, replacement: "nektar up --foreground", silent: true},
-	"service":        {fn: cmdService, replacement: "nektar ops service", silent: true},
-	"version":        {fn: cmdVersion, replacement: "nektar ops version", silent: true},
-	"init":           {fn: cmdInit, replacement: "nektar up --offline"},
-	"stop":           {fn: cmdStop, replacement: "nektar down"},
-	"open":           {fn: cmdOpen, replacement: "nektar up --open"},
-	"recall":         {fn: cmdRecall, replacement: "nektar mem recall"},
-	"buy":            {fn: cmdBuy, replacement: "nektar market buy"},
-	"sell":           {fn: cmdSell, replacement: "nektar market sell"},
-	"switch-network": {fn: cmdSwitchNetwork, replacement: "nektar wallet network"},
-	"peers":          {fn: cmdPeers, replacement: "nektar hub list"},
-	"check-mainnet":  {fn: cmdCheckMainnet, replacement: "nektar doctor --mainnet"},
-}
-
-func resolveCLICommand(name string) (func([]string) error, *legacyAlias, bool) {
+func resolveCLICommand(name string) (func([]string) error, bool) {
 	if fn, ok := canonicalCLICommands[name]; ok {
-		return fn, nil, true
+		return fn, true
 	}
-	if al, ok := legacyCLIAliases[name]; ok {
-		return al.fn, &al, true
+	if fn, ok := runtimeEntrypoints[name]; ok {
+		return fn, true
 	}
-	return nil, nil, false
+	return nil, false
 }
 
 func main() {
@@ -104,7 +90,7 @@ func main() {
 	args := os.Args[2:]
 	if cmd == "-h" || cmd == "--help" || cmd == "help" {
 		if len(args) > 0 {
-			if subFn, _, subOK := resolveCLICommand(args[0]); subOK {
+			if subFn, subOK := resolveCLICommand(args[0]); subOK {
 				helpArgs := append([]string(nil), args[1:]...)
 				helpArgs = append(helpArgs, "--help")
 				if err := subFn(helpArgs); err != nil && !errors.Is(err, flag.ErrHelp) {
@@ -124,13 +110,10 @@ func main() {
 		}
 		return
 	}
-	fn, alias, ok := resolveCLICommand(cmd)
+	fn, ok := resolveCLICommand(cmd)
 	if !ok {
 		printUsage()
 		os.Exit(2)
-	}
-	if alias != nil && !alias.silent && isInteractiveTerminal() {
-		fmt.Fprintf(os.Stderr, "note: `nektar %s` moved to `%s` (alias kept for compatibility)\n", cmd, alias.replacement)
 	}
 	if err := fn(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

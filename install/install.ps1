@@ -76,7 +76,9 @@ try {
   if (Test-Path $destExe) {
     # Stop any running Nektar background daemon so replacing nektar.exe never hits Windows file-lock Access Denied.
     foreach ($net in @('testnet', 'main')) {
-      try { & $destExe stop --network $net 2>$null | Out-Null } catch {}
+      try { & $destExe down --network $net 2>$null | Out-Null } catch {
+        try { & $destExe stop --network $net 2>$null | Out-Null } catch {}
+      }
     }
     Start-Sleep -Milliseconds 300
     try {
@@ -135,10 +137,10 @@ if ($shouldUp) {
   }
   & $exe @upArgs
   if ($Embed) {
-    & $exe embed setup
+    & $exe mem embed setup
   }
 } elseif ($Embed) {
-  & $exe embed setup
+  & $exe mem embed setup
 } elseif ($Dock) {
   & $exe dock auto
 } else {

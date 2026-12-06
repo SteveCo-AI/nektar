@@ -45,19 +45,6 @@ nektar.run {
 	log {
 		output discard
 	}
-	# Clean HTTP 301 redirects for consolidated documentation pages
-	redir /docs/memories.html /docs/#memories permanent
-	redir /docs/boxes.html /docs/#boxes permanent
-	redir /docs/capsules.html /docs/#capsules permanent
-	redir /docs/buy-and-sell.html /docs/#capsules permanent
-	redir /docs/dock.html /docs/#dock permanent
-	redir /docs/claude-code.html /docs/#dock permanent
-	redir /docs/codex.html /docs/#dock permanent
-	redir /docs/cursor-vscode.html /docs/#dock permanent
-	redir /docs/hermes-openclaw.html /docs/#dock permanent
-	redir /docs/operate.html /docs/#operate permanent
-	redir /docs/run-a-hub.html /docs/#hub permanent
-	redir /docs/run-an-agent.html /docs/#operate permanent
 
 	# Block /admin/* unconditionally; allow Bearer-authenticated /metrics (constant-time verified by Nektar)
 	import metrics_guard

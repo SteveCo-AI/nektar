@@ -98,7 +98,7 @@ func TestCLIHelpCoversAllCommandsAndSubcommands(t *testing.T) {
 
 	for _, argv := range helpInvocations {
 		cmdName := argv[0]
-		fn, _, ok := resolveCLICommand(cmdName)
+		fn, ok := resolveCLICommand(cmdName)
 		if !ok {
 			t.Fatalf("resolveCLICommand(%q) failed", cmdName)
 		}
@@ -114,11 +114,15 @@ func TestCLIHelpCoversAllCommandsAndSubcommands(t *testing.T) {
 		}
 	}
 
-	// 3. Machine-invoked legacy aliases (mcp, hook, serve, service) remain silent & resolvable.
-	for _, silentCmd := range []string{"mcp", "hook", "serve", "service", "version"} {
-		_, alias, ok := resolveCLICommand(silentCmd)
-		if !ok || alias == nil || !alias.silent {
-			t.Errorf("expected %q to resolve as a silent backward-compatible alias", silentCmd)
+	// 3. Machine-invoked runtime entrypoints remain resolvable; deleted legacy interactive aliases must NOT resolve.
+	for _, rtCmd := range []string{"mcp", "hook", "serve", "service", "version"} {
+		if _, ok := resolveCLICommand(rtCmd); !ok {
+			t.Errorf("expected runtime entrypoint %q to resolve", rtCmd)
+		}
+	}
+	for _, removed := range []string{"init", "stop", "open", "recall", "buy", "sell", "switch-network", "peers", "check-mainnet"} {
+		if _, ok := resolveCLICommand(removed); ok {
+			t.Errorf("expected deleted legacy alias %q to not resolve", removed)
 		}
 	}
 }

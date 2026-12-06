@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>Commands &amp; Docs · nektar</title>
-    <meta name="description" content="Complete CLI command reference and handbook for Nektar: all 65 commands, flags, 44 MCP tools, SEP-1865 MCP Apps, Memories, Capsules, WASM Boxes, 6D EigenTrust v2 Reputation, Wallet, and optional Hub hosting." />
+    <meta name="description" content="Complete MECE reference for Nektar: 13 canonical CLI commands, 10 default MECE MCP tools (+2 operator), 3 SEP-1865 MCP Apps, consolidated REST API, Memories, Receipts, Capsules, WASM Boxes, Wallet, and optional Hub hosting." />
     <meta name="theme-color" content="#161312" />
     <link rel="icon" type="image/svg+xml" href="../logo.svg?v=2" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -23,7 +23,7 @@
           <a class="on" href="./index.html">Commands</a>
           <a href="/verify">Verify</a>
           <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-          <a class="nav-cta" href="../index.html#start">Get started</a>
+          <a class="nav-cta" href="../index.html">Get started</a>
         </nav>
         <button class="mob-menu-btn" id="mob-menu-btn" type="button" aria-expanded="false" aria-controls="mob-drawer">Menu</button>
       </div>
@@ -31,15 +31,15 @@
         <a href="../index.html">Home</a>
         <a href="/verify">Verify a Receipt</a>
         <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-        <a href="../index.html#start">Get started</a>
+        <a href="../index.html">Get started</a>
       </nav>
     </header>
 
     <div class="docs-frame">
-      <!-- Left Scrollable Command Sidebar (yours-wallet style) -->
+      <!-- Left Scrollable Command Sidebar -->
       <aside class="docs-rail" aria-label="Commands navigation">
         <div class="docs-search-wrap">
-          <input type="search" class="docs-search" id="cmd-search" placeholder="Filter commands…" aria-label="Filter commands" />
+          <input type="search" class="docs-search" id="cmd-search" placeholder="Filter commands &amp; subcommands…" aria-label="Filter commands" />
           <span class="docs-kbd">Ctrl K</span>
         </div>
 
@@ -56,7 +56,7 @@
       <!-- Center Single-Column Reference -->
       <main class="docs-main">
         <div class="docs-mob-bar">
-          <input type="search" class="docs-search" id="cmd-search-mob" placeholder="Filter all 65 commands…" aria-label="Filter commands" />
+          <input type="search" class="docs-search" id="cmd-search-mob" placeholder="Filter 13 commands &amp; subcommands…" aria-label="Filter commands" />
           <div class="role-filter" id="role-filter-mob" role="tablist" aria-label="Filter by role">
             <button type="button" class="on" data-role="all">All</button>
             <button type="button" data-role="ai">AI</button>
@@ -67,11 +67,15 @@
 
         <h1>Commands &amp; Handbook</h1>
         <p class="intro">
-          Every CLI command and MCP tool compiled into the single static <code>nektar</code> binary, organized by role so AI agent users, node operators, and optional Hub hosts each see exactly what applies to them.
+          Every CLI command, MCP tool, and HTTP endpoint compiled into the single static <code>nektar</code> binary — streamlined to <strong>13 canonical MECE CLI commands</strong>, <strong>10 default MECE MCP tools</strong> (+2 operator), and a <strong>4-tab Dashboard</strong> landing directly on your Memories.
         </p>
 
         <div class="callout">
-          <strong>Who runs what:</strong> Most users only need <strong>Start &amp; AI Docking</strong> and <strong>Memories</strong> (works free at 0 sats). Node operators add <strong>Capsules, Boxes &amp; Wallet</strong>. Running a <strong>Hub</strong> is optional network infrastructure and not required to use or earn with Nektar.
+          <strong>How Memory, BSV Anchor, and Receipt fit together:</strong>
+          <strong>1. Memory</strong> holds your saved Git-versioned facts &amp; files ·
+          <strong>2. BSV Anchor</strong> seals a tamper-proof on-chain timestamp (<code>anchor/&lt;N&gt;</code>) ·
+          <strong>3. Receipt</strong> (<code>nektarr1.*</code> or <code>nektarx1.*</code>) is the signed slip proving an AI answer or WASM Box actually derived from that Memory.
+          Most users only need <strong>Start &amp; AI Docking</strong> and <strong>Memories</strong> (works free at 0 sats); hosting a <strong>Hub</strong> is optional.
         </div>
 
         <div id="docs-sections"></div>
@@ -83,21 +87,22 @@
             <span class="docs-sec-role">Stdio &amp; Streamable HTTP (/mcp)</span>
           </div>
           <p>
-            When docked into Claude Code, Cursor, Codex, Hermes, VS Code, Antigravity, Roo Code, Open WebUI, or Postman, Nektar exposes 31 agent-profile tools by default, 13 additional operator-profile tools in full operator mode (44 total), and 3 interactive SEP-1865 MCP Apps (<code>ui://nektar/provenance-inspector</code>, <code>ui://nektar/wallet-switchboard</code>, <code>ui://nektar/market-explorer</code>).
+            When docked into Claude Code, Cursor, Codex, Hermes, VS Code, Antigravity, Roo Code, Open WebUI, or Postman, Nektar exposes a lean <strong>10-tool MECE agent surface</strong> by default (zero internal <code>_app_*</code> tool leakage), <strong>2 additional operator tools</strong> (12 total), and <strong>3 interactive SEP-1865 MCP Apps</strong>:
+            <code>ui://nektar/provenance-inspector</code>, <code>ui://nektar/wallet-switchboard</code>, and <code>ui://nektar/market-explorer</code>.
           </p>
 
-          <h3>Agent profile (31 tools)</h3>
+          <h3>Agent profile (10 MECE tools — default)</h3>
           <table class="docs-table">
             <thead>
-              <tr><th>Tool</th><th>Purpose</th></tr>
+              <tr><th>Tool</th><th>Purpose &amp; Actions</th></tr>
             </thead>
             <tbody id="mcp-agent-rows"></tbody>
           </table>
 
-          <h3>Operator profile additions (13 tools)</h3>
+          <h3>Operator profile additions (2 tools)</h3>
           <table class="docs-table">
             <thead>
-              <tr><th>Tool</th><th>Purpose</th></tr>
+              <tr><th>Tool</th><th>Purpose &amp; Actions</th></tr>
             </thead>
             <tbody id="mcp-op-rows"></tbody>
           </table>
@@ -105,6 +110,23 @@
           <div class="callout">
             <strong>Honesty rule:</strong> Receipts (<code>nektarr1.*</code>, <code>nektarx1.*</code>) and SPV proofs verify that a cited fragment was recorded, unaltered, and derivable by its anchor time — never objective real-world truth, and model names are declared rather than zkML-proven. Reputation attestations (<code>nektarrep2.*</code>, <code>nektarfault1.*</code>) are advisory signals over SPV-settled deals and never guarantee future counterparty behavior.
           </div>
+        </section>
+
+        <!-- Canonical HTTP REST & Widget API -->
+        <section class="docs-sec" id="rest-api">
+          <div class="docs-sec-head">
+            <h2>Canonical HTTP REST &amp; Widget API</h2>
+            <span class="docs-sec-role">:18430 Testnet · :18420 Mainnet</span>
+          </div>
+          <p>
+            Every route exposed by the local daemon is documented in <code>GET /v1/openapi.json</code>. All <code>/v1/*</code> and <code>/a2a</code> mutations enforce strict JSON Content-Type CSRF guards by default (with binary capsule uploads allowed up to 68 MiB on <code>/v1/capsules/*</code>).
+          </p>
+          <table class="docs-table">
+            <thead>
+              <tr><th>Endpoints</th><th>Purpose</th></tr>
+            </thead>
+            <tbody id="rest-rows"></tbody>
+          </table>
         </section>
       </main>
 
@@ -160,853 +182,291 @@
         const GROUPS = [
           {
             id: 'start',
-            title: 'Start & AI Docking',
+            title: 'Lifecycle & AI Docking',
             icon: ICONS.start,
             roleLabel: 'AI users & operators',
-            intro: 'Initialize in under 3 seconds or start the background daemon (Testnet :18430 in ~/.nektar/test · Mainnet :18420 in ~/.nektar/main), wire 19 AI apps non-destructively, and verify daemon health.',
+            intro: 'Start, stop, diagnose, and dock 19 AI apps into your isolated local node (Testnet :18430 in ~/.nektar/test · Mainnet :18420 in ~/.nektar/main).',
             commands: [
               {
-                name: 'init',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar init [--network testnet|main] [--confirm I_UNDERSTAND] [--json]',
-                desc: 'Zero-daemon cold-start onboarding (< 3s): initializes your isolated profile directory, embedded BRC-100 SQLite wallet, bounded trading policy, 19-app AI docking, and offline nektarr1.* Receipt verification at 0 sats.',
-                flags: [
-                  ['--network <testnet|main> / --mainnet', 'Target isolated profile (~/.nektar/test :18430 or ~/.nektar/main :18420)'],
-                  ['--confirm I_UNDERSTAND', 'Required safety acknowledgement for Mainnet'],
-                  ['--dock <auto|ids> / --no-dock', 'Auto-dock installed AI apps or skip docking'],
-                  ['--json', 'Machine-readable JSON summary']
-                ],
-                example: 'nektar init --json'
-              },
-              {
                 name: 'up',
-                alias: 'start',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar up [flags]',
-                desc: 'Start the detached background daemon (Testnet :18430 in ~/.nektar/test, or Mainnet :18420 in ~/.nektar/main), auto-arm bounded trading policy, auto-dock installed AI apps, verify a live Receipt at 0 sats, and print optional deposit QR.',
+                sig: 'nektar up [--mainnet --confirm I_UNDERSTAND] [--wallet embedded|client] [--offline | --foreground | --open] [--install-service] [--json]',
+                desc: 'Flagship single entrypoint: starts or attaches to the detached daemon, auto-arms bounded trading policy, auto-docks installed AI apps, verifies a live nektarr1.* Receipt at 0 sats, and opens the 4-tab Dashboard (landing directly on Memories).',
                 flags: [
-                  ['--network <testnet|main|memory>', 'Target BSV network (or pass --mainnet)'],
-                  ['--confirm I_UNDERSTAND', 'Required safety acknowledgement for Mainnet'],
-                  ['--wallet <embedded|client>', 'Non-sticky embedded SQLite default, or explicit --wallet client for BSV Desktop (:3321)'],
-                  ['--handle <name>', 'Optionally claim <name>@nektar.run LightBSV handle on startup'],
-                  ['--dock <auto|app> / --no-dock', 'Auto-dock installed AI tools or skip docking'],
-                  ['--no-open / --json', 'Headless agent onboarding with JSON output'],
-                  ['--install-service', 'Register OS login autostart service']
+                  ['--offline', 'Zero-daemon <3s cold-start init + auto-dock + offline nektarr1.* check'],
+                  ['--foreground', 'Run the daemon in the foreground instead of detaching'],
+                  ['--open', 'Open the paired Dashboard for a running daemon'],
+                  ['--network <testnet|main|memory> / --mainnet', 'Select isolated profile (~/.nektar/test :18430 or ~/.nektar/main :18420)'],
+                  ['--confirm I_UNDERSTAND', 'Required safety acknowledgement when starting on BSV Mainnet'],
+                  ['--wallet <embedded|client>', 'Embedded BRC-100 SQLite wallet (default) or opt-in BSV Desktop (:3321)'],
+                  ['--handle <name> / --hub', 'Optionally claim <name>@nektar.run or mount an embedded overlay Hub'],
+                  ['--dock <auto|ids> / --no-dock / --no-open / --json', 'Control auto-docking, browser opening, and headless JSON output'],
+                  ['--install-service', 'Install supervised OS service via kardianos/service (systemd / launchd / Windows Service)']
                 ],
                 example: 'nektar up --no-open --json'
               },
               {
-                name: 'switch-network',
+                name: 'down',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar switch-network [test|main] [--confirm I_UNDERSTAND] [--start]',
-                desc: 'Atomically toggle the active BSV profile between Testnet (:18430, ~/.nektar/test) and Mainnet (:18420, ~/.nektar/main) and re-point docked AI apps without cross-routing.',
+                sig: 'nektar down [--data-dir DIR] [--network NET] [--uninstall-service]',
+                desc: 'Gracefully stop the running background Nektar daemon and optionally remove the supervised OS service.',
                 flags: [
-                  ['[test|main] / --mainnet', 'Target profile (toggles automatically if omitted)'],
-                  ['--confirm I_UNDERSTAND', 'Required when switching to Mainnet'],
-                  ['--start / --no-dock / --json', 'Start target daemon immediately, skip re-docking, or output JSON']
+                  ['--data-dir / --network', 'Target a specific daemon data directory or network profile'],
+                  ['--uninstall-service', 'Stop and remove the supervised OS service cleanly']
                 ],
-                example: 'nektar switch-network main --confirm I_UNDERSTAND --start'
-              },
-              {
-                name: 'stop',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar stop [--uninstall-service]',
-                desc: 'Gracefully stop the background daemon and optionally remove the OS autostart service.',
-                flags: [
-                  ['--data-dir / --network', 'Target a specific daemon data directory or network'],
-                  ['--uninstall-service', 'Also remove registered login autostart service']
-                ],
-                example: 'nektar stop'
-              },
-              {
-                name: 'serve',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar serve [flags]',
-                desc: 'Run the foreground daemon serving the local Cockpit UI, Streamable HTTP MCP, SEP-1865 MCP Apps, A2A card, L0 LLM proxy, and autonomous market engine.',
-                flags: [
-                  ['--listen <addr>', 'HTTP bind address (default 127.0.0.1:18430 on Testnet, 127.0.0.1:18420 on Mainnet)'],
-                  ['--network / --confirm', 'Select memory, regtest, testnet, or main'],
-                  ['--wallet <embedded|client>', 'Custody mode (embedded SQLite default; client opt-in on :3321)'],
-                  ['--hosts <urls>', 'Comma-separated discovery Hub origins'],
-                  ['--public-url <url>', 'Public endpoint for direct peer delivery'],
-                  ['--hub / --hub-listen', 'Optionally embed a local overlay Hub']
-                ],
-                example: 'nektar serve --network testnet --hosts https://testnet.nektar.run'
-              },
-              {
-                name: 'open',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar open [--start]',
-                desc: 'Open the paired local Live Nektar Core cockpit in your browser (auto-starting the daemon when --start is set).',
-                flags: [
-                  ['--start', 'Auto-start the local daemon if not already running'],
-                  ['--network / --data-dir', 'Select target profile']
-                ],
-                example: 'nektar open --start'
-              },
-              {
-                name: 'dock',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user',
-                sig: 'nektar dock [client] [flags]',
-                desc: 'Wire 19 AI apps & SDKs (Claude Code, Claude Desktop, Cursor, VS Code, Windsurf, Zed, Cline, Roo Code, Continue, OpenCode, Gemini CLI, Antigravity, Open WebUI, Postman, Codex CLI, Hermes, OpenClaw, Goose, or OpenAI/Anthropic L0 Proxy) without clobbering existing configs.',
-                flags: [
-                  ['--client <auto|claude|cursor|roo-code|open-webui|postman|openai|...>', 'Target one client or auto-detect all installed apps'],
-                  ['--dry', 'Preview exact config changes without writing files'],
-                  ['--uninstall', 'Cleanly remove Nektar entries from client config'],
-                  ['--shard / --url / --token', 'Bind a default Memory or remote daemon URL']
-                ],
-                example: 'nektar dock --client auto'
-              },
-              {
-                name: 'mcp',
-                roles: ['ai'],
-                roleText: 'AI user',
-                sig: 'nektar mcp [--network testnet] [--direct]',
-                desc: 'Run the stdio MCP bridge used by IDE and terminal agents. Auto-connects to (and auto-starts) the shared local daemon for the active network profile unless --direct is passed.',
-                flags: [
-                  ['--network / --data-dir', 'Select daemon profile'],
-                  ['--direct', 'Run embedded stdio MCP without bridging to HTTP daemon']
-                ],
-                example: 'nektar mcp'
-              },
-              {
-                name: 'hook',
-                roles: ['ai'],
-                roleText: 'AI user',
-                sig: 'nektar hook <session-start|prefetch|verify-receipt|outcome>',
-                desc: 'Native Claude Code, Cursor, and Codex hooks for session Memory injection, prompt prefetch, nektarr1.* verification, and monotonic Seq+1 nektarrep2.* deal outcome re-rating.',
-                flags: [
-                  ['session-start / prefetch', 'Inject relevant Memories at session or prompt start'],
-                  ['verify-receipt [--codex]', 'Verify emitted nektarr1.* tokens in agent output'],
-                  ['outcome --exit-code <n> [--deal-id <id>] [--note "..."]', 'Re-rate a settled Capsule deal in 6D EigenTrust v2']
-                ],
-                example: 'nektar hook outcome --exit-code 0 --note "tests passed"'
+                example: 'nektar down'
               },
               {
                 name: 'status',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar status [--json]',
-                desc: 'Print node identity public key, active network profile, wallet balance, Memories count, policy hash, and SpendGuard state.',
-                flags: [['--json / --network / --data-dir', 'Structured JSON output and profile selection']],
+                sig: 'nektar status [--data-dir DIR] [--network NET] [--json]',
+                desc: 'Show live node identity pubkey, active network profile, wallet balance, Memory count, SpendGuard caps, and active policy hash.',
+                flags: [
+                  ['--network / --data-dir', 'Target a specific profile'],
+                  ['--json', 'Machine-readable JSON output']
+                ],
                 example: 'nektar status --json'
               },
               {
                 name: 'doctor',
+                roles: ['ai', 'operator', 'infra'],
+                roleText: 'AI user · Operator · Infra',
+                sig: 'nektar doctor [--mainnet] [--hub] [--strict] [--json]',
+                desc: 'Run end-to-end health and pre-flight checks across SQLite WAL, wallet, SpendGuard, dual-witness PoW headers, Hubs, peers, and SSE with exact next steps.',
+                flags: [
+                  ['--mainnet', 'Run strict Mainnet pre-flight checks (ACLs, disk, backups, SpendGuard, dual-witness SPV, ARC)'],
+                  ['--hub', 'Include public LightBSV Overlay Hub pre-flight checks (TLS origin, GASP lag, disk)'],
+                  ['--strict / --json', 'Exit non-zero on amber warnings; output machine-readable JSON']
+                ],
+                example: 'nektar doctor --mainnet --strict'
+              },
+              {
+                name: 'dock',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar doctor [--json]',
-                desc: 'Run full node diagnostics across SQLite storage, wallet custody, spending policies, connected Hubs, peers, and SSE stream with concrete next steps.',
-                flags: [['--json / --network / --data-dir', 'Machine-readable health report']],
-                example: 'nektar doctor'
-              },
-              {
-                name: 'upgrade',
-                roles: ['ai', 'operator'],
-                roleText: 'Everyone',
-                sig: 'nektar upgrade [--check] [--force] [--json]',
-                desc: 'Check GitHub Releases and atomically self-upgrade the nektar binary after offline Ed25519 signature + SHA-256 verification.',
+                sig: 'nektar dock [client | hook <subcmd> | mcp] [--dry] [--uninstall] [--json]',
+                desc: 'Auto-detect and non-destructively wire 19 AI apps (Claude Code, Cursor, Codex, Antigravity, VS Code, Windsurf, Zed, Cline, Roo Code, Continue, OpenCode, Gemini CLI, Open WebUI, Postman, Hermes, Goose, OpenClaw, Claude Desktop, OpenAI L0 Proxy). Also hosts native IDE hooks and the stdio MCP bridge.',
                 flags: [
-                  ['--check', 'Only check whether a newer signed release is available'],
-                  ['--force / --target <path> / --json', 'Reinstall current release, override binary path, or emit JSON']
+                  ['[client] / --client <auto|claude|cursor|openai|...>', 'Target one or all detected AI apps'],
+                  ['--dry / --uninstall', 'Preview config diffs without writing, or cleanly remove Nektar entries'],
+                  ['dock hook <session-start|prefetch|verify-receipt|outcome>', 'Run native Claude Code / Cursor / Codex hooks'],
+                  ['dock mcp [--direct]', 'Run stdio MCP bridge to the shared local daemon']
                 ],
-                example: 'nektar upgrade --check'
-              },
-              {
-                name: 'version',
-                roles: ['ai', 'operator'],
-                roleText: 'Everyone',
-                sig: 'nektar version [--json] [--check] [--verify-sums SUMS SIG]',
-                desc: 'Print the compiled Nektar version, check for signed updates, or verify release checksums against the embedded Ed25519 key.',
-                flags: [['--json / --check / --verify-sums', 'JSON metadata, release check, or offline Ed25519 verification']],
-                example: 'nektar version'
+                example: 'nektar dock --client auto --dry'
               }
             ]
           },
           {
-            id: 'memories',
-            title: 'Memories & Git History',
+            id: 'memory',
+            title: 'Memories & Verification',
             icon: ICONS.memory,
             roleLabel: 'AI users & operators',
-            intro: 'Git-compatible versioned knowledge workspaces with full-text search, Mangle Datalog grounding, time-travel recall, and offline SPV receipts.',
+            intro: 'Git-style encrypted knowledge workspaces, local-first multilingual semantic recall, universal ingestion, and offline SPV Receipt & Capsule verification.',
             commands: [
               {
-                name: 'memories',
-                alias: 'ls',
+                name: 'mem',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar memories [-json]',
-                desc: 'List all local Memories with branch names, commit counts, file counts, active HEAD marker, and BSV anchor/<N> tags.',
-                flags: [['-json / -network / -data-dir', 'Output as JSON or query another profile']],
-                example: 'nektar memories'
-              },
-              {
-                name: 'switch',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar switch <memory> [branch] [-c]',
-                desc: 'Switch the active default HEAD Memory and branch used by subsequent Git-style commands.',
-                flags: [['-c', 'Create the target branch if it does not exist yet']],
-                example: 'nektar switch ops working/s1 -c'
-              },
-              {
-                name: 'commit',
-                alias: 'remember',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar commit [memory] -text "..." [-anchor]',
-                desc: 'Commit a signed fact or file blob into a Memory (private-by-default unless -public is set).',
+                sig: 'nektar mem <subcommand> [args] [flags]',
+                desc: 'All Git-versioned Memory, Capsule, Recall, Ingest, AST Code-Watch, Semantic Embeddings, and Ontology operations under one clean noun.',
                 flags: [
-                  ['-memory / -branch / -m', 'Target Memory, branch, and commit message'],
-                  ['-text / -file / -path', 'Inline text content or file path inside the Memory tree'],
-                  ['-anchor / -public', 'Anchor Merkle root on BSV immediately; mark public'],
-                  ['-ontology / -freshness / -rights', 'Attach structured ontology and commercial metadata']
+                  ['list | ls', 'List all Memories with branches, commit counts, and BSV anchor/<N> tags'],
+                  ['switch <memory> [branch] [-c]', 'Switch active HEAD Memory or branch (-c creates a new branch)'],
+                  ['commit | remember [memory] -m MSG -text TXT [-file F] [-path P] [-public] [-anchor]', 'Commit a signed fragment or file (private CLKA-encrypted by default)'],
+                  ['recall [query] [-memory M] [-branch B] [-at anchor/0] [-spv]', 'Hybrid BM25 + Mangle + Knowledge DAG + HNSW neural recall with time-travel'],
+                  ['anchor [memory] | anchor rotate -memory M -new-owner PUB', 'Anchor unanchored commits onto BSV (auto-tags anchor/<N>) or rotate ownership'],
+                  ['forget [memory] -seq N  /  rm [memory] <path>', 'Crypto-shred a fragment with tombstone, or non-destructively remove a tree path'],
+                  ['log | show | diff | blame | tree | checkout', 'Inspect signed commit history, unified diffs, ModelID blame, trees, or materialize a .git checkout'],
+                  ['branch | merge | tag | revert | cherry-pick | bisect', 'Full Git-compatible branching, 3-way encrypted merge, tags, inverse commits, and O(log N) bisect'],
+                  ['export [memory] [-since anchor/0] [-out f.nkt]  /  import <file|url.nkt>', 'Export or offline-SPV-verify & 3-way merge portable .nkt CHIRP Capsules'],
+                  ['ingest <file|dir|url> [-memory M] [--dry-run] [-scrub] [-sell]', 'Structural ~400-word chunking with fail-closed secret blocking & preview'],
+                  ['watch [dir]  /  unwatch [dir]', 'Tree-sitter AST index & live-watch a Git repo into an isolated private code-* Memory'],
+                  ['distill [-shards CSV] [-list]', 'Run idle PII-scrubbing distillation pass on working shards'],
+                  ['embed <status|setup|set|reindex|test|disable> [--model bge-m3]', 'Configure local-first private-safe neural embeddings (Ollama / LM Studio / llama.cpp / cloud)'],
+                  ['ontology <init|list|show|validate|extract|edges|review|align>', 'Manage TBox ontologies, JevGraph extraction, and Mangle-gated edge review']
                 ],
-                example: 'nektar commit -memory ops -m "Ingress port" -text "Production ingress listens on 8443 with TLS 1.3" -anchor'
-              },
-              {
-                name: 'recall',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar recall [-memory M] [-at anchor/0] -query "..." [-spv]',
-                desc: 'Search authorized, decrypted fragments across one or all Memories via hybrid BM25 + Mangle + local HNSW neural vectors, offline SPV checks, and time-travel snapshots.',
-                flags: [
-                  ['-memory / -branch', 'Omit -memory to search across all readable Memories'],
-                  ['-at <ref>', 'Time-travel recall at a pinned commit, branch, or anchor/<N>'],
-                  ['-query / -spv', 'Search query and offline Bitcoin SPV verification (default true)']
-                ],
-                example: 'nektar recall -memory ops -at anchor/0 -query "production port" -spv'
-              },
-              {
-                name: 'embed',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar embed <status|setup|set|reindex|test|disable> [flags]',
-                desc: 'Configure local-first multilingual neural semantic embeddings (bge-m3 / nomic-embed-text via Ollama, LM Studio, or llama.cpp) sealing private HNSW vectors at rest with AES-256-GCM.',
-                flags: [
-                  ['status [-json]', 'Show active embedding provider, coverage %, and backfill state'],
-                  ['setup [--model bge-m3|nomic-embed-text]', 'Auto-detect or configure local/remote semantic embeddings'],
-                  ['reindex [--wait] [--prune] / test "A" "B"', 'Backfill fragment vectors or benchmark cosine similarity']
-                ],
-                example: 'nektar embed setup --model bge-m3'
-              },
-              {
-                name: 'log',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar log [memory] [-branch B] [-n 25]',
-                desc: 'Display signed commit history, MPE roots, author keys, and BSV anchor status for a Memory.',
-                flags: [['-branch / -n / -json', 'Filter branch, limit count, or emit JSON']],
-                example: 'nektar log ops -n 15'
-              },
-              {
-                name: 'show',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar show [memory] [ref]',
-                desc: 'Inspect commit metadata, BSV anchor note, and unified diff for a specific commit or tag.',
-                flags: [['-memory / -json', 'Target Memory and JSON output']],
-                example: 'nektar show ops anchor/0'
-              },
-              {
-                name: 'diff',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar diff [memory] [from..to]',
-                desc: 'Show unified line-by-line diff between two commits, branches, or anchor/<N> checkpoints.',
-                flags: [['-from / -to / -json', 'Explicit base and head refs']],
-                example: 'nektar diff ops anchor/0..HEAD'
-              },
-              {
-                name: 'blame',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar blame [memory] <path>',
-                desc: 'Line-by-line provenance blame showing AuthorPub, declared ModelID, and BSV anchor/<N> for every line.',
-                flags: [['[memory] <path>', 'Target Memory and file path']],
-                example: 'nektar blame ops runbook.md'
-              },
-              {
-                name: 'tree',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar tree [memory] [-at ref]',
-                desc: 'List encrypted and public entries stored in a Memory tree at HEAD or any historical ref.',
-                flags: [['-at <ref>', 'Inspect tree snapshot at commit or anchor tag']],
-                example: 'nektar tree ops -at anchor/0'
-              },
-              {
-                name: 'branch',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar branch [memory] [new-branch] [-from ref]',
-                desc: 'List existing Memory branches or fork a new branch from HEAD or any ref.',
-                flags: [['-from <ref>', 'Base commit or anchor tag for the new branch']],
-                example: 'nektar branch ops experiment -from anchor/0'
-              },
-              {
-                name: 'merge',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar merge [memory] <src-branch>',
-                desc: 'Perform a 3-way merge across Memory branches while preserving encrypted blobs and provenance lineage.',
-                flags: [['<src-branch>', 'Source branch to merge into active branch']],
-                example: 'nektar merge ops experiment'
-              },
-              {
-                name: 'tag',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar tag [memory] [tag] [-at ref]',
-                desc: 'List or create signed, immutable checkpoint tags on a Memory commit.',
-                flags: [['-at <ref>', 'Target commit to tag (defaults to HEAD)']],
-                example: 'nektar tag ops release-q3'
-              },
-              {
-                name: 'revert',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar revert [memory] <ref>',
-                desc: 'Append a non-destructive inverse commit undoing an earlier revision while preserving full audit lineage.',
-                flags: [['<ref>', 'Commit hash or tag to revert']],
-                example: 'nektar revert ops HEAD~1'
-              },
-              {
-                name: 'cherry-pick',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar cherry-pick [memory] <ref>',
-                desc: 'Apply a single revision from another branch via 3-way merge.',
-                flags: [['<ref>', 'Commit hash to cherry-pick']],
-                example: 'nektar cherry-pick ops 9f3a1c2'
-              },
-              {
-                name: 'bisect',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar bisect -query "..."',
-                desc: 'Run O(log N) binary search across Memory history to pinpoint the exact commit where a claim entered.',
-                flags: [['-query "..."', 'Claim or keyword to locate in revision history']],
-                example: 'nektar bisect -query "port 8443"'
-              },
-              {
-                name: 'rm',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar rm [memory] <path>',
-                desc: 'Non-destructively remove a file path from the HEAD tree while keeping historical commits verifiable.',
-                flags: [['<path>', 'File path to remove from HEAD']],
-                example: 'nektar rm ops legacy-notes.md'
-              },
-              {
-                name: 'forget',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar forget [memory] -seq <n>',
-                desc: 'Cryptographically shred a fragment’s historical decryption keys and write a tombstone while preserving its on-chain Merkle commitment.',
-                flags: [['-memory / -seq', 'Target Memory and fragment sequence number']],
-                example: 'nektar forget ops -seq 3'
-              },
-              {
-                name: 'checkout',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar checkout [memory] [-dir ./out]',
-                desc: 'Materialize a Memory DAG as a standard local .git working directory on disk.',
-                flags: [['-dir <path>', 'Destination directory for checked-out repository']],
-                example: 'nektar checkout ops -dir ./ops-checkout'
-              },
-              {
-                name: 'anchor',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar anchor [memory] | rotate -memory M -new-owner <pub>',
-                desc: 'Anchor unanchored Memory commits onto BSV (auto-tagging anchor/<N>), or rotate shard ownership with the rotate subcommand.',
-                flags: [
-                  ['-memory / -network', 'Target Memory to anchor'],
-                  ['rotate -new-owner <pubHex>', 'Transfer shard ownership key on-chain']
-                ],
-                example: 'nektar anchor ops'
+                example: 'nektar mem commit ops -m "API port" -text "Prod API listens on :8443" -anchor\nnektar mem recall -memory ops -query "API port"\nnektar mem embed setup --model bge-m3'
               },
               {
                 name: 'verify',
                 roles: ['ai', 'operator'],
                 roleText: 'AI user · Operator',
-                sig: 'nektar verify [token | file.nkt | memory]',
-                desc: 'Offline-verify a Memory Receipt (nektarr1.*), Box Receipt (nektarx1.*), network-bound Deal Receipt (nektardr2.*), §16 AuditBundle, .nkt Capsule, or local Memory chain.',
+                sig: 'nektar verify [token|file.nkt|memory] [-token T] [-bundle FILE] [-offline-structural]',
+                desc: 'Universal offline cryptographic verifier for Memory Receipts (nektarr1.*), WASM Box Receipts (nektarx1.*), Deal Receipts (nektardr2.*), §16 AuditBundles, .nkt Capsules, and local Memory anchor chains.',
                 flags: [
-                  ['-token <token>', 'Verify a nektarr1.*, nektarx1.*, or nektardr2.* token'],
-                  ['-bundle <file.json>', 'Verify an exported AuditBundle offline'],
-                  ['-offline-structural', 'Verify structure and signatures without network access']
+                  ['-token <nektarr1.*|nektarx1.*|nektardr2.*>', 'Verify a receipt token offline or against local/SPV headers'],
+                  ['-bundle <audit.json> [-policy-dag-root HEX] [-offline-structural]', 'Verify a standalone §16 AuditBundle with zero SQLite required'],
+                  ['-export-bundle <file.json>', 'Export a self-contained offline audit bundle for a receipt token'],
+                  ['<file.nkt>', 'Verify all commits, signatures, Merkle trees, and SPV proofs inside a .nkt Capsule']
                 ],
-                example: 'nektar verify -token "nektarr1.<signed-token>"'
-              },
-              {
-                name: 'ingest',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar ingest <file|folder|https://url> [flags]',
-                desc: 'Structurally chunk (~400 words) and ingest local files, note vaults, or HTTPS docs into a Memory with fail-closed secret scrubbing and optional 1-call listing.',
-                flags: [
-                  ['-memory / -branch', 'Target Memory (auto-slugged if omitted)'],
-                  ['--dry-run', 'Preview scanned files, chunk counts, and redacted secrets without writing'],
-                  ['-scrub / -anchor / -sell -price <sats>', 'Scrub PII, anchor, and optionally publish for sale']
-                ],
-                example: 'nektar ingest ./docs -memory team-docs --dry-run'
-              },
-              {
-                name: 'watch',
-                roles: ['ai'],
-                roleText: 'AI user',
-                sig: 'nektar watch [path] [-list] [-json]',
-                desc: 'Index and live-watch a local Git codebase with pure-Go Tree-sitter into a private code-* Memory so AST symbols stay synced without polluting factual recall.',
-                flags: [
-                  ['[path]', 'Repository directory (defaults to .)'],
-                  ['-list / -json', 'List currently watched workspaces']
-                ],
-                example: 'nektar watch .'
-              },
-              {
-                name: 'unwatch',
-                roles: ['ai'],
-                roleText: 'AI user',
-                sig: 'nektar unwatch [path]',
-                desc: 'Stop watching a previously indexed local Git codebase.',
-                flags: [['[path]', 'Repository directory to unwatch (defaults to .)']],
-                example: 'nektar unwatch .'
-              },
-              {
-                name: 'ontology',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar ontology <init|list|show|validate|extract|edges|review|align>',
-                desc: 'Manage domain TBox ontologies, JevGraph triple extraction, Bridge Shards, and Mangle-gated knowledge-graph edge review.',
-                flags: [
-                  ['init / validate -file <ont.yaml>', 'Compile or validate a domain ontology file'],
-                  ['extract <id> -text "..." -shard M', 'Extract typed triples into a Memory'],
-                  ['edges / review / align', 'Inspect, approve/reject, or align ontology graphs']
-                ],
-                example: 'nektar ontology list'
-              },
-              {
-                name: 'distill',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar distill [-shards S] [-max-batch 32] [-list]',
-                desc: 'Run an idle PII-scrubbing distillation pass on working shards via the live daemon, optionally anchoring and listing market-* Capsules.',
-                flags: [
-                  ['-shards <csv> / -max-batch <n>', 'Target working shards and batch size'],
-                  ['-anchor / -list', 'Anchor distilled facts and publish to market']
-                ],
-                example: 'nektar distill -shards working/s1 -list'
+                example: 'nektar verify nektarr1.<token>'
               }
             ]
           },
           {
             id: 'market',
-            title: 'Capsules & WASM Boxes',
+            title: 'Capsule Market & WASM Boxes',
             icon: ICONS.market,
-            roleLabel: 'Operators & earners',
-            intro: 'Export portable .nkt Capsules, buy and sell scrubbed knowledge atomically, and publish or invoke deterministic pay-per-call WebAssembly Boxes.',
+            roleLabel: 'Operators & earning agents',
+            intro: 'Preview ranked Hub offers at 0 sats, buy or sell scrubbed Capsules with SPV 6D EigenTrust v2 reputation, arm 0%-CPU Standing Bounties, and run pay-per-call WebAssembly Boxes.',
             commands: [
               {
-                name: 'export',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar export [memory] [-since anchor/0] [-out file.nkt]',
-                desc: 'Export a Memory (or incremental range since an anchor) as a self-verifying, portable .nkt Capsule.',
+                name: 'market',
+                roles: ['operator', 'ai'],
+                roleText: 'Operator · AI user',
+                sig: 'nektar market <search|buy|want|sell|standing|ticker|policy> [flags]',
+                desc: 'Unified Capsule market command: zero-sat offer search, atomic BRC-29 + BRC-369 settlement, fail-closed PII-scrubbed selling, autonomous Standing Orders, NMU-1 ticker, and operator spending policies.',
                 flags: [
-                  ['-since <ref>', 'Export delta commits since an anchor or commit'],
-                  ['-out <path.nkt>', 'Destination .nkt file path']
+                  ['search [query] [-domains CSV] [-max N] [-limit 12]', 'Preview ranked Hub offers & WASM Boxes at 0 sats with SPV trust tiers'],
+                  ['buy [question] [-domains ops] [-max 100] [--from handle@domain] [-zk]', '1-call Capsule purchase; auto-posts a 0%-CPU StandingOrder bounty if 0 offers match'],
+                  ['want [-domains ops] [-question Q] [-max 200] [-min-grade A] [-zk-onchain]', 'Low-level NMU-1 market buy query over AtomicBEEF + BRC-369 keyed disclosure'],
+                  ['sell [-memory M] [-text TXT] [-file F] [-domains ops] [-price 50] [-export f.nkt]', 'Fail-closed PII/secret scrub, anchor, broadcast OfferAd, and optional .nkt export'],
+                  ['standing <create|list|steer|pause|resume|cancel>', 'Manage 0%-CPU autonomous Standing Orders with min-deals, max-total & Cedar filters'],
+                  ['ticker [-domain D] [-grade S|A|B|C] [-json]', 'Inspect NMU-1 standardized commodity pricing (sats/1k units)'],
+                  ['policy <approve --preset buyer|seller|both | list | revoke ID>', 'Approve, inspect, or revoke operator spending policies & Jev AI guardrails']
                 ],
-                example: 'nektar export -memory ops -out ./ops.nkt'
-              },
-              {
-                name: 'import',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar import <path-or-url.nkt> [flags]',
-                desc: 'Offline SPV + Rúnar verify and 3-way merge a .nkt Capsule from a local file, https:// URL, or chirp:// URI. Conflicting edits quarantine cleanly on fork/<tag>.',
-                flags: [
-                  ['-memory / -branch', 'Target local Memory name and branch'],
-                  ['-strategy <auto|ours|theirs|quarantine>', 'Conflict resolution policy'],
-                  ['-join-hub', 'Automatically join the creator’s announced discovery Hub']
-                ],
-                example: 'nektar import ./ops.nkt -memory ops -strategy auto'
-              },
-              {
-                name: 'buy',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar buy -domains D -question "..." -max <sats> [--from handle@domain]',
-                desc: 'Rank Hub offers via Mangle + SPV-backed 6D EigenTrust v2 (Trusted, Bonded, Sandbox <=1k sats, Slashed), settle atomically over BRC-29 + BRC-369, SPV-verify, and 3-way merge. Emits nektarrep2.* or unilateral nektarfault1.* on non-delivery, and auto-posts a 0%-CPU StandingOrder if 0 offers match.',
-                flags: [
-                  ['-domains / -question / -max / --from', 'Topic tags, query, satoshi cap, and optional seller <handle>@domain'],
-                  ['-min-grade <S|A|B|C>', 'Minimum NMU-1 quality grade'],
-                  ['-no-bounty / -bounty-ttl <sec>', 'Control automatic StandingOrder bounty fallback'],
-                  ['-zk / -zk-onchain', 'Require Gear 1 PLONK or Gear 2 Groth16 proof']
-                ],
-                example: 'nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100'
-              },
-              {
-                name: 'sell',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar sell -memory M -domains D -price <sats> -text "..."',
-                desc: 'Run fail-closed secret & PII scrubbing, commit, anchor, broadcast a signed OfferAd across connected Hubs, and optionally export a .nkt file.',
-                flags: [
-                  ['-text / -file / -memory', 'Source fact, file, or existing Memory to sell'],
-                  ['-price / -query-price / -sub-price', 'Spot, HTTP 402 per-query, or SSE subscription pricing'],
-                  ['-export <path.nkt>', 'Also save a shareable .nkt Capsule file'],
-                  ['-dynamic -floor <n> -ceiling <n>', 'Enable bounded dynamic market pricing']
-                ],
-                example: 'nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors" -export ./sqlite-fix.nkt'
-              },
-              {
-                name: 'want',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar want -domains D -question "..." -max <sats>',
-                desc: 'Low-level NMU-1 market buy query with strict sats-per-1k-units caps, grade filters, subscription modes, and ZK proof requirements.',
-                flags: [
-                  ['-ontology / -min-grade / -max-sats-per-1k', 'Standardized NMU-1 procurement constraints'],
-                  ['-mode <spot|per_query|subscription>', 'Purchase settlement mode'],
-                  ['-zk / -zk-onchain / -zk-min-units', 'Zero-knowledge verification gates']
-                ],
-                example: 'nektar want -domains ops -question "K8s OOM runbook" -max 200 -min-grade A'
-              },
-              {
-                name: 'standing',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar standing <create|list|steer|pause|resume|cancel> [flags]',
-                desc: 'Manage bounded, policy-driven 0%-CPU StandingOrder hub watchers with SPV-settled seller reputation floors and optional AWS Cedar guardrails.',
-                flags: [
-                  ['create -domains D -query "..." -max 250', 'Post an autonomous limit-order (--max-total, --min-deals, --min-volume, --cedar)'],
-                  ['list / steer -id <id> / pause / resume / cancel', 'Inspect, adjust budget/TTL, pause, or cancel active Standing Orders']
-                ],
-                example: 'nektar standing create -domains ops -query "Postgres WAL tuning" -max 250 -min-deals 2'
-              },
-              {
-                name: 'pipeline',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar pipeline run -query "..." -box <name> [flags]',
-                desc: 'Chain hybrid Memory recall into a local or pay-per-call remote WASM Box and emit a single composite nektarr1.* Receipt binding InputMemoryRoot and verified nektarx1.* execution.',
-                flags: [
-                  ['-query "..." -box <name> [-memory M]', 'Recall query and target WASM Box name'],
-                  ['-seller <handle@domain|url> -max-sats 100', 'Optional remote seller handle/origin and satoshi cap'],
-                  ['-extra <json> / -draft / -auto-anchor', 'Extra Box JSON inputs and grounding options']
-                ],
-                example: 'nektar pipeline run -query "current SLA tier" -box decision-box -max-sats 50'
+                example: 'nektar market search -domains ops "SQLite WAL"\nnektar market buy -domains ops -max 100 "SQLite lock tuning"\nnektar market standing list'
               },
               {
                 name: 'box',
-                alias: 'skill',
                 roles: ['operator', 'ai'],
                 roleText: 'Operator · AI user',
-                sig: 'nektar box <publish|call|pack|list|run> [flags]',
-                desc: 'Publish deterministic WebAssembly Boxes (hosted HTTP 402 or AMD SEV-SNP tee-only/both) and call them with zero --url needed via ls_nektar / <handle>@domain discovery, pre-pay schema validation (0 sats on 400), nektarx1.* Box Receipts, and nektarrep2.* Box reputation.',
+                sig: 'nektar box <list|publish|call|run|pack|pipeline> [flags]',
+                desc: 'Publish, discover, call, and pipeline deterministic WebAssembly (WASM) blackboxes with pre-pay JSON Schema / Go-RE2 validation (0 sats on invalid input) and signed nektarx1.* Box Receipts.',
                 flags: [
-                  ['publish --demo | --wasm <f.wasm> --name N --price <sats>', 'Seal and publish a Box (--input-schema, --output-schema, --mode hosted|tee-only|both)'],
-                  ['call <box> [--url <origin>] --input <json> [--max-sats 100]', 'Auto-discover or target URL, validate schema pre-pay, pay, and verify nektarx1.*'],
-                  ['pack / list / run', 'Package .wasm into a .nkt Capsule, list local Boxes, or test locally']
+                  ['list', 'List locally published/installed WASM Boxes'],
+                  ['publish (--demo | --wasm FILE) --name N --price 25 [--input-schema F] [--mode hosted|tee-only|both]', 'Seal and publish a pay-per-call WASM Box (zero-hardware HTTP 402 default, or AMD SEV-SNP)'],
+                  ['call <name> --input JSON [--url URL] [--max-sats 100]', 'Auto-discover via ls_nektar / <handle>@domain (zero --url needed) and verify nektarx1.*'],
+                  ['run <name> --input JSON', 'Execute a local WASM Box inside wazero under live Cedar policy'],
+                  ['pack <name> -out file.nkt', 'Package a local WASM Box into a portable .nkt Capsule'],
+                  ['pipeline run -query "..." -box <name> [-memory M] [-max-sats 100]', 'Chain hybrid Memory recall -> WASM Box -> composite nektarr1.* Receipt']
                 ],
-                example: 'nektar box call decision-box --input \'{"score":88}\''
-              },
-              {
-                name: 'ticker',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar ticker [-domain D] [-grade A] [-json]',
-                desc: 'Display the live NMU-1 commodity price ticker (sats per 1k triples, ask floors, active offers, and bonded sellers).',
-                flags: [['-domain / -ontology / -grade / -mode / -json', 'Filter commodity rows']],
-                example: 'nektar ticker -domain ops -json'
+                example: 'nektar box publish --demo --name decision-box --price 10\nnektar box call decision-box --input \'{"score":88}\'\nnektar box pipeline run -query "SLA tier" -box decision-box'
               }
             ]
           },
           {
             id: 'wallet',
-            title: 'Wallet, Limits & Security',
+            title: 'Wallet & Human Identity',
             icon: ICONS.wallet,
             roleLabel: 'Operators',
-            intro: 'Manage embedded pure-Go BRC-100 custody or BSV Desktop (:3321), spending guardrails, on-chain Rúnar vaults, WAL-safe encrypted backups, and pure-Go gnark ZK circuits.',
+            intro: 'Manage the embedded pure-LightBSV BRC-100 SQLite wallet, BSV Desktop (:3321) funding bridge, isolated network profile switching, on-chain covenants, and human-readable <name>@nektar.run handles.',
             commands: [
               {
                 name: 'wallet',
                 roles: ['operator'],
                 roleText: 'Operator',
-                sig: 'nektar wallet <status|address|utxos|actions|sync|fund|send|sweep|consolidate|fuel>',
-                desc: 'Inspect balances, render deposit QR codes, top up from BSV Desktop, sync UTXOs, send BRC-29 payments (including <handle>@domain), sweep funds, or split fuel UTXOs.',
+                sig: 'nektar wallet <status|address|utxos|actions|ledger|sync|fund|import|send|sweep|consolidate|fuel|recovery|network|vault|bond>',
+                desc: 'Complete BRC-100 wallet, UTXO basket management, accounting ledger export, Shamir threshold recovery, hermetic Testnet/Mainnet switchboard, and Rúnar spend-cap / SLA covenants.',
                 flags: [
-                  ['status / address [--qr]', 'Show spendable balance or deposit address with terminal QR'],
-                  ['fund --from-desktop --sats 25000', 'Transfer starter float from BSV Desktop (:3321)'],
-                  ['send --to <addr|pub|handle@domain> --sats <n> [--confirm I_UNDERSTAND]', 'Send satoshis with SpendGuard checks'],
-                  ['sweep --to <addr> | --to-desktop', 'Sweep entire embedded hot wallet'],
-                  ['utxos / actions / sync / consolidate / fuel', 'Manage UTXO pools and transaction history']
+                  ['status  /  address [--qr]', 'Inspect confirmed/unproven balance, UTXOs by basket, deposit address & terminal QR'],
+                  ['utxos [--basket all]  /  actions [--limit 20]  /  ledger [--format csv|json]', 'List UTXOs, BRC-100 actions, or export accounting CSV/JSON joined with deals & anchors'],
+                  ['sync  /  fund --from-desktop --sats 25000  /  import (--beef HEX | --txid ID)', 'Sync deposits, 1-click BRC-29 top-up from BSV Desktop (:3321), or import BEEF/txid'],
+                  ['send --to ADDR|PUB|HANDLE --sats N  /  sweep (--to ADDR | --to-desktop)', 'Send sats or sweep 100% of spendable funds (requires --confirm I_UNDERSTAND on Mainnet)'],
+                  ['consolidate [--below 10000]  /  fuel [--target 64 --sats 2000]', 'Merge small UTXOs or pre-warm exact-denomination fuel outputs'],
+                  ['recovery <split|combine> [--threshold 2 --shares 3]', 'Shamir GF(256) k-of-n root seed threshold recovery'],
+                  ['network [test|main] [--confirm I_UNDERSTAND] [--start]', 'Atomically toggle active BSV profile (~/.nektar/test :18430 <-> ~/.nektar/main :18420)'],
+                  ['vault <deploy|status|pause|resume|rotate-agent|sweep>', 'Deploy & cold-key-control an on-chain Rúnar NektarAgentVault spend-cap covenant'],
+                  ['bond <open|commit|status|seize|close>', 'Manage slashable on-chain NektarCheckpointBond SLA covenants']
                 ],
-                example: 'nektar wallet address --qr'
+                example: 'nektar wallet address --qr\nnektar wallet fund --from-desktop --sats 10000\nnektar wallet network main --confirm I_UNDERSTAND --start'
               },
               {
                 name: 'handle',
-                roles: ['ai', 'operator'],
-                roleText: 'AI user · Operator',
-                sig: 'nektar handle <claim|show|resolve|export-recovery|rotate|retire|kill> [flags]',
-                desc: 'Claim, resolve, and rotate SPV-verified LightBSV bfinger + BRC-169 <name>@nektar.run identities with TOFU pinning and anti-whitewashing 6D reputation lineage continuity.',
+                roles: ['operator', 'ai'],
+                roleText: 'Operator · AI user',
+                sig: 'nektar handle <claim|show|resolve|export-recovery|rotate|retire|kill|domain-docs> [flags]',
+                desc: 'Claim, inspect, resolve, rotate, or retire SPV-verified LightBSV bfinger + BRC-169 <name>@nektar.run handles with TOFU pinning and anti-whitewashing reputation continuity.',
                 flags: [
-                  ['claim <name> [--domain nektar.run]', 'Publish mined/verified bfinger carrier and register <name>@domain'],
-                  ['show / resolve <handle@domain>', 'Inspect your active handle or verify a peer handle'],
-                  ['export-recovery / rotate / retire / kill', 'Key rotation and recovery transitions preserving lineage']
+                  ['claim <name> [--domain nektar.run]', 'Publish bfinger profile and register <name>@nektar.run'],
+                  ['show  /  resolve <handle@domain>', 'Inspect your handle or resolve a remote handle + Hubs + pubkey'],
+                  ['export-recovery  /  rotate  /  retire  /  kill', 'Backup recovery key, rotate identity preserving reputation lineage, or retire handle'],
+                  ['domain-docs -domain <fqdn> -handle <name>', 'Generate BRC-180 /manifest.json, BRC-169 resolver JSON, and DNS records for a custom domain']
                 ],
-                example: 'nektar handle claim alice'
-              },
-              {
-                name: 'policy',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar policy <approve|list|revoke> [flags]',
-                desc: 'Approve, inspect, or revoke operator spending policies and bounded Jev AI-matching guardrails.',
-                flags: [
-                  ['approve --preset <buyer|seller|both> [--domains csv]', 'Arm bounded trading limits'],
-                  ['--ai-mode / --ai-intent / --ai-cedar-file', 'Configure semantic matching guardrails'],
-                  ['list / revoke <policyId>', 'Audit or immediately revoke an active policy']
-                ],
-                example: 'nektar policy approve --preset both --domains ops,bsv'
-              },
-              {
-                name: 'vault',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar vault <deploy|status|pause|resume|rotate-agent|sweep>',
-                desc: 'Deploy and cold-key-control an on-chain Rúnar agent spend-cap vault covenant.',
-                flags: [
-                  ['deploy -operator-pub <hex> -deposit <n> -per-tx-cap <n>', 'Lock funds under per-tx and window spend limits'],
-                  ['pause / resume / rotate-agent / sweep', 'Cold operator key emergency controls']
-                ],
-                example: 'nektar vault status'
-              },
-              {
-                name: 'bond',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar bond <open|commit|status|seize|close>',
-                desc: 'Manage slashable on-chain SLA checkpoint bond covenants (NektarCheckpointBond).',
-                flags: [
-                  ['open -deposit 10000 -epoch-len 144 -release-blocks 432', 'Post a verifiable seller reliability bond'],
-                  ['commit -root-hex <64hex> / status / close', 'Commit epoch roots or close bond after release window']
-                ],
-                example: 'nektar bond status'
-              },
-              {
-                name: 'backup',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar backup <now|verify|restore|status> [flags]',
-                desc: 'Stream O(1 MiB) WAL-safe, BRC-42 + AES-256-GCM encrypted backups of SQLite Memories, wallet, workflows, and SpendGuard state.',
-                flags: [
-                  ['now --out <dir> [--keep 14]', 'Write encrypted .nktbak snapshot and prune old archives'],
-                  ['verify --file <archive.nktbak>', 'Cryptographically verify backup integrity'],
-                  ['restore --file <archive.nktbak> [--confirm I_UNDERSTAND]', 'Atomically restore full node state']
-                ],
-                example: 'nektar backup now --out ./backups --keep 14'
-              },
-              {
-                name: 'service',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar service <install|start|stop|restart|status|uninstall>',
-                desc: 'Install and supervise Nektar as a native OS daemon (systemd on Linux, launchd on macOS, Windows Service on Windows).',
-                flags: [
-                  ['--network / --confirm / --listen / --hosts', 'Daemon arguments embedded in service unit'],
-                  ['--system', 'Install system-wide instead of per-user service']
-                ],
-                example: 'nektar service install --network testnet'
-              },
-              {
-                name: 'check-mainnet',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar check-mainnet [-live] [-timeout 15s]',
-                desc: 'Run preflight verification of Mainnet confirmation, >=2 independent PoW header witnesses, settlement broadcaster, SpendGuard, and ZK SRS gates.',
-                flags: [['-live / -timeout', 'Probe live Mainnet header witnesses and ARC/broadcaster endpoints']],
-                example: 'nektar check-mainnet -live'
-              },
-              {
-                name: 'zk',
-                roles: ['operator'],
-                roleText: 'Operator',
-                sig: 'nektar zk <status|init|import-ptau|prove|verify|export-vk|ceremony>',
-                desc: 'Pure-Go gnark BN254 + Poseidon2 zero-knowledge tooling for Universal KZG SRS warming, Hermez .ptau import, Gear 1 PLONK proofs, and Gear 2 Groth16 MPC ceremonies.',
-                flags: [
-                  ['status / init -circuits compact,membership', 'Inspect SRS provenance or pre-compile circuits'],
-                  ['prove -shard S -seq N / verify -commit <64hex>', 'Generate and verify membership + clearance proofs'],
-                  ['ceremony <init|contribute|verify|finalize>', 'Run Phase-2 Groth16 trusted setup and export Rúnar VK']
-                ],
-                example: 'nektar zk status -json'
+                example: 'nektar handle claim alice\nnektar handle resolve alice@nektar.run'
               }
             ]
           },
           {
             id: 'infra',
-            title: 'Hubs & Infrastructure (Optional)',
+            title: 'Hubs & Operations (Optional)',
             icon: ICONS.infra,
-            roleLabel: 'Optional · Infrastructure hosts only',
-            intro: 'Most Nektar users and operators simply connect to public Hubs (such as overlay.nektar.run) and never run a Hub themselves. Use these commands only if you want to host your own LightBSV overlay relay, BRC-178 storage provider, or verifiable bweb site.',
+            roleLabel: 'Infrastructure hosts (optional)',
+            intro: 'Regular AI users and node operators automatically connect to public Hubs and never need to self-host. Use these commands only when operating relay Hubs, storage providers, verifiable bweb sites, backups, or OS services.',
             commands: [
               {
                 name: 'hub',
-                roles: ['infra'],
-                roleText: 'Infra (Optional)',
-                sig: 'nektar hub <list|join|leave|up|status|logs|down|template|run>',
-                desc: 'Browse or join discovery Hubs, or deploy your own native zero-Docker bare-origin LightBSV Overlay Hub with WAN SSE push, BRC-88 GASP peer sync, and automatic TLS.',
+                roles: ['infra', 'operator'],
+                roleText: 'Infra · Operator',
+                sig: 'nektar hub <list|join|leave|up|down|status|logs|run|canary|moderate|bstore-provider|payee> [flags]',
+                desc: 'Discover and join public LightBSV Hubs, or deploy and operate your own zero-Docker bare-origin Overlay Hub with BRC-88 GASP sync, termsroute paywalls, and CHIRP bstore hosting.',
                 flags: [
-                  ['list / join <origin> / leave <origin>', 'Manage which discovery Hubs your node connects to'],
-                  ['up --domain <fqdn> [--mainnet --confirm I_UNDERSTAND]', 'Deploy a native bare-origin Hub in 1 command (--gasp-peers, --prices, --port)'],
-                  ['status / logs / down / template <platform>', 'Operate deployed Hub or generate Coolify/Fly/Umbrel templates'],
-                  ['run --listen :18421', 'Run the overlay engine directly in foreground']
+                  ['list | ls  /  join <origin>  /  leave <origin>', 'Browse connected Hubs & verified peers, or connect/disconnect a Hub'],
+                  ['up --domain FQDN [--mainnet --confirm I_UNDERSTAND] [--gasp-peers CSV] [--prices SPEC]', 'Deploy a native zero-Docker bare-origin LightBSV Overlay Hub with automatic TLS'],
+                  ['status  /  logs  /  down  /  run', 'Inspect Hub health/stats, view logs, stop cleanly, or run in foreground'],
+                  ['canary [flags]', 'Run live Hub / overlay smoke & latency canary checks'],
+                  ['moderate <block|tombstone|unblock|list>', 'Manage operator/Hub deny.txt moderation rules and cryptographic tombstones'],
+                  ['bstore-provider <init -data DIR | run -config FILE>', 'Initialize and run a LightBSV BRC-178 bstore + BRC-167 chirp storage provider'],
+                  ['payee <key -out FILE | settle payments.jsonl...>', 'Export termsroute paywall payee keys and batch-settle BEEF payment ledgers']
                 ],
-                example: 'nektar hub up --domain overlay.example.com'
+                example: 'nektar hub list\nnektar hub join https://overlay.nektar.run\nnektar hub up --domain overlay.example.com'
               },
               {
-                name: 'peers',
+                name: 'ops',
                 roles: ['infra', 'operator'],
                 roleText: 'Operator · Infra',
-                sig: 'nektar peers [join|leave <origin>] [-json]',
-                desc: 'List connected Hubs, discovered peers, and verified LightBSV handles, or join and leave Hubs.',
-                flags: [['join / leave / -json', 'Manage Hub connections or inspect peers as JSON']],
-                example: 'nektar peers join https://overlay.nektar.run'
-              },
-              {
-                name: 'moderate',
-                roles: ['infra', 'operator'],
-                roleText: 'Operator · Infra',
-                sig: 'nektar moderate <block|tombstone|unblock|list> [flags]',
-                desc: 'Manage local node/Hub deny.txt rules and cryptographic content tombstones.',
+                sig: 'nektar ops <bweb|backup|service|zk|seed|version|upgrade> [flags]',
+                desc: 'Advanced operations, encrypted WAL backups, cross-platform OS service supervision, verifiable bweb hosting, pure-Go gnark BN254 Zero-Knowledge tools, and binary self-upgrades.',
                 flags: [
-                  ['block / tombstone <hash|pub>', 'Block an artifact/pubkey or emit a local tombstone'],
-                  ['unblock <hash|pub> / list', 'Remove a block entry or list active moderation rules']
+                  ['bweb <publish|terms|advertise|race|check|advertised>', 'Publish a Memory tree or directory onto a verifiable LightBSV bweb site and run hosting races'],
+                  ['backup <create|now|verify|restore|status> [--out DIR] [--include-identity]', 'Stream O(1 MiB) chunked WAL-safe AES-256-GCM + BRC-42 NKTBAK02 backups'],
+                  ['service <install|start|stop|restart|status|uninstall> [--system]', 'Cross-platform native OS supervision (systemd / launchd / Windows Service)'],
+                  ['zk <status|init|import-ptau|prove|verify|export-vk|ceremony>', 'Pure-Go gnark BN254 + Poseidon2 KZG SRS, Gear 1 PLONK, and Gear 2 Groth16 MPC ceremony'],
+                  ['seed [flags]', 'Seed local demo or cold-start market fixtures'],
+                  ['version [--check]  /  upgrade [--check] [--force]', 'Print version or verify Ed25519 + SHA-256 signed binary releases from GitHub']
                 ],
-                example: 'nektar moderate list'
-              },
-              {
-                name: 'bstore-provider',
-                roles: ['infra'],
-                roleText: 'Infra (Optional)',
-                sig: 'nektar bstore-provider <init -data DIR | run -config provider.json>',
-                desc: 'Initialize and run a LightBSV BRC-178 bstore + BRC-167 chirp content-addressed storage provider.',
-                flags: [
-                  ['init -data <dir>', 'Initialize provider storage directory and starter config'],
-                  ['run -config <provider.json>', 'Start serving paid content-addressed closures']
-                ],
-                example: 'nektar bstore-provider init -data ./bstore-data'
-              },
-              {
-                name: 'payee',
-                roles: ['infra'],
-                roleText: 'Infra (Optional)',
-                sig: 'nektar payee <key -out FILE | settle payments.jsonl...>',
-                desc: 'Export termsroute paywall payee keys for hosted Hubs and batch-settle accumulated BEEF payments.jsonl ledgers.',
-                flags: [
-                  ['key -out <file|-> [-app nektar]', 'Export payee private key for termsroute'],
-                  ['settle <payments.jsonl>... [-in-flight 8]', 'Batch-settle received paywall receipts']
-                ],
-                example: 'nektar payee settle ./payments.jsonl -in-flight 8'
-              },
-              {
-                name: 'publish',
-                roles: ['infra', 'operator'],
-                roleText: 'Operator · Infra',
-                sig: 'nektar publish -memory <name> -host <fqdn> [flags]',
-                desc: 'Publish a Memory tree or static directory onto an on-chain LightBSV bweb site backed by bstore.',
-                flags: [
-                  ['-memory / -dir / -branch / -commit', 'Content source to publish'],
-                  ['-host <fqdn> / -index index.html / --no-wait', 'Target hostname and publish behavior']
-                ],
-                example: 'nektar publish -memory docs -host docs.example.com --no-wait'
-              },
-              {
-                name: 'bweb',
-                roles: ['infra'],
-                roleText: 'Infra (Optional)',
-                sig: 'nektar bweb <terms|advertise|race|check|advertised> -site <64-hex>',
-                desc: 'Manage LightBSV bweb site hosting escrow terms, edge advertisements, hosting races, and loopback content verification.',
-                flags: [
-                  ['terms -site <id> -sats <n> -term 24h', 'Configure hosting escrow terms'],
-                  ['advertise / race / check / advertised', 'Advertise edge nodes and verify site integrity']
-                ],
-                example: 'nektar bweb check -site <64-hex> -addr 203.0.113.10 -port 443'
-              },
-              {
-                name: 'domain-docs',
-                roles: ['infra'],
-                roleText: 'Infra (Optional)',
-                sig: 'nektar domain-docs -domain <fqdn> -handle <name>',
-                desc: 'Generate BRC-180 /manifest.json, BRC-169 handle-resolver JSON, and DNS records for binding your custom domain.',
-                flags: [
-                  ['-domain / -handle', 'Custom domain and LightBSV handle name'],
-                  ['-hub-url / -json', 'Optional Hub endpoint and structured output']
-                ],
-                example: 'nektar domain-docs -domain agents.example.com -handle alice'
+                example: 'nektar ops backup now --out ./backups --keep 14\nnektar ops bweb publish -memory docs -host docs.example.com\nnektar ops upgrade --check'
               }
             ]
           }
         ];
 
         const MCP_AGENT = [
-          ['remember', 'Commit or edit a provenance-signed fragment or file in a Memory.'],
-          ['recall', 'Recall Cedar-authorized, Borg-decrypted fragments via hybrid BM25 + Mangle + HNSW vectors with optional branch or atCommit time-travel.'],
-          ['memory', 'Git-style Memory operations: list, log, show, tree, read, diff, blame, verify, branch, merge, tag, bisect, export, import.'],
-          ['groundedAnswer', 'Verify claims against cited fragments (quote + Mangle Datalog), strip hallucinations, and mint a nektarr1.* Receipt.'],
-          ['runPipeline', 'Chain hybrid Memory recall -> local or remote pay-per-call WASM Box -> composite nektarr1.* Receipt binding InputMemoryRoot and nektarx1.*.'],
-          ['verifyReceipt', 'Verify a nektarr1.* or nektarx1.* Receipt, §16 delegations, ZKAttestation, and SPV anchor status.'],
-          ['forget', 'Crypto-shred a fragment while preserving its on-chain Merkle commitment.'],
-          ['ingest', 'Universal folder, vault, file, or HTTPS URL chunking with fail-closed secret scrubbing and pendingRichFiles handoff.'],
-          ['watchWorkspace', 'Index and live-watch a local Git repo with Tree-sitter into a private code-* Memory.'],
-          ['pinMemoryToSymbol', 'Bind a Memory fragment to an AST symbol hash to detect codebase drift.'],
-          ['searchMarket', 'Zero-sat ranked search across active Hubs for Capsules (with SPV 6D EigenTrust v2 badges), WASM Boxes, and Standing Orders.'],
-          ['buyCapsule', '1-call Capsule purchase across active Hubs (SPV-verified, unilateral nektarfault1.* protection, auto-bounty fallback on 0 hits).'],
-          ['sellCapsule', '1-call PII/secret scrub, commit, anchor, OfferAd broadcast, and optional .nkt export.'],
-          ['importCapsule', '1-call offline-verified import of a .nkt Capsule from local file, HTTPS, or chirp://.'],
-          ['listBoxes', 'List verified local WebAssembly Boxes stored in Memories.'],
-          ['runBox', 'Execute a local verified WASM Box under live Cedar policy and mint a nektarx1.* Box Receipt.'],
-          ['publishBox', 'Seal and publish a pay-per-call WASM Box (hosted HTTP 402, AMD SEV-SNP tee-only, or both).'],
-          ['callBox', 'Auto-discover and call a remote or local WASM Box with pre-pay schema validation, nektarx1.* verification, and nektarrep2.* rating.'],
-          ['want', 'Low-level NMU-1 market buy query over AtomicBEEF + BRC-369 keyed disclosure.'],
-          ['watchKnowledge', 'Create, list, live-steer, pause, resume, or cancel durable 0%-CPU StandingOrder bounties.'],
-          ['sell', 'Arm a Memory for NMU-1 autonomous spot, per-query 402, or SSE subscription sales.'],
-          ['marketContract', 'Query the NMU-1 Commodity Ticker or manage active shard feed subscriptions.'],
-          ['deals', 'Inspect persisted market deals, pending operator approvals, 6D EigenTrust v2 reputation (nektarrep2.*), and liquidity.'],
-          ['ontology', 'Manage domain TBox ontologies, JevGraph extraction, and Mangle-gated edge review.'],
-          ['lineage', 'Inspect the cryptographic Knowledge DAG ancestors, descendants, and signed edges.'],
-          ['proveZK', 'Generate a BN254 PLONK membership and clearance proof against an anchored batch ZKRoot.'],
-          ['walletStatus', 'Inspect active network profile (Testnet :18430 vs Mainnet :18420), live balance, UTXO fuel pool, SpendGuard caps, and KILL switch.'],
-          ['fund', 'Inspect wallet deposit address, balance, UTXOs, SpendGuard caps, and optional BEEF/txid import.'],
-          ['handle', 'Claim, inspect, or resolve a LightBSV <handle>@nektar.run identity via bfinger + BRC-169.'],
-          ['peers', 'Discover verified peers, handles, BRC-180 Hubs, CHIRP capsules, and join Hubs.'],
-          ['doctor', 'Run full node self-diagnosis with concrete next steps.']
+          ['recall', 'Hybrid BM25 + Mangle + Knowledge DAG + local HNSW semantic recall across readable Memories. Supports branch/atCommit time-travel, Knowledge DAG lineage inspection (lineageSeq), and optional BN254 PLONK proofs (proveZk).'],
+          ['remember', 'Commit or update a provenance-signed fact or file in a Memory (private CLKA-encrypted by default unless public: true; supports contradicts for contradiction reporting).'],
+          ['groundedAnswer', 'Verify claims against cited fragments (verbatim quote + Google Mangle Datalog entailment), strip unsupported claims, return linkedAnswer word-spans, and mint a signed nektarr1.* Receipt.'],
+          ['verify', 'Verify a Memory Receipt (nektarr1.*), WASM Box Receipt (nektarx1.*), Deal Receipt (nektardr2.*), or build SPV / O(log N) MMR ProofBundles (action: receipt|prove|compactProve|consistencyProof).'],
+          ['memory', 'Full Git-compatible Memory & Capsule lifecycle (action: list|log|show|tree|read|diff|blame|verify|rm|branch|fork|merge|cherryPick|revert|tag|bisect|forget|anchor|export|import|ingest|watch|unwatch).'],
+          ['ontology', 'Manage domain TBox ontologies, JevGraph ABox triple extraction, and Mangle-gated edge review (action: init|list|show|validate|commit|extract|edges|review|align).'],
+          ['market', 'Capsule trading & discovery (action: search|buy|sell|want|watch|deals|ticker|subscriptions). Includes 0-sat offer ranking, SPV 6D EigenTrust v2 trust badges, and 0%-CPU StandingOrder bounties.'],
+          ['box', 'Pay-per-call WebAssembly Boxes & pipelines (action: list|publish|call|pipeline). Auto-routes local wazero vs remote HTTP 402 / NAT relay, pre-pay schema validation (0 sats on bad input), and composite Memory -> Box -> nektarr1.* pipelines.'],
+          ['network', 'Hub discovery & LightBSV human identity (action: peers|handle). Browse/join BRC-180 Hubs and claim/show/resolve <name>@nektar.run handles via bfinger + BRC-169.'],
+          ['node', 'Node health, status, wallet & SEP-1865 Wallet Switchboard actions (action: status|doctor|fund|wallet; UI-capability-guarded switchNetwork, spendGuard, killSwitch, approveDeal).']
         ];
 
         const MCP_OP = [
-          ['anchor', 'Anchor all unanchored fragments in a Memory onto BSV via NektarAnchor.'],
-          ['prove', 'Build and offline-verify a self-contained SPV ProofBundle for a fragment.'],
-          ['compactProve', 'Build an O(log N) MMR CompactProofBundle against the head NektarAnchor UTXO.'],
-          ['consistencyProof', 'Build an O(log N) MMR append-only consistency proof between anchor batches.'],
-          ['exportPack', 'Export a Memory Repo as a self-verifying .nkt CHIRP Capsule closure.'],
-          ['importPack', 'Import and verify a local or remote .nkt Capsule into a local Memory Repo.'],
-          ['authorize', 'Evaluate the active AWS Cedar policy set for a principal, action, and resource.'],
-          ['borgGroup', 'Create and manage Borg access groups and BRC-369 epoch key rotation.'],
-          ['provisionClearance', 'Provision a downward-only CLKA clearance bundle for a Memory shard.'],
-          ['rotateLattice', 'Rotate a Memory’s CLKA encryption epoch for forward secrecy.'],
-          ['commitOntology', 'Compile and commit DL-Lite / OWL 2 RL axioms into __ontology__.'],
-          ['publishSite', 'Publish a Memory tree or directory as a verifiable LightBSV bweb site.'],
-          ['status', 'Return full node status: identity, balance, Memories, SpendGuard, and policy hash.']
+          ['security', 'Operator access control & encryption management (action: authorize|borgGroup|provisionClearance|rotateLattice). Evaluate live AWS Cedar policies and rotate BRC-369 / CLKA epochs.'],
+          ['publishSite', 'Publish a Memory tree or static directory onto a verifiable LightBSV bweb site backed by content-addressed bstore.']
+        ];
+
+        const REST_ROWS = [
+          ['GET /v1/health, /healthz, /readyz, /v1/openapi.json', 'Liveness, readiness, and full synced OpenAPI 3.1 specification'],
+          ['GET /state, GET /events', '4-tab Dashboard state snapshot and live EventBus SSE push stream'],
+          ['POST /mcp, GET /.well-known/agent.json, POST /a2a', 'Official Streamable HTTP MCP + SEP-1865 MCP Apps, and A2A JSON-RPC'],
+          ['GET /v1/tools, POST /v1/tools/{name}', 'List MECE tools and invoke tool handlers directly over JSON'],
+          ['GET|POST|PUT /v1/memories/{repo}[/tree|/diff|/file|/revert|/capsule]', 'Canonical Git-versioned Memory repository CRUD, diffs, and .nkt export'],
+          ['POST /v1/capsules/inspect, POST /v1/capsules/import', 'Offline SPV + Rúnar .nkt Capsule inspection and import (up to 68 MiB)'],
+          ['GET /v1/embeddings/status, POST /v1/embeddings/{config|pull|reindex}', 'Local-first neural embedding provider status, Ollama pull, and backfill'],
+          ['GET /verify, GET|POST /v1/verify, GET /v1/widgets/{provenance.js|badge/{token}}', 'Zero-leakage #nektarr1.*/#nektarx1.* verifier, JSON X-Ray API, and drop-in embeddable widgets'],
+          ['GET /v1/boxes/catalog, POST /v1/boxes/{invoke|unseal}', 'Pay-per-call WASM Box catalog, pre-pay schema validation, and HTTP 402 execution'],
+          ['GET|POST|DELETE /v1/hubs, PUT /v1/hubs/metrics-token', 'Discovery Hub directory, join/leave management, and encrypted Prometheus scrape tokens'],
+          ['GET|POST /v1/policies, DELETE /v1/policies/{id}, POST /v1/automation/{kill|approvals/{id}}', 'Operator spending guardrails, KILL switch, and pending deal approval queue'],
+          ['GET|POST /v1/market/{standing|standing/{id}/steer|listings/{shard}|ticker|claim-preview}', 'Standing Orders, seller listings, NMU-1 ticker, and fail-closed PII scrub preview'],
+          ['GET /v1/wallet[/actions|/qr|/desktop], POST /v1/wallet/{sync|fund-desktop|send|sweep|import|spendguard}', 'Embedded BRC-100 wallet & BSV Desktop (:3321) bridge operations'],
+          ['POST /v1/network/switch, POST /v1/proxy/{openai/v1|anthropic}/..., GET /v1/metrics', 'Hermetic Testnet/Mainnet switchboard, zero-code L0 LLM proxy, and Prometheus metrics']
         ];
 
         function esc(s) {
@@ -1035,12 +495,11 @@
             + '<p>' + esc(g.intro) + '</p>'
             + '<div class="cmd-list">'
             + g.commands.map((c) => {
-                const searchBlob = (c.name + ' ' + (c.alias || '') + ' ' + c.sig + ' ' + c.desc + ' ' + c.flags.map((f) => f[0] + ' ' + f[1]).join(' ')).toLowerCase();
-                const aliasTxt = c.alias ? ' <span class="bin">(alias: ' + esc(c.alias) + ')</span>' : '';
+                const searchBlob = (c.name + ' ' + c.sig + ' ' + c.desc + ' ' + c.flags.map((f) => f[0] + ' ' + f[1]).join(' ')).toLowerCase();
                 const flagsRows = c.flags.map((f) => '<tr><td>' + esc(f[0]) + '</td><td>' + esc(f[1]) + '</td></tr>').join('');
                 return '<article class="cmd-spec" id="cmd-' + c.name + '" data-roles="' + c.roles.join(',') + '" data-search="' + esc(searchBlob) + '">'
                   + '<div class="cmd-spec-top">'
-                  + '<div class="cmd-sig"><span class="bin">nektar </span><span class="sub">' + esc(c.name) + '</span>' + aliasTxt + '</div>'
+                  + '<div class="cmd-sig"><span class="bin">nektar </span><span class="sub">' + esc(c.name) + '</span></div>'
                   + '<span class="cmd-meta-role">' + esc(c.roleText) + '</span>'
                   + '</div>'
                   + '<div class="cmd-spec-body">'
@@ -1058,8 +517,12 @@
             + '</div></section>';
         });
 
-        tocHtml += '<a href="#mcp-tools">MCP Tools (44)</a>';
-        railHtml += '<div class="rail-group"><div class="rail-group-title">' + ICONS.start + '<span>MCP Tools</span></div><div class="rail-links"><a href="#mcp-tools">All 44 MCP tools</a></div></div>';
+        tocHtml += '<a href="#mcp-tools">MCP Tools (12)</a>';
+        tocHtml += '<a href="#rest-api">REST &amp; Widgets</a>';
+        railHtml += '<div class="rail-group"><div class="rail-group-title">' + ICONS.start + '<span>Reference</span></div><div class="rail-links">'
+          + '<a href="#mcp-tools">12 MECE MCP tools</a>'
+          + '<a href="#rest-api">REST &amp; Widget API</a>'
+          + '</div></div>';
 
         railNav.innerHTML = railHtml;
         docsSections.innerHTML = secHtml + '<div class="docs-empty" id="docs-empty" hidden>No commands matched that filter. Clear the search or switch back to All roles.</div>';
@@ -1067,6 +530,7 @@
 
         document.getElementById('mcp-agent-rows').innerHTML = MCP_AGENT.map((t) => '<tr><td><code>' + esc(t[0]) + '</code></td><td>' + esc(t[1]) + '</td></tr>').join('');
         document.getElementById('mcp-op-rows').innerHTML = MCP_OP.map((t) => '<tr><td><code>' + esc(t[0]) + '</code></td><td>' + esc(t[1]) + '</td></tr>').join('');
+        document.getElementById('rest-rows').innerHTML = REST_ROWS.map((r) => '<tr><td><code>' + esc(r[0]) + '</code></td><td>' + esc(r[1]) + '</td></tr>').join('');
 
         // Copy handlers
         document.querySelectorAll('[data-copy]').forEach((btn) => {

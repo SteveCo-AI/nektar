@@ -169,8 +169,8 @@ elif [ "${NEKTAR_REQUIRE_RELEASE_SIG:-0}" = "1" ]; then
 fi
 if [ -x "$BIN_DIR/nektar" ]; then
   # Stop any running background daemon so reinstalling never leaves an old binary/UI bound to :18420/:18430.
-  "$BIN_DIR/nektar" stop --network testnet >/dev/null 2>&1 || true
-  "$BIN_DIR/nektar" stop --network main >/dev/null 2>&1 || true
+  "$BIN_DIR/nektar" down --network testnet >/dev/null 2>&1 || "$BIN_DIR/nektar" stop --network testnet >/dev/null 2>&1 || true
+  "$BIN_DIR/nektar" down --network main >/dev/null 2>&1 || "$BIN_DIR/nektar" stop --network main >/dev/null 2>&1 || true
 fi
 install -m 755 "$tmp/nektar" "$BIN_DIR/nektar"
 ver_line="$("$BIN_DIR/nektar" version 2>/dev/null | head -n 1 || true)"
@@ -229,10 +229,10 @@ if [ "$DO_UP" = "1" ]; then
   fi
   "$BIN_DIR/nektar" "$@"
   if [ "$DO_EMBED" = "1" ]; then
-    "$BIN_DIR/nektar" embed setup || true
+    "$BIN_DIR/nektar" mem embed setup || true
   fi
 elif [ "$DO_EMBED" = "1" ]; then
-  "$BIN_DIR/nektar" embed setup
+  "$BIN_DIR/nektar" mem embed setup
 elif [ "$DO_DOCK" = "1" ]; then
   "$BIN_DIR/nektar" dock auto
 else

@@ -291,7 +291,7 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 
 func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st hostCallState) ([]byte, error) {
 	timeout := time.Duration(req.Manifest.MaxTimeoutMs) * time.Millisecond
-	compileTimeout := max(10*time.Second, timeout)
+	compileTimeout := max(30*time.Second, timeout)
 	compileCtx, compileCancel := context.WithTimeout(parentCtx, compileTimeout)
 	defer compileCancel()
 

@@ -194,11 +194,11 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 			t.Fatalf("StartBuyerDealAsync: %v", err)
 		}
 
-		// Wait until Buyer broadcasts the on-chain payment and enters `paid_awaiting_reveal`!
+		// Wait until Buyer broadcasts the on-chain payment, delivers /v1/market/purchase, and enters `paid_awaiting_reveal`!
 		var firstPayTxID string
-		for range 80 {
+		for range 160 {
 			if st, gErr := wc1.BuyerDealStatus(ctx, wantID); gErr == nil && st.PaymentTxID != "" &&
-				(st.Status == "paid_awaiting_reveal" || st.Status == "offered") {
+				st.Status == "paid_awaiting_reveal" && purchaseCalls.Load() >= 1 {
 				firstPayTxID = st.PaymentTxID
 				break
 			}

@@ -20,8 +20,8 @@ const (
 	rrfSubstringBonus       = 0.004
 	minSemanticCosine       = 0.08
 	minNeuralCosine         = 0.33
-	embedWriteTimeout       = 5 * time.Second
-	embedQueryTimeout       = 3 * time.Second
+	embedWriteTimeout       = 15 * time.Second
+	embedQueryTimeout       = 12 * time.Second
 	privateVecRetryInterval = 5 * time.Second
 )
 

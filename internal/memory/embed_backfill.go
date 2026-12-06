@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	embedBackfillBatchSize = 16
-	embedBackfillYield     = 50 * time.Millisecond
-	embedAutoProbeInterval = 60 * time.Second
+	embedBackfillBatchSize    = 4
+	embedBackfillBatchTimeout = 45 * time.Second
+	embedBackfillYield        = 50 * time.Millisecond
+	embedAutoProbeInterval    = 60 * time.Second
 )
 
 // EmbeddingBackfillStatus reports live progress of the low-priority background embedding backfill.
@@ -258,12 +259,23 @@ func (s *Service) runEmbeddingBackfillPass(ctx context.Context, pruneOld bool) (
 		for i, it := range items {
 			texts[i] = it.text
 		}
-		bCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		bCtx, cancel := context.WithTimeout(ctx, embedBackfillBatchTimeout)
 		vecs, err := vector.EmbedWithKind(bCtx, emb, vector.KindDocument, texts)
 		cancel()
 		if err != nil || len(vecs) != len(items) {
 			if err != nil {
 				s.setBackfillError(err.Error())
+				if totalIndexed == 0 {
+					embedded, eligible, _, _ := s.db.EmbeddingCoverageStats(modelID, includePriv)
+					return EmbeddingBackfillReport{
+						ModelID:       modelID,
+						Indexed:       totalIndexed,
+						Skipped:       totalSkipped,
+						PrunedRows:    pruned,
+						EmbeddedTotal: embedded,
+						EligibleTotal: eligible,
+					}, err
+				}
 			}
 			break
 		}

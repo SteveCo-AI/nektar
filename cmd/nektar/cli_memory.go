@@ -196,6 +196,7 @@ func cmdRecall(args []string) error {
 		return err
 	}
 	defer rt.closeFn()
+	attachOfflineCLIEmbedder(rt)
 
 	_, _ = rt.mem.EnsureWelcome(ctx)
 	shards, items, err := rt.mem.RecallAllShards(ctx, memory.RecallInput{

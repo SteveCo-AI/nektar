@@ -100,10 +100,40 @@ func cmdIngest(args []string) error {
 	if err != nil {
 		return err
 	}
-	if *asJSON {
+	extra, err := maybeExportOfflineIngestCapsule(ctx, rt, res, *exportFlag, *dryRun)
+	if err != nil {
+		return err
+	}
+	return emitIngestOutput(res, extra, *asJSON)
+}
+
+func maybeExportOfflineIngestCapsule(ctx context.Context, rt *runtimeBundle, res *ingest.Result, exportFlag string, dryRun bool) (map[string]any, error) {
+	expPath := strings.TrimSpace(exportFlag)
+	if expPath == "" || dryRun {
+		return nil, nil
+	}
+	_, _, nktBytes, err := rt.mem.ExportCapsule(ctx, res.Repo, res.Branch, "")
+	if err != nil {
+		return nil, fmt.Errorf("ingest succeeded (repo=%s) but -export failed: %w", res.Repo, err)
+	}
+	if err := os.WriteFile(expPath, nktBytes, 0o600); err != nil {
+		return nil, fmt.Errorf("ingest: write capsule %s: %w", expPath, err)
+	}
+	return map[string]any{
+		"exportedFile":  expPath,
+		"exportedBytes": len(nktBytes),
+	}, nil
+}
+
+func emitIngestOutput(res *ingest.Result, extra map[string]any, asJSON bool) error {
+	if asJSON {
+		if extra != nil {
+			extra["ingest"] = res
+			return printJSON(extra)
+		}
 		return printJSON(res)
 	}
-	printHumanIngestSummary(res, nil)
+	printHumanIngestSummary(res, extra)
 	return nil
 }
 

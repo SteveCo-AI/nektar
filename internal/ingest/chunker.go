@@ -67,7 +67,7 @@ func ChunkDocument(relPath, mediaType, rawText string, targetWords int) []Chunk 
 
 func chunkMarkdown(relPath, text string, targetWords int) []Chunk {
 	meta, body, bodyStartLine := parseYAMLFrontmatter(text)
-	body = normalizeObsidianLinks(body)
+	frontmatterTags := extractFrontmatterHashtags(meta["tags"])
 
 	type mdSection struct {
 		breadcrumb string
@@ -119,8 +119,13 @@ func chunkMarkdown(relPath, text string, targetWords int) []Chunk {
 	}
 
 	var out []Chunk
-	for _, sec := range sections {
-		secText := strings.TrimSpace(strings.Join(sec.lines, "\n"))
+	for secIdx, sec := range sections {
+		rawSecText := strings.TrimSpace(strings.Join(sec.lines, "\n"))
+		wikiTargets := extractObsidianWikiTargets(rawSecText)
+		secText := normalizeObsidianLinks(rawSecText)
+		if suffix := buildObsidianMetaFooter(wikiTargets, secIdx == 0, frontmatterTags); suffix != "" {
+			secText += "\n" + suffix
+		}
 		sub := chunkParagraphs(relPath, sec.breadcrumb, secText, targetWords, meta)
 		for i := range sub {
 			if sub[i].StartLine == 0 {
@@ -131,6 +136,73 @@ func chunkMarkdown(relPath, text string, targetWords int) []Chunk {
 		}
 	}
 	return out
+}
+
+func extractObsidianWikiTargets(text string) []string {
+	matches := reObsidianWikiLink.FindAllStringSubmatch(text, 24)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		tgt := strings.TrimSpace(m[1])
+		if tgt == "" {
+			continue
+		}
+		low := strings.ToLower(tgt)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, tgt)
+	}
+	return out
+}
+
+func extractFrontmatterHashtags(raw string) []string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	s = strings.Trim(s, "[]")
+	repl := strings.NewReplacer(",", " ", ";", " ", "\"", "", "'", "")
+	seen := make(map[string]struct{}, 8)
+	var out []string
+	for tok := range strings.FieldsSeq(repl.Replace(s)) {
+		t := strings.TrimPrefix(strings.TrimSpace(tok), "#")
+		if len(t) < 2 || len(t) > 48 {
+			continue
+		}
+		low := strings.ToLower(t)
+		if _, dup := seen[low]; dup {
+			continue
+		}
+		seen[low] = struct{}{}
+		out = append(out, "#"+low)
+		if len(out) >= 16 {
+			break
+		}
+	}
+	return out
+}
+
+func buildObsidianMetaFooter(wikiTargets []string, includeTags bool, tags []string) string {
+	var parts []string
+	if len(wikiTargets) > 0 {
+		linked := make([]string, len(wikiTargets))
+		for i, t := range wikiTargets {
+			linked[i] = "[[" + t + "]]"
+		}
+		parts = append(parts, "Links: "+strings.Join(linked, ", "))
+	}
+	if includeTags && len(tags) > 0 {
+		parts = append(parts, "Tags: "+strings.Join(tags, " "))
+	}
+	return strings.Join(parts, " | ")
 }
 
 func chunkParagraphs(relPath, section, text string, targetWords int, meta map[string]string) []Chunk {

@@ -332,24 +332,57 @@ func cmdEmbedReindex(args []string) error {
 	if _, err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
-	info, ok := detectDaemon(*dataDir, *netName)
-	if !ok || info == nil {
-		return errors.New("no running Nektar daemon found (start with `nektar up` — backfill runs automatically on boot)")
+	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
+		out, err := callLiveAPI(info, http.MethodPost, "/v1/embed/reindex", map[string]any{
+			"wait":  *waitFlag,
+			"prune": *pruneFlag,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(out)
+		}
+		m, _ := out.(map[string]any)
+		fmt.Printf("✓ Embedding reindex complete: model=%v indexed=%v coverage=%v/%v pruned=%v\n",
+			m["modelId"], m["indexed"], m["embeddedTotal"], m["eligibleTotal"], m["prunedRows"])
+		return nil
 	}
-	out, err := callLiveAPI(info, http.MethodPost, "/v1/embed/reindex", map[string]any{
-		"wait":  *waitFlag,
-		"prune": *pruneFlag,
-	})
+
+	// Offline fallback: open the local SQLite Memory runtime directly and run backfill synchronously.
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	defer cancel()
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	attachOfflineCLIEmbedder(rt)
+	rep, err := rt.mem.TriggerEmbeddingBackfill(ctx, true, *pruneFlag)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
-		return printJSON(out)
+		return printJSON(rep)
 	}
-	m, _ := out.(map[string]any)
-	fmt.Printf("✓ Embedding reindex complete: model=%v indexed=%v coverage=%v/%v pruned=%v\n",
-		m["modelId"], m["indexed"], m["embeddedTotal"], m["eligibleTotal"], m["prunedRows"])
+	fmt.Printf("✓ Embedding reindex complete (offline): model=%s indexed=%d coverage=%d/%d pruned=%d\n",
+		rep.ModelID, rep.Indexed, rep.EmbeddedTotal, rep.EligibleTotal, rep.PrunedRows)
 	return nil
+}
+
+// attachOfflineCLIEmbedder wires ~/.nektar/embed.json / env / local loopback Ollama into
+// one-shot offline CLI commands (recall, embed reindex) so offline semantic recall matches daemon mode.
+func attachOfflineCLIEmbedder(rt *runtimeBundle) {
+	if rt == nil || rt.mem == nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	ae := vector.NewAdaptiveEmbedder(probeCtx, "", buildDaemonSecretResolver(rt))
+	if ae.Status().Active {
+		rt.mem.SetHybridEmbedder(ae)
+	}
 }
 
 func cmdEmbedTest(args []string) error {

@@ -1383,6 +1383,9 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 	if importedFrags > 0 || mergeCommitHash != "" {
 		s.notifyRemember(targetRepo)
 	}
+	if len(importedSeqs) > 0 && quarantineBranch == "" {
+		s.embedImportedCapsuleFragments(ctx, targetRepo, importedSeqs)
+	}
 
 	return &CapsuleImportResult{
 		Repo:             targetRepo,
@@ -1395,6 +1398,24 @@ func (s *Service) importDecodedCapsule(ctx context.Context, req importCapsuleReq
 		MergeConflicts:   mergeConflicts,
 		Verification:     ver,
 	}, nil
+}
+
+// embedImportedCapsuleFragments immediately embeds small/medium imported capsules (<=32 fragments)
+// when an embedder is active so semantic recall works right after import, and wakes background backfill.
+func (s *Service) embedImportedCapsuleFragments(ctx context.Context, targetRepo string, importedSeqs []int64) {
+	if s.HybridEmbedder() != nil && len(importedSeqs) <= 32 {
+		for _, seq := range importedSeqs {
+			rec, gErr := s.db.GetFragment(targetRepo, seq)
+			if gErr != nil || rec.Forgotten || rec.BorgGroup != "" || rec.LatticeEpoch != 0 || len(rec.Data) == 0 {
+				continue
+			}
+			if policy.ScanInboundKnowledge(string(rec.Data)).Quarantined {
+				continue
+			}
+			s.indexFragmentEmbeddingBestEffort(ctx, rec, string(rec.Data))
+		}
+	}
+	s.wakeEmbeddingBackfill()
 }
 
 func (s *Service) recordMergedCapsuleCache(key, mergeHash string) {

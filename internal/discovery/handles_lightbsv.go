@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -740,14 +741,16 @@ func (s *Service) LookupFingerProfileOnHostsCtx(ctx context.Context, hosts []str
 				if txRef == "" {
 					txRef = ver.CarrierTxID
 				}
-				_ = s.mem.DB().SaveIdentityLineage(store.IdentityLineageRow{ //nolint:contextcheck // store.DB has no ctx
+				if lErr := s.mem.DB().SaveIdentityLineage(store.IdentityLineageRow{ //nolint:contextcheck // store.DB has no ctx
 					Net:       netName,
 					ChildPub:  succHex,
 					ParentPub: oldHex,
 					Handle:    strings.TrimSpace(ver.Fields["handle"]),
 					BfingerTx: txRef,
 					Seq:       ver.Seq,
-				})
+				}); lErr != nil {
+					log.Printf("discovery: save identity lineage %s -> %s: %v", oldHex, succHex, lErr)
+				}
 			}
 			return ver, h, nil
 		}

@@ -23,7 +23,7 @@ jobs:
         run: go build -o ./nektar ./cmd/nektar
 
       - name: Run Mainnet cross-replica canary (overlay <-> overlay2)
-        run: ./nektar canary --hubs https://overlay.nektar.run,https://overlay2.nektar.run --probes 3 --json
+        run: ./nektar hub canary --hubs https://overlay.nektar.run,https://overlay2.nektar.run --probes 3 --json
 
       - name: Run Testnet Spine canary
-        run: ./nektar canary --hubs https://testnet.nektar.run --probes 3 --json
+        run: ./nektar hub canary --hubs https://testnet.nektar.run --probes 3 --json

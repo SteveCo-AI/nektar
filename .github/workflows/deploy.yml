@@ -243,12 +243,37 @@ jobs:
               fi
             }
 
-            # 4. Restart & verify Testnet Spine (:18420)
+            ensure_testnet_faucet_serve() {
+              local dropin_dir="/etc/systemd/system/nektar-testnet.service.d"
+              local dropin_file="${dropin_dir}/30-faucet-serve.conf"
+              local desired
+              desired=$(cat <<'DROPIN'
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/nektar serve -listen 127.0.0.1:18421 -hub -hub-listen 127.0.0.1:18420 -network testnet -data-dir /var/lib/nektar/testnet
+Environment="NEKTAR_DATA_DIR=/var/lib/nektar/testnet"
+Environment="NEKTAR_EMBED_HUB=1"
+Environment="NEKTAR_TRUST_PROXY=1"
+Environment="NEKTAR_SPONSOR_ENABLED=1"
+Environment="NEKTAR_SPONSOR_RESERVE_FLOOR_SATS=5000"
+Environment="NEKTAR_FAUCET_DAILY_CAP=50000"
+DROPIN
+)
+              mkdir -p "$dropin_dir"
+              if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
+                printf '%s\n' "$desired" > "$dropin_file"
+                chmod 0644 "$dropin_file"
+                systemctl daemon-reload
+              fi
+            }
+
+            # 4. Restart & verify Testnet Spine + Faucet (:18420 Hub + :18421 Faucet/Verify API)
             if systemctl list-unit-files nektar-testnet.service --no-legend | grep -q nektar-testnet.service; then
               ensure_bbox_office nektar-testnet.service "nektar_vbssaqkmyh"
+              ensure_testnet_faucet_serve
               systemctl restart nektar-testnet.service
-              check_port_health 18420 /readyz || rollback_binary nektar-testnet.service
-              echo "Hetzner Testnet Hub (:18420) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18420/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
+              (check_port_health 18420 /readyz && check_port_health 18421 /v1/health) || rollback_binary nektar-testnet.service
+              echo "Hetzner Testnet Hub+Faucet (:18420 + :18421) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18420/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
             fi
 
             # 5. Restart & verify Mainnet Spine (:18430 agent API + :18432 overlay.nektar.run)

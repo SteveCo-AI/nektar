@@ -2,7 +2,7 @@
 #
 # Services managed natively by systemd (zero Docker):
 #   nektar-mainnet.service -> 127.0.0.1:18430 (Agent API/MCP) + 127.0.0.1:18432 (overlay.nektar.run)
-#   nektar-testnet.service -> 127.0.0.1:18420 (testnet.nektar.run)
+#   nektar-testnet.service -> 127.0.0.1:18421 (Faucet/Verify API) + 127.0.0.1:18420 (testnet.nektar.run Hub)
 # Every LightBSV overlay host runs at its own bare origin (RFC-004 / BRC-180).
 
 (security_headers) {
@@ -124,7 +124,15 @@ testnet.nektar.run {
 		output discard
 	}
 	import metrics_guard
-	reverse_proxy 127.0.0.1:18420 {
-		flush_interval -1
+	@testnet_api path /v1/faucet /v1/postage/sponsor /v1/health /verify /verify* /v1/verify /v1/verify/*
+	handle @testnet_api {
+		reverse_proxy 127.0.0.1:18421 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy 127.0.0.1:18420 {
+			flush_interval -1
+		}
 	}
 }

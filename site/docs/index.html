@@ -77,7 +77,7 @@
             <li><span class="callout-num">2.</span><span><strong>Anchor</strong> — <code>nektar serve</code> batches dirty memories every 20 seconds onto Bitcoin (BSV) as tamper-evident Merkle roots.</span></li>
             <li><span class="callout-num">3.</span><span><strong>Prove &amp; Verify</strong> — <code>nektar prove "Customer #4821" -o receipt.json</code> exports a standalone proof file that any third party verifies offline via <code>nektar verify receipt.json</code> (zero SQLite, zero daemon).</span></li>
           </ol>
-          <p class="callout-note">Run <code>nektar --help</code> for the 10 core commands, or <code>nektar help --all</code> for advanced VCS (<code>mem</code>) and experimental <code>--enable-market</code> commands.</p>
+          <p class="callout-note">Run <code>nektar --help</code> for the 10 core commands, or <code>nektar help --all</code> for advanced VCS (<code>mem</code>), <code>doctor</code>, <code>ops</code>, and experimental <code>--enable-market</code> commands. Testing offline? Start <code>nektar serve -network memory</code>, or export drafts with <code>nektar prove --allow-unanchored</code> and verify via <code>nektar verify --offline-structural receipt.json</code>.</p>
         </div>
 
         <div id="docs-sections"></div>
@@ -129,7 +129,7 @@
             <span class="docs-sec-role">:18430 Testnet · :18420 Mainnet</span>
           </div>
           <p>
-            Every route exposed by the local daemon is listed in <code>GET /v1/openapi.json</code>. Write endpoints require JSON requests to block cross-site tampering (standalone <code>.receipt.json</code> uploads up to 8 MiB are accepted at <code>POST /v1/verify/bundle</code>, and binary <code>.nkt</code> capsules up to 68 MiB on <code>/v1/capsules/*</code>).
+            Every route exposed by the local daemon is listed in <code>GET /v1/openapi.json</code>. Write endpoints require JSON requests to block cross-site tampering (standalone <code>.receipt.json</code> uploads up to 8 MiB are accepted at <code>POST /v1/verify/bundle</code>, and binary <code>.nkt</code> capsules up to 68 MiB on <code>/v1/capsules/*</code>). When daemon auth is enabled (e.g. Mainnet or non-loopback binds), pass <code>Authorization: Bearer &lt;token&gt;</code> from <code>&lt;data-dir&gt;/http-token</code>.
           </p>
           <table class="docs-table">
             <thead>

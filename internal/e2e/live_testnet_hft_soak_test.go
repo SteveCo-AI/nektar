@@ -88,7 +88,22 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 	if liveHubURL == "" {
 		liveHubURL = "https://testnet.nektar.run"
 	}
-	const liveTestnetOffice = "nektar_vbssaqkmyh"
+	liveTestnetOffice := "nektar_vbssaqkmyh"
+	if mReq, rErr := http.NewRequestWithContext(ctx, http.MethodGet, liveHubURL+"/manifest.json", nil); rErr == nil {
+		if mResp, mErr := (&http.Client{Timeout: 8 * time.Second}).Do(mReq); mErr == nil && mResp != nil {
+			var man struct {
+				Metanet struct {
+					Handles struct {
+						Messagebox string `json:"messagebox"`
+					} `json:"handles"`
+				} `json:"metanet"`
+			}
+			if json.NewDecoder(mResp.Body).Decode(&man) == nil && strings.TrimSpace(man.Metanet.Handles.Messagebox) != "" {
+				liveTestnetOffice = strings.TrimSpace(man.Metanet.Handles.Messagebox)
+			}
+			_ = mResp.Body.Close()
+		}
+	}
 
 	treasuryDir := resolveTestnetSoakTreasuryDir(t)
 	recoveryDir := filepath.Join(treasuryDir, "soak-recovery", time.Now().UTC().Format("20060102-150405"))

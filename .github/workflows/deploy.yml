@@ -228,18 +228,35 @@ jobs:
               exit 1
             }
 
+            ensure_bbox_office() {
+              local unit="$1"
+              local offices="$2"
+              local dropin_dir="/etc/systemd/system/${unit}.d"
+              local dropin_file="${dropin_dir}/20-bbox-office.conf"
+              local desired
+              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\n' "$offices")
+              mkdir -p "$dropin_dir"
+              if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
+                printf '%s\n' "$desired" > "$dropin_file"
+                chmod 0644 "$dropin_file"
+                systemctl daemon-reload
+              fi
+            }
+
             # 4. Restart & verify Testnet Spine (:18420)
             if systemctl list-unit-files nektar-testnet.service --no-legend | grep -q nektar-testnet.service; then
+              ensure_bbox_office nektar-testnet.service "nektar_vbssaqkmyh"
               systemctl restart nektar-testnet.service
               check_port_health 18420 /readyz || rollback_binary nektar-testnet.service
-              echo "Hetzner Testnet Hub (:18420) OK (sha=$DEPLOY_SHA)"
+              echo "Hetzner Testnet Hub (:18420) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18420/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
             fi
 
             # 5. Restart & verify Mainnet Spine (:18430 agent API + :18432 overlay.nektar.run)
             if [ -f /etc/nektar/mainnet.env ] && systemctl list-unit-files nektar-mainnet.service --no-legend | grep -q nektar-mainnet.service; then
+              ensure_bbox_office nektar-mainnet.service "nektar_cjfgyopwmq"
               systemctl restart nektar-mainnet.service
               (check_port_health 18430 /v1/health && check_port_health 18432 /readyz) || rollback_binary nektar-mainnet.service
-              echo "Hetzner Mainnet Spine (:18430 + :18432) OK (sha=$DEPLOY_SHA)"
+              echo "Hetzner Mainnet Spine (:18430 + :18432) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18432/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
             fi
 
             echo "Hetzner native systemd deploy complete (sha=$DEPLOY_SHA, binary=$(/usr/local/bin/nektar version))"
@@ -367,18 +384,37 @@ jobs:
               exit 1
             }
 
+            ensure_bbox_office() {
+              local unit="$1"
+              local offices="$2"
+              local dropin_dir="/etc/systemd/system/${unit}.d"
+              local dropin_file="${dropin_dir}/20-bbox-office.conf"
+              local desired
+              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\n' "$offices")
+              mkdir -p "$dropin_dir"
+              if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
+                printf '%s\n' "$desired" > "$dropin_file"
+                chmod 0644 "$dropin_file"
+                systemctl daemon-reload
+              fi
+            }
+
             # 3. Restart & verify Mainnet replica (:18432 overlay2.nektar.run)
+            # Align primary tm_bbox office with Hetzner EU (nektar_cjfgyopwmq) while retaining
+            # the legacy US office (nektar_lkzvmbwrnv) so historical rows stay mounted.
             if [ -f /etc/nektar/overlay2.env ] && systemctl list-unit-files nektar-overlay2.service --no-legend | grep -q nektar-overlay2.service; then
+              ensure_bbox_office nektar-overlay2.service "nektar_cjfgyopwmq,nektar_lkzvmbwrnv"
               systemctl restart nektar-overlay2.service
               check_port_health 18432 || rollback_gcp nektar-overlay2.service
-              echo "GCP overlay2.nektar.run (:18432) OK (sha=$DEPLOY_SHA)"
+              echo "GCP overlay2.nektar.run (:18432) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18432/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
             fi
 
             # 4. Restart & verify Testnet replica (:18431 testnet2.nektar.run)
             if systemctl list-unit-files nektar-testnet2.service --no-legend | grep -q nektar-testnet2.service; then
+              ensure_bbox_office nektar-testnet2.service "nektar_vbssaqkmyh"
               systemctl restart nektar-testnet2.service
               check_port_health 18431 || rollback_gcp nektar-testnet2.service
-              echo "GCP testnet2.nektar.run (:18431) OK (sha=$DEPLOY_SHA)"
+              echo "GCP testnet2.nektar.run (:18431) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18431/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
             fi
 
             echo "GCP native systemd deploy complete (sha=$DEPLOY_SHA, binary=$(/usr/local/bin/nektar version))"

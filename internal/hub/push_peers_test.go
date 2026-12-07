@@ -225,6 +225,104 @@ func TestPeerPushHubTransatlanticBurstZeroShed(t *testing.T) {
 	t.Logf("replicated %d carriers across 85ms simulated WAN in %s (stats=%+v)", total, time.Since(start).Round(time.Millisecond), st)
 }
 
+func TestHubCrossRegionBboxOfficeAlignment(t *testing.T) {
+	const (
+		sharedOffice = "nektar_cjfgyopwmq"
+		legacyOffice = "nektar_lkzvmbwrnv"
+	)
+	usDir := t.TempDir()
+
+	// 1. Seed US replica dataDir with its legacy single office (simulating pre-alignment overlay2.nektar.run).
+	legacyNode, err := NewNode(Config{
+		Network:    "regtest",
+		DataDir:    usDir,
+		EnableBbox: true,
+		Getenv: func(k string) string {
+			if k == "BBOX_OFFICES" {
+				return legacyOffice
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode legacy US: %v", err)
+	}
+	if got := legacyNode.DefaultBboxOffice(); got != legacyOffice {
+		t.Fatalf("legacy DefaultBboxOffice = %q, want %q", got, legacyOffice)
+	}
+	if err := legacyNode.Close(); err != nil {
+		t.Fatalf("close legacy US: %v", err)
+	}
+
+	// 2. Restart US replica with aligned primary office + legacy office retained, and EU Hub with shared office.
+	euNode, err := NewNode(Config{
+		Network:    "regtest",
+		EnableBbox: true,
+		Getenv: func(k string) string {
+			if k == "BBOX_OFFICES" {
+				return sharedOffice
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode aligned EU: %v", err)
+	}
+	defer func() { _ = euNode.Close() }()
+
+	usNode, err := NewNode(Config{
+		Network:    "regtest",
+		DataDir:    usDir,
+		EnableBbox: true,
+		Getenv: func(k string) string {
+			if k == "BBOX_OFFICES" {
+				return sharedOffice + "," + legacyOffice
+			}
+			return ""
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode aligned US: %v", err)
+	}
+	defer func() { _ = usNode.Close() }()
+
+	if euNode.DefaultBboxOffice() != sharedOffice || usNode.DefaultBboxOffice() != sharedOffice {
+		t.Fatalf("aligned DefaultBboxOffice mismatch: eu=%q us=%q want=%q",
+			euNode.DefaultBboxOffice(), usNode.DefaultBboxOffice(), sharedOffice)
+	}
+
+	checkManifest := func(label string, h http.Handler, wantTopics []string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://example.test/manifest.json", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s /manifest.json HTTP %d", label, rec.Code)
+		}
+		var body struct {
+			Metanet struct {
+				Handles struct {
+					Messagebox string `json:"messagebox"`
+				} `json:"handles"`
+				Overlays map[string]string `json:"overlays"`
+			} `json:"metanet"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s decode manifest: %v", label, err)
+		}
+		if body.Metanet.Handles.Messagebox != sharedOffice {
+			t.Fatalf("%s handles.messagebox = %q, want %q", label, body.Metanet.Handles.Messagebox, sharedOffice)
+		}
+		for _, topic := range wantTopics {
+			if body.Metanet.Overlays[topic] == "" {
+				t.Fatalf("%s manifest missing expected topic %q", label, topic)
+			}
+		}
+	}
+
+	checkManifest("EU", euNode.Handler(), []string{"tm_bbox_" + sharedOffice})
+	checkManifest("US", usNode.Handler(), []string{"tm_bbox_" + sharedOffice, "tm_bbox_" + legacyOffice})
+}
+
 func hexEncode(b []byte) string {
 	const hexDigits = "0123456789abcdef"
 	out := make([]byte, len(b)*2)

@@ -579,10 +579,15 @@ var anyoneProtoWallet = sync.OnceValues(func() (*sdkwallet.ProtoWallet, error) {
 	return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypeAnyone})
 })
 
+// BRC100SignatureCreator is the minimal BRC-100 signature subset satisfied by both sdkwallet.Interface and *sdkwallet.ProtoWallet.
+type BRC100SignatureCreator interface {
+	CreateSignature(ctx context.Context, args sdkwallet.CreateSignatureArgs, originator string) (*sdkwallet.CreateSignatureResult, error)
+}
+
 // SignArtifactRawWithWallet signs exact canonical CBOR bytes under an explicit domain tag via
 // BRC-100 / BRC-43 ([1, "nektar"], key "artifact", CounterpartyAnyone), working identically in
 // embedded and client (BSV Desktop) wallet modes without exposing raw private keys.
-func SignArtifactRawWithWallet(ctx context.Context, w sdkwallet.Interface, tag, canonCBOR []byte) (string, error) {
+func SignArtifactRawWithWallet(ctx context.Context, w BRC100SignatureCreator, tag, canonCBOR []byte) (string, error) {
 	if w == nil {
 		return "", errors.New("bstack: nil BRC-100 wallet")
 	}
@@ -608,7 +613,7 @@ func SignArtifactRawWithWallet(ctx context.Context, w sdkwallet.Interface, tag, 
 }
 
 // SignArtifactWithWallet canonically signs any registered SignedCBORArtifact via BRC-100 / BRC-43.
-func SignArtifactWithWallet(ctx context.Context, w sdkwallet.Interface, artifact any) (string, error) {
+func SignArtifactWithWallet(ctx context.Context, w BRC100SignatureCreator, artifact any) (string, error) {
 	a, ok := artifact.(SignedCBORArtifact)
 	if !ok {
 		return "", fmt.Errorf("bstack: unregistered artifact type %T (must implement SignedCBORArtifact)", artifact)

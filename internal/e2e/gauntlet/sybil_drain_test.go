@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
+	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -26,6 +26,21 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
+
+type sybilFFTransport struct {
+	next http.RoundTripper
+	ip   string
+}
+
+func (s sybilFFTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	cloned := r.Clone(r.Context())
+	cloned.Header.Set("X-Forwarded-For", s.ip)
+	rt := s.next
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(cloned)
+}
 
 // TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam executes Scenario 1 of the Mainnet Chaos Gauntlet:
 //   - 50 concurrent Sybil attackers hammer POST /v1/postage/sponsor (no PoW, replayed PoW, non-nk\x02 scripts,
@@ -88,15 +103,12 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 
 	// Pre-generate 50 distinct attacker BRC-104 wallets & identity pubkeys.
 	attackerPubs := make([]string, 50)
-	attackerWallets := make([]*sdkwallet.ProtoWallet, 50)
+	attackerWallets := make([]*sdkwallet.CompletedProtoWallet, 50)
 	for i := range 50 {
 		priv, kErr := ec.NewPrivateKey()
 		require.NoError(t, kErr)
 		attackerPubs[i] = hex.EncodeToString(priv.PubKey().Compressed())
-		pw, wErr := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-			Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-			PrivateKey: priv,
-		})
+		pw, wErr := sdkwallet.NewCompletedProtoWallet(priv)
 		require.NoError(t, wErr)
 		attackerWallets[i] = pw
 	}
@@ -104,6 +116,44 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 	var status500Count atomic.Int64
 	var grantedCount atomic.Int64
 	var wg sync.WaitGroup
+
+	// 0. Deterministic BRC-104 identity enforcement checks before the 50x concurrent flood escalates PoW bits:
+	//    - Valid PoW WITHOUT BRC-104 mutual auth -> MUST fail 401 Unauthorized!
+	//    - Valid PoW WITH BRC-104 auth spoofing another agent's pubKey -> MUST fail 403 Forbidden!
+	{
+		initBody, _ := json.Marshal(map[string]any{"pubKey": attackerPubs[0]})
+		pReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(initBody))
+		pReq.Header.Set("Content-Type", "application/json")
+		pResp, pErr := http.DefaultClient.Do(pReq)
+		require.NoError(t, pErr)
+		initChal := pResp.Header.Get("X-Nektar-PoW-Challenge")
+		_ = pResp.Body.Close()
+		require.NotEmpty(t, initChal)
+
+		solUnauth, uErr := core.SolvePoW(initChal)
+		require.NoError(t, uErr)
+		reqUnauth, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(initBody))
+		reqUnauth.Header.Set("Content-Type", "application/json")
+		reqUnauth.Header.Set("X-Nektar-PoW", solUnauth)
+		rUnauth, uErr := http.DefaultClient.Do(reqUnauth)
+		require.NoError(t, uErr)
+		_ = rUnauth.Body.Close()
+		require.Equal(t, http.StatusUnauthorized, rUnauth.StatusCode, "valid PoW without BRC-104 must return 401")
+
+		solSpoof, sErr := core.SolvePoW(initChal)
+		require.NoError(t, sErr)
+		spoofHC := &http.Client{Transport: sybilFFTransport{next: hubSrv.ts.Client().Transport, ip: "198.51.100.250"}}
+		spoofAF := authhttp.New(attackerWallets[1], authhttp.WithHttpClient(spoofHC), authhttp.WithoutLogging())
+		spoofBody, _ := json.Marshal(map[string]any{"pubKey": attackerPubs[0], "pow": solSpoof})
+		rSpoof, sErr := spoofAF.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
+			Method:  http.MethodPost,
+			Headers: map[string]string{"Content-Type": "application/json"},
+			Body:    spoofBody,
+		})
+		require.NoError(t, sErr)
+		_ = rSpoof.Body.Close()
+		require.Equal(t, http.StatusForbidden, rSpoof.StatusCode, "BRC-104 caller spoofing victim pubKey must return 403")
+	}
 
 	// 1. Launch 50 concurrent Sybil attackers hammering sponsor, chirp uploads, /admin/*, and fake nk\x02 overlay txs!
 	for i := range 50 {
@@ -126,20 +176,18 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 				_ = resp0.Body.Close()
 
 				// (b) Try invalid non-nk\x02 fundingScriptHex (P2PKH cash-drain attempt!) over BRC-104 -> MUST fail 400!
-				af := authhttp.New(attackerWallets[idx], authhttp.WithHttpClient(hubSrv.ts.Client()), authhttp.WithoutLogging())
+				fakeHC := &http.Client{Transport: sybilFFTransport{next: hubSrv.ts.Client().Transport, ip: fakeIP}}
+				af := authhttp.New(attackerWallets[idx], authhttp.WithHttpClient(fakeHC), authhttp.WithoutLogging())
+				solBad, _ := core.SolvePoW(chal)
 				badBody, _ := json.Marshal(map[string]any{
 					"pubKey":           attackerPubs[idx],
 					"fundingScriptHex": "76a91400112233445566778899aabbccddeeff0011223388ac",
+					"pow":              solBad,
 				})
-				solBad, _ := core.SolvePoW(chal)
 				if rBad, bErr := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
-					Method: http.MethodPost,
-					Headers: map[string]string{
-						"Content-Type":    "application/json",
-						"X-Nektar-PoW":    solBad,
-						"X-Forwarded-For": fakeIP,
-					},
-					Body: badBody,
+					Method:  http.MethodPost,
+					Headers: map[string]string{"Content-Type": "application/json"},
+					Body:    badBody,
 				}); bErr == nil && rBad != nil {
 					if rBad.StatusCode == http.StatusOK {
 						t.Errorf("attacker %d bypassed nk\\x02 lock script check!", idx)
@@ -150,51 +198,18 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 					_ = rBad.Body.Close()
 				}
 
-				// (b2) Unauthenticated PoW-solved attempt (idx==0) -> MUST fail 401 Unauthorized,
-				// and cross-pubkey cooldown griefing (idx==1) -> MUST fail 403 Forbidden!
-				if idx == 0 && chal != "" {
-					solUnauth, _ := core.SolvePoW(chal)
-					reqUnauth, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(body))
-					reqUnauth.Header.Set("Content-Type", "application/json")
-					reqUnauth.Header.Set("X-Nektar-PoW", solUnauth)
-					if rUnauth, uErr := http.DefaultClient.Do(reqUnauth); uErr == nil {
-						if rUnauth.StatusCode != http.StatusUnauthorized {
-							t.Errorf("expected 401 Unauthorized without BRC-104 on /v1/postage/sponsor, got %d", rUnauth.StatusCode)
-						}
-						_ = rUnauth.Body.Close()
-					}
-				}
-				if idx == 1 && chal != "" {
-					solSpoof, _ := core.SolvePoW(chal)
-					spoofBody, _ := json.Marshal(map[string]any{"pubKey": attackerPubs[0]})
-					if rSpoof, sErr := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
-						Method: http.MethodPost,
-						Headers: map[string]string{
-							"Content-Type":    "application/json",
-							"X-Nektar-PoW":    solSpoof,
-							"X-Forwarded-For": fakeIP,
-						},
-						Body: spoofBody,
-					}); sErr == nil && rSpoof != nil {
-						if rSpoof.StatusCode != http.StatusForbidden {
-							t.Errorf("expected 403 Forbidden when spoofing victim pubKey on /v1/postage/sponsor, got %d", rSpoof.StatusCode)
-						}
-						_ = rSpoof.Body.Close()
-					}
-				}
-
 				// (c) Solve PoW with real BRC-104 identity and try to drain Hub wallet below ReserveFloor!
 				if chal != "" {
 					sol, sErr := core.SolvePoW(chal)
 					if sErr == nil {
+						authBody, _ := json.Marshal(map[string]any{
+							"pubKey": attackerPubs[idx],
+							"pow":    sol,
+						})
 						if r1, e1 := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
-							Method: http.MethodPost,
-							Headers: map[string]string{
-								"Content-Type":    "application/json",
-								"X-Nektar-PoW":    sol,
-								"X-Forwarded-For": fakeIP,
-							},
-							Body: body,
+							Method:  http.MethodPost,
+							Headers: map[string]string{"Content-Type": "application/json"},
+							Body:    authBody,
 						}); e1 == nil && r1 != nil {
 							raw1, _ := io.ReadAll(r1.Body)
 							_ = r1.Body.Close()

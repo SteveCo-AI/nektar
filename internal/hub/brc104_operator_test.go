@@ -10,13 +10,28 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
+	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/policy"
 )
+
+type proxyFFTransport struct {
+	next http.RoundTripper
+	ip   string
+}
+
+func (p proxyFFTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	cloned := r.Clone(r.Context())
+	cloned.Header.Set("X-Forwarded-For", p.ip)
+	rt := p.next
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(cloned)
+}
 
 func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 	ctx := context.Background()
@@ -26,10 +41,7 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 		t.Fatal(err)
 	}
 	opPubHex := hex.EncodeToString(opPriv.PubKey().Compressed())
-	opWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: opPriv,
-	})
+	opWallet, err := sdkwallet.NewCompletedProtoWallet(opPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,10 +50,7 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	intruderWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: intruderPriv,
-	})
+	intruderWallet, err := sdkwallet.NewCompletedProtoWallet(intruderPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,13 +76,13 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 	ts := httptest.NewServer(node.Handler())
 	defer ts.Close()
 
-	opAF := authhttp.New(opWallet, authhttp.WithHttpClient(ts.Client()), authhttp.WithoutLogging())
-	intruderAF := authhttp.New(intruderWallet, authhttp.WithHttpClient(ts.Client()), authhttp.WithoutLogging())
+	wanClient := &http.Client{Transport: proxyFFTransport{next: ts.Client().Transport, ip: "203.0.113.55"}}
+	opAF := authhttp.New(opWallet, authhttp.WithHttpClient(wanClient), authhttp.WithoutLogging())
+	intruderAF := authhttp.New(intruderWallet, authhttp.WithHttpClient(wanClient), authhttp.WithoutLogging())
 
 	// 1. Non-allowlisted remote BRC-104 caller MUST be rejected with 403 Forbidden on /metrics & /admin/tombstone.
 	resBadMetrics, err := intruderAF.Fetch(ctx, ts.URL+"/metrics", &authhttp.SimplifiedFetchRequestOptions{
-		Method:  http.MethodGet,
-		Headers: map[string]string{"X-Forwarded-For": "203.0.113.55"},
+		Method: http.MethodGet,
 	})
 	if err != nil {
 		t.Fatalf("intruder Fetch /metrics: %v", err)
@@ -88,12 +97,9 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 		"reason": "test takedown",
 	})
 	resBadTomb, err := intruderAF.Fetch(ctx, ts.URL+"/admin/tombstone", &authhttp.SimplifiedFetchRequestOptions{
-		Method: http.MethodPost,
-		Headers: map[string]string{
-			"Content-Type":    "application/json",
-			"X-Forwarded-For": "203.0.113.55",
-		},
-		Body: tombBody,
+		Method:  http.MethodPost,
+		Headers: map[string]string{"Content-Type": "application/json"},
+		Body:    tombBody,
 	})
 	if err != nil {
 		t.Fatalf("intruder Fetch /admin/tombstone: %v", err)
@@ -105,8 +111,7 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 
 	// 2. Pinned BRC-104 operator identity succeeds remotely on BOTH /metrics and /admin/tombstone without static tokens!
 	resOpMetrics, err := opAF.Fetch(ctx, ts.URL+"/metrics", &authhttp.SimplifiedFetchRequestOptions{
-		Method:  http.MethodGet,
-		Headers: map[string]string{"X-Forwarded-For": "203.0.113.55"},
+		Method: http.MethodGet,
 	})
 	if err != nil {
 		t.Fatalf("operator Fetch /metrics: %v", err)
@@ -118,12 +123,9 @@ func TestHubOperatorBRC104_MetricsAndTombstone(t *testing.T) {
 	}
 
 	resOpTomb, err := opAF.Fetch(ctx, ts.URL+"/admin/tombstone", &authhttp.SimplifiedFetchRequestOptions{
-		Method: http.MethodPost,
-		Headers: map[string]string{
-			"Content-Type":    "application/json",
-			"X-Forwarded-For": "203.0.113.55",
-		},
-		Body: tombBody,
+		Method:  http.MethodPost,
+		Headers: map[string]string{"Content-Type": "application/json"},
+		Body:    tombBody,
 	})
 	if err != nil {
 		t.Fatalf("operator Fetch /admin/tombstone: %v", err)

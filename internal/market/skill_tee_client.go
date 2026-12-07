@@ -791,7 +791,7 @@ func (b *Broker) finalizeHostedSkillResponse(
 		emitFault("invalid box receipt: " + err.Error())
 		return nil, err
 	}
-	b.recordBoxBuyerEconomics(paidSats, wantTxID)
+	b.recordBoxBuyerEconomics(paidSats, wantTxID, true)
 	if b.engine != nil && parsed.ReceiptToken != "" {
 		_, _ = b.engine.EmitPostBoxAttestation(ctx, parsed.ReceiptToken, reputation.BoxEvalInput{
 			SellerPub:          sellerPub,

@@ -342,8 +342,8 @@ func (b *Broker) VerifyAndReserveTabVoucher(
 	if voucher.Kind != expectedKind || voucher.TargetRef != expectedTarget {
 		return store.SellerTabReserveResult{}, fmt.Errorf("market: tab voucher target mismatch (%s:%s != %s:%s)", voucher.Kind, voucher.TargetRef, expectedKind, expectedTarget)
 	}
-	if voucher.AmountSats < expectedAmount || expectedAmount == 0 {
-		return store.SellerTabReserveResult{}, fmt.Errorf("market: tab voucher amount %d < required %d sats", voucher.AmountSats, expectedAmount)
+	if voucher.AmountSats != expectedAmount || expectedAmount == 0 {
+		return store.SellerTabReserveResult{}, fmt.Errorf("market: tab voucher amount %d != required %d sats", voucher.AmountSats, expectedAmount)
 	}
 	nowUnix := time.Now().Unix()
 	if voucher.TS < nowUnix-300 || voucher.TS > nowUnix+300 {

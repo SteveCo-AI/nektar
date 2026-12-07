@@ -723,7 +723,7 @@ func (b *Broker) callHostedSkillViaBbox(
 		emitFault("nat box invalid receipt: " + err.Error())
 		return nil, err
 	}
-	b.recordBoxBuyerEconomics(man.CallPriceSats, sendRes.TxID)
+	b.recordBoxBuyerEconomics(man.CallPriceSats, sendRes.TxID, false)
 	if b.engine != nil && resSpec.ReceiptToken != "" {
 		_, _ = b.engine.EmitPostBoxAttestation(ctx, resSpec.ReceiptToken, reputation.BoxEvalInput{
 			SellerPub:          target.payIdentityPub,
@@ -923,9 +923,13 @@ func (b *Broker) awaitNATBoxResult(ctx context.Context, replyCh <-chan bstack.Bb
 	}
 }
 
-func (b *Broker) recordBoxBuyerEconomics(priceSats uint64, txid string) {
+func (b *Broker) recordBoxBuyerEconomics(priceSats uint64, txid string, alreadyReservedInDB bool) {
 	if b.engine != nil && b.engine.Policy() != nil {
-		b.engine.Policy().RecordSpend(priceSats)
+		if alreadyReservedInDB && b.mem != nil && b.mem.DB() != nil {
+			_ = SyncPolicyFromDB(b.mem.DB(), b.engine.Policy())
+		} else {
+			b.engine.Policy().RecordSpend(priceSats)
+		}
 	}
 	if b.mem != nil && b.mem.DB() != nil {
 		if eErr := b.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{

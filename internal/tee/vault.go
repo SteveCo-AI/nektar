@@ -241,8 +241,13 @@ func (v *EnclaveVault) UnsealAndCache(ctx context.Context, sellerPubHex, wasmSHA
 	return append([]byte(nil), plainWasm...), nil
 }
 
+// BRC100Encrypter is the minimal BRC-100/BRC-78 Encrypt subset satisfied by both sdkwallet.Interface and *sdkwallet.ProtoWallet.
+type BRC100Encrypter interface {
+	Encrypt(ctx context.Context, args sdkwallet.EncryptArgs, originator string) (*sdkwallet.EncryptResult, error)
+}
+
 // WrapWasmKeyForEnclave wraps a 32-byte K_wasm for a verified enclave's ephemeral pubkey using BRC-78 / BRC-100 Encrypt.
-func WrapWasmKeyForEnclave(ctx context.Context, sellerWallet sdkwallet.Interface, enclavePubHex, wasmSHA256 string, kWasm32 []byte) ([]byte, error) {
+func WrapWasmKeyForEnclave(ctx context.Context, sellerWallet BRC100Encrypter, enclavePubHex, wasmSHA256 string, kWasm32 []byte) ([]byte, error) {
 	if sellerWallet == nil {
 		return nil, errors.New("tee: seller BRC-100 wallet required")
 	}

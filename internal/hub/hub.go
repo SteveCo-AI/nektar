@@ -379,6 +379,7 @@ func NewNode(cfg Config) (*Node, error) {
 		Responses:  auth104.Budget{Rate: 250, Burst: 500},
 	})
 	if aErr != nil {
+		modCancel()
 		_ = oes.Close()
 		return cleanOnErr(fmt.Errorf("hub: init auth104: %w", aErr))
 	}

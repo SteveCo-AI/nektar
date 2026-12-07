@@ -174,10 +174,7 @@ func TestNMUShardSubscriptionReplayWindowAndGradeSSupersessionPush(t *testing.T)
 	defer ts.Close()
 
 	buyerPriv, _ := ec.NewPrivateKey()
-	buyerWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: buyerPriv,
-	})
+	buyerWallet, err := sdkwallet.NewCompletedProtoWallet(buyerPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -231,10 +228,7 @@ func TestNMUShardSubscriptionReplayWindowAndGradeSSupersessionPush(t *testing.T)
 	}
 
 	otherPriv, _ := ec.NewPrivateKey()
-	otherWallet, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: otherPriv,
-	})
+	otherWallet, _ := sdkwallet.NewCompletedProtoWallet(otherPriv)
 	otherAF := authhttp.New(otherWallet, authhttp.WithHttpClient(ts.Client()), authhttp.WithoutLogging())
 	tktBody, _ := json.Marshal(map[string]string{"subId": subOut.SubID})
 	wrongOwnerResp, err := otherAF.Fetch(context.Background(), ts.URL+"/v1/market/feeds/market-ops/ticket", &authhttp.SimplifiedFetchRequestOptions{

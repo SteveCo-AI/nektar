@@ -218,6 +218,17 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	var in struct {
+		PubKey           string `json:"pubKey"`
+		FundingScriptHex string `json:"fundingScriptHex"`
+		Count            int    `json:"count,omitempty"`
+		PoW              string `json:"pow,omitempty"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
 	now := time.Now().UTC()
 	if powBits > 0 {
 		// Escalate PoW difficulty by +2 bits when >50% of hourly sponsor cap is consumed.
@@ -226,7 +237,11 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		if st.HourlyCapSats > 0 && st.HourlySpentSats*2 >= st.HourlyCapSats {
 			reqBits = min(powBits+2, 26)
 		}
-		if err := core.VerifyPoWSolution(core.ProcessHMACSalt(), "postage-sponsor", reqBits, r.Header.Get("X-Nektar-PoW"), now); err != nil {
+		powHeader := strings.TrimSpace(r.Header.Get("X-Nektar-PoW"))
+		if powHeader == "" {
+			powHeader = strings.TrimSpace(in.PoW)
+		}
+		if err := core.VerifyPoWSolution(core.ProcessHMACSalt(), "postage-sponsor", reqBits, powHeader, now); err != nil {
 			chal := core.IssuePoWChallenge(core.ProcessHMACSalt(), "postage-sponsor", reqBits, now)
 			w.Header().Set("X-Nektar-PoW-Challenge", chal)
 			status := http.StatusPaymentRequired
@@ -238,7 +253,7 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 				"error":        "pow_challenge_required",
 				"powChallenge": chal,
 				"powBits":      reqBits,
-				"hint":         "Solve X-Nektar-PoW-Challenge and retry with X-Nektar-PoW header.",
+				"hint":         "Solve X-Nektar-PoW-Challenge and retry with pow field (over BRC-104) or X-Nektar-PoW header.",
 			})
 			return
 		}
@@ -252,16 +267,6 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	callerPubHex := strings.ToLower(strings.TrimSpace(who.Hex))
-
-	var in struct {
-		PubKey           string `json:"pubKey"`
-		FundingScriptHex string `json:"fundingScriptHex"`
-		Count            int    `json:"count,omitempty"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&in); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
 	if strings.TrimSpace(in.PubKey) != "" && !strings.EqualFold(strings.TrimSpace(in.PubKey), callerPubHex) {
 		writeJSON(w, http.StatusForbidden, map[string]string{
 			"error": "pubKey does not match BRC-104 authenticated caller",

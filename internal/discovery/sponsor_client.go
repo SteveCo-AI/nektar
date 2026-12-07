@@ -111,10 +111,16 @@ func (s *Service) requestSponsoredPostageOnce(
 		return chal
 	}
 
-	doAuthPost := func(powHeader string) (*http.Response, error) {
-		hdrs := map[string]string{"Content-Type": "application/json"}
-		if powHeader != "" {
-			hdrs["X-Nektar-PoW"] = powHeader
+	doAuthPost := func(powSolution string) (*http.Response, error) {
+		bodyToSend := reqPayload
+		if powSolution != "" {
+			var bodyMap map[string]any
+			if json.Unmarshal(reqPayload, &bodyMap) == nil && bodyMap != nil {
+				bodyMap["pow"] = powSolution
+				if b, mErr := json.Marshal(bodyMap); mErr == nil {
+					bodyToSend = b
+				}
+			}
 		}
 		resp, _, err := FetchWithBRC104And105Detailed(
 			sCtx,
@@ -125,8 +131,8 @@ func (s *Service) requestSponsoredPostageOnce(
 			"postage_sponsor",
 			http.MethodPost,
 			endpoint,
-			hdrs,
-			reqPayload,
+			map[string]string{"Content-Type": "application/json"},
+			bodyToSend,
 		)
 		return resp, err
 	}

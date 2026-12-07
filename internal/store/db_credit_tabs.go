@@ -537,11 +537,16 @@ func checkExistingSellerTabDeductionTx(
 	if prevStatus == "reserved" {
 		return SellerTabReserveResult{}, true, ErrCreditTabCallInFlight
 	}
+	curAvail := uint64(0)
+	if rec.RemainingSats > rec.ReservedSats {
+		curAvail = rec.RemainingSats - rec.ReservedSats
+	}
+	_ = prevRemAfter
 	return SellerTabReserveResult{
 		Tab:              rec,
 		AlreadyCommitted: true,
 		CachedResponse:   prevResp,
-		RemainingAfter:   prevRemAfter,
+		RemainingAfter:   curAvail,
 	}, true, nil
 }
 

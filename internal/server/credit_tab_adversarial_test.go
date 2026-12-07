@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,6 +67,7 @@ func openCreditTabTestNode(
 	}
 	db, err := store.Open(filepath.Join(dir, "nektar.sqlite"))
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
 
 	port, err := chain.Open(ctx, chain.Config{
 		Network:                  "memory",
@@ -169,9 +169,9 @@ func signTestTabVoucher(t *testing.T, buyer *creditTabTestNode, tabID, sellerPub
 		AmountSats: sats,
 		TS:         time.Now().Unix(),
 	}
-	sig, err := buyer.Port.SignDigest(context.Background(), market.TabSpendDigest(v))
+	sigHex, err := buyer.Eng.Signer().SignDigestHex(market.TabSpendDigest(v))
 	require.NoError(t, err)
-	v.BuyerSig = hex.EncodeToString(sig)
+	v.BuyerSig = sigHex
 	return v
 }
 
@@ -309,11 +309,32 @@ func TestCreditTabConcurrentParallelDrawsNeverOverdrawAndIdempotentReplay(t *tes
 	require.NoError(t, json.Unmarshal(replayRaw, &replayParsed))
 	require.Equal(t, winningToken, replayParsed.ReceiptToken)
 
-	// Conflicting replay (same nonce, different amountSats) MUST fail closed with 409 Conflict!
-	conflictVoucher := signTestTabVoucher(t, buyer, tabID, seller.Broker.PubHex(), winningNonce, "box", boxName, 20)
+	// Conflicting replay #1 (same nonce, mutated amountSats) MUST fail closed (400)!
+	badAmtVoucher := signTestTabVoucher(t, buyer, tabID, seller.Broker.PubHex(), winningNonce, "box", boxName, 20)
+	badAmtHdr, err := badAmtVoucher.EncodeHeaderValue()
+	require.NoError(t, err)
+	badAmtReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, seller.TS.URL+"/v1/boxes/invoke", bytes.NewReader(winningBody))
+	badAmtReq.Header.Set("Content-Type", "application/json")
+	badAmtReq.Header.Set(market.CreditTabHeader, badAmtHdr)
+	badAmtResp, err := http.DefaultClient.Do(badAmtReq)
+	require.NoError(t, err)
+	_ = badAmtResp.Body.Close()
+	require.Equal(t, http.StatusBadRequest, badAmtResp.StatusCode)
+
+	// Conflicting replay #2 (same nonce, different box targetRef) MUST fail closed with 409 Conflict (ErrCreditTabCallConflict)!
+	boxName2 := boxName + "-other"
+	_, err = seller.App.Toolbox().ExecPublishSkill(ctx, PublishSkillToolInput{
+		Name:      boxName2,
+		Version:   "1.0.0",
+		Demo:      true,
+		PriceSats: 10,
+	})
+	require.NoError(t, err)
+	conflictVoucher := signTestTabVoucher(t, buyer, tabID, seller.Broker.PubHex(), winningNonce, "box", boxName2, 10)
 	conflictHdr, err := conflictVoucher.EncodeHeaderValue()
 	require.NoError(t, err)
-	conflictReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, seller.TS.URL+"/v1/boxes/invoke", bytes.NewReader(winningBody))
+	otherBody := []byte(fmt.Sprintf(`{"skill":%q,"version":"1.0.0","input":{"claim":"other","severity":5}}`, boxName2))
+	conflictReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, seller.TS.URL+"/v1/boxes/invoke", bytes.NewReader(otherBody))
 	conflictReq.Header.Set("Content-Type", "application/json")
 	conflictReq.Header.Set(market.CreditTabHeader, conflictHdr)
 	conflictResp, err := http.DefaultClient.Do(conflictReq)
@@ -477,8 +498,8 @@ func TestCreditTabSpendGuardAndPolicyCapsNeverBypassed(t *testing.T) {
 	require.NoError(t, err)
 
 	buyerSG := openCreditTabTestNode(t, "", shared, "", 30, 500, 5_000, core.SpendGuardOpts{
-		MaxSpendSatsDay: 55,
-		MaxFeeSatsPerTx: 50,
+		MaxSpendSatsDay: 120,
+		MaxFeeSatsPerTx: 500,
 	}, 5_000)
 	for i := range 2 {
 		_, cErr := buyerSG.App.Toolbox().ExecCallSkill(ctx, CallSkillToolInput{

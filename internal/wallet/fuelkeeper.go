@@ -103,9 +103,10 @@ func (f *FuelKeeper) RunOnce(ctx context.Context) (int, error) {
 	prof := f.engine.profile
 	lowWater := max(prof.FuelTarget*prof.LowWaterPct/100, 1)
 	if !f.engine.cfg.InMemoryStore && bal.ConfirmedSats == 0 && f.engine.cfg.MaxUnprovenDepth > 0 {
-		// Leave at least 2 unconfirmed hops below MaxUnprovenDepth so a counterparty (e.g. a cold-start
-		// faucet recipient) can receive a 0-conf payment (+1 hop) and immediately spend it (+1 hop).
-		fuelDepthCap := max(1, min(2, f.engine.cfg.MaxUnprovenDepth-3))
+		// Leave at least 3 unconfirmed hops below MaxUnprovenDepth when operating on unconfirmed
+		// funds so a faucet drip (+1), recipient policy anchor (+1), and first user anchor (+1)
+		// all remain strictly below MaxUnprovenDepth without waiting for a block confirmation.
+		fuelDepthCap := max(1, f.engine.cfg.MaxUnprovenDepth-4)
 		if bal.MaxUnprovenDepth >= fuelDepthCap && bal.FuelCount >= 2 {
 			return 0, nil
 		}

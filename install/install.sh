@@ -135,7 +135,7 @@ esac
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 base_dl="https://github.com/kryptokrates/nektar/releases/latest/download"
-printf '-- downloading %s and SHA256SUMS from latest GitHub release\n' "$asset"
+printf -- '-- downloading %s and SHA256SUMS from latest GitHub release\n' "$asset"
 curl -fsSL "$base_dl/$asset" -o "$tmp/$asset"
 if ! curl -fsSL "$base_dl/SHA256SUMS" -o "$tmp/SHA256SUMS"; then
   printf 'ERROR: failed to download SHA256SUMS — refusing unverified binary\n' >&2

@@ -1056,10 +1056,7 @@ func cmdStatus(args []string) error {
 			return nil
 		}
 	}
-	effectiveNet := strings.TrimSpace(*netName)
-	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
-	}
+	effectiveNet := resolveEffectiveNetworkForDir(*netName, *dataDir)
 	dir := strings.TrimSpace(*dataDir)
 	if dir == "" {
 		dir = defaultDataDirForNetwork(effectiveNet)
@@ -1080,7 +1077,7 @@ func cmdStatus(args []string) error {
 		}
 	}
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, *netName, *dataDir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, effectiveNet, *dataDir, DefaultLocalPort)
 	if err != nil {
 		return err
 	}

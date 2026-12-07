@@ -20,9 +20,9 @@ func isSQLiteBusyErr(err error) bool {
 		strings.Contains(msg, "database table is locked")
 }
 
-func openTrackedSQLite(dsn string, busyCounter *atomic.Uint64) (*sql.DB, error) {
+func openTrackedSQLite(dsn string, busyCounter *atomic.Uint64) *sql.DB {
 	drv := &sqlite.Driver{}
-	return sql.OpenDB(&busyConnector{drv: drv, dsn: dsn, counter: busyCounter}), nil
+	return sql.OpenDB(&busyConnector{drv: drv, dsn: dsn, counter: busyCounter})
 }
 
 type busyConnector struct {

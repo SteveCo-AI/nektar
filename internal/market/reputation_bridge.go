@@ -1043,7 +1043,7 @@ func (e *Engine) EmitPostDealAttestationWithSeq(
 	// Only broadcast to the public overlay when backed by a genuinely bilateral receipt + SPV payment proof!
 	if isBilateral && len(dr.PaymentBEEF) > 0 {
 		if br := e.getBroker(); br != nil {
-			br.spawnTracked(10*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
+			br.spawnTracked(20*time.Second, func(pCtx context.Context) { //nolint:contextcheck // external non-ctx dependency
 				if err := br.PublishAttestation(pCtx, att, domains); err != nil {
 					log.Printf("market: publish attestation %s: %v", att.AttestHash, err)
 				}

@@ -307,18 +307,28 @@ type hftNode struct {
 	NATOnly bool
 }
 
-func openHFTNode(
-	t *testing.T,
-	ctx context.Context,
-	name string,
-	shared *chain.SharedMemoryChain,
-	simARC *hftSimulatedARC,
-	hubURLs []string,
-	bboxOffice string,
-	natOnly bool,
-	zeroConfMax uint64,
-) *hftNode {
+type hftNodeOpts struct {
+	Name        string
+	Shared      *chain.SharedMemoryChain
+	SimARC      *hftSimulatedARC
+	HubURLs     []string
+	BboxOffice  string
+	NATOnly     bool
+	ZeroConfMax uint64
+}
+
+func openHFTNode(t *testing.T, ctx context.Context, opts hftNodeOpts) *hftNode {
 	t.Helper()
+	name := opts.Name
+	shared := opts.Shared
+	simARC := opts.SimARC
+	hubURLs := opts.HubURLs
+	bboxOffice := opts.BboxOffice
+	natOnly := opts.NATOnly
+	zeroConfMax := opts.ZeroConfMax
+	if zeroConfMax == 0 {
+		zeroConfMax = 250
+	}
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "nektar.sqlite"))
 	if err != nil {
@@ -526,19 +536,18 @@ func TestHFTMainnetProfileEndToEnd(t *testing.T) {
 	})
 
 	// 2. Spawn 3 Sellers (primary EU Hub + failover US Hub, including 1 NAT-only seller) + 6 Buyers across US-only & EU+US Hubs!
-	const zeroConfCap = uint64(250)
-	seller0 := openHFTNode(t, ctx, "seller-eu-0", shared, simARC, []string{wanEU.URL, wanUS.URL}, office, false, zeroConfCap)
-	seller1 := openHFTNode(t, ctx, "seller-eu-1", shared, simARC, []string{wanEU.URL, wanUS.URL}, office, false, zeroConfCap)
-	sellerNAT := openHFTNode(t, ctx, "seller-eu-nat", shared, simARC, []string{wanEU.URL, wanUS.URL}, office, true, zeroConfCap)
+	seller0 := openHFTNode(t, ctx, hftNodeOpts{Name: "seller-eu-0", Shared: shared, SimARC: simARC, HubURLs: []string{wanEU.URL, wanUS.URL}, BboxOffice: office})
+	seller1 := openHFTNode(t, ctx, hftNodeOpts{Name: "seller-eu-1", Shared: shared, SimARC: simARC, HubURLs: []string{wanEU.URL, wanUS.URL}, BboxOffice: office})
+	sellerNAT := openHFTNode(t, ctx, hftNodeOpts{Name: "seller-eu-nat", Shared: shared, SimARC: simARC, HubURLs: []string{wanEU.URL, wanUS.URL}, BboxOffice: office, NATOnly: true})
 	sellers := []*hftNode{seller0, seller1, sellerNAT}
 
 	buyers := []*hftNode{
-		openHFTNode(t, ctx, "buyer-us-0", shared, simARC, []string{wanUS.URL}, office, false, zeroConfCap),
-		openHFTNode(t, ctx, "buyer-us-1", shared, simARC, []string{wanUS.URL}, office, false, zeroConfCap),
-		openHFTNode(t, ctx, "buyer-us-2", shared, simARC, []string{wanUS.URL}, office, false, zeroConfCap),
-		openHFTNode(t, ctx, "buyer-multi-3", shared, simARC, []string{wanEU.URL, wanUS.URL}, office, false, zeroConfCap),
-		openHFTNode(t, ctx, "buyer-multi-4", shared, simARC, []string{wanEU.URL, wanUS.URL}, office, false, zeroConfCap),
-		openHFTNode(t, ctx, "buyer-us-nat", shared, simARC, []string{wanUS.URL}, office, true, zeroConfCap),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-us-0", Shared: shared, SimARC: simARC, HubURLs: []string{wanUS.URL}, BboxOffice: office}),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-us-1", Shared: shared, SimARC: simARC, HubURLs: []string{wanUS.URL}, BboxOffice: office}),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-us-2", Shared: shared, SimARC: simARC, HubURLs: []string{wanUS.URL}, BboxOffice: office}),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-multi-3", Shared: shared, SimARC: simARC, HubURLs: []string{wanEU.URL, wanUS.URL}, BboxOffice: office}),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-multi-4", Shared: shared, SimARC: simARC, HubURLs: []string{wanEU.URL, wanUS.URL}, BboxOffice: office}),
+		openHFTNode(t, ctx, hftNodeOpts{Name: "buyer-us-nat", Shared: shared, SimARC: simARC, HubURLs: []string{wanUS.URL}, BboxOffice: office, NATOnly: true}),
 	}
 	allNodes := append(append([]*hftNode(nil), sellers...), buyers...)
 

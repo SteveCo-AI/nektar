@@ -153,6 +153,13 @@ func (b *Broker) DrainBboxOutbox(ctx context.Context) int {
 	if len(items) == 0 {
 		return 0
 	}
+	if b.mem.Chain() != nil {
+		if netName := b.mem.Chain().Network(); netName == "main" || netName == "testnet" {
+			if !b.ensureBboxPostage().HasProvenSlot(ctx) {
+				return 0
+			}
+		}
+	}
 	protoWallet, _ := b.engine.signer.ProtoWallet()
 	now := time.Now().Unix()
 	delivered := 0

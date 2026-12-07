@@ -621,6 +621,9 @@ func (p *CarrierPostage) WarmStock(ctx context.Context, protoWallet sdkwallet.In
 // HoldTree adopts or enqueues a pre-minted funding.Tree into the CarrierPostage state.
 func (p *CarrierPostage) HoldTree(rec funding.Tree) error {
 	p.mu.Lock()
+	if rec.Count > 0 && p.trees.Ahead > max(uint32(1), rec.Count/4) {
+		p.trees.Ahead = max(uint32(1), rec.Count/4)
+	}
 	if p.state.cur == nil || p.state.cur.Remaining() == 0 {
 		_ = p.state.Adopt(rec)
 		p.mu.Unlock()

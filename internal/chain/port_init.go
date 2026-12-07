@@ -231,17 +231,22 @@ func (p *Port) openClientWallet(ctx context.Context, cfg Config, dir string, sti
 
 func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDir string, skipPersistMarker bool) error {
 	prof := nwallet.FuelProfileByName(cfg.WalletProfile)
+	maxUnproven := cfg.MaxUnconfirmedAncestors
+	if maxUnproven <= 0 && strings.EqualFold(strings.TrimSpace(cfg.WalletProfile), "throughput") {
+		maxUnproven = 12
+	}
 	wCfg := nwallet.Config{
-		Dir:           walletDir,
-		InMemoryStore: p.network == "memory" && !cfg.ForceDiskWalletStore,
-		Mainnet:       p.mainnet,
-		Originator:    Originator,
-		Profile:       NektarWalletProfile,
-		Tracker:       p.tracker,
-		FeeSource:     p.feeSource,
-		Broadcaster:   p.broadcaster,
-		WoC:           p.woc,
-		FuelProfile:   &prof,
+		Dir:              walletDir,
+		InMemoryStore:    p.network == "memory" && !cfg.ForceDiskWalletStore,
+		Mainnet:          p.mainnet,
+		Originator:       Originator,
+		Profile:          NektarWalletProfile,
+		Tracker:          p.tracker,
+		FeeSource:        p.feeSource,
+		Broadcaster:      p.broadcaster,
+		WoC:              p.woc,
+		FuelProfile:      &prof,
+		MaxUnprovenDepth: maxUnproven,
 		SpendGuard: func(txid string, feeSats, spendSats uint64, overrideGuard bool) error {
 			if overrideGuard {
 				return nil

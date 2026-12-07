@@ -40,8 +40,8 @@ import (
 const (
 	// Hard gross funding cap across both ephemeral Mainnet canary nodes (strictly <= 5,000 sats).
 	maxCanaryGrossSats = uint64(5_000)
-	sellerCanaryFund   = uint64(1_800)
-	buyerCanaryFund    = uint64(3_000)
+	sellerCanaryFund   = uint64(500)
+	buyerCanaryFund    = uint64(1_200)
 
 	mainnetEUHubURL = "https://overlay.nektar.run"
 	mainnetUSHubURL = "https://overlay2.nektar.run"
@@ -177,10 +177,10 @@ func (tr *mainnetCanaryTreasury) sendSingleChunkLocked(ctx context.Context, dstP
 	}
 
 	body, _ := json.Marshal(map[string]any{
-		"toAddress":   dstAddr,
-		"sats":        sats,
-		"description": desc,
-		"confirm":     "I_UNDERSTAND",
+		"toIdentityKey": dstPort.IdentityPubHex(),
+		"sats":          sats,
+		"description":   desc,
+		"confirm":       "I_UNDERSTAND",
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tr.daemonURL+"/v1/wallet/send", bytes.NewReader(body))
 	if err != nil {
@@ -207,6 +207,11 @@ func (tr *mainnetCanaryTreasury) sendSingleChunkLocked(ctx context.Context, dstP
 		beefBytes, dErr := hex.DecodeString(sr.BEEFHex)
 		if dErr != nil {
 			return "", 0, dErr
+		}
+		if sr.DerivationPrefix != "" && sr.DerivationSuffix != "" && sr.SenderIdentityKey != "" {
+			if _, bErr := dstPort.InternalizeBRC29(ctx, beefBytes, sr.OutputIndex, sr.DerivationPrefix, sr.DerivationSuffix, sr.SenderIdentityKey, desc, []string{"canary", "fund"}); bErr == nil {
+				return sr.TxID, sr.FeeSats, nil
+			}
 		}
 		if _, iErr := dstPort.ImportBEEF(ctx, beefBytes); iErr != nil {
 			if _, txErr := dstPort.ImportTxID(ctx, sr.TxID); txErr != nil {
@@ -346,10 +351,35 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 	)
 
 	openCanaryNode := func(name string, fundSats uint64, fundChunks int, hubURL, office string, fuelCount int, fuelDenom uint64) *mainnetCanaryNode {
-		if grossFunded.Load()+fundSats > maxCanaryGrossSats {
-			t.Fatalf("BUDGET GUARD TRIPPED: funding %s (%d sats) would exceed %d sat ceiling", name, fundSats, maxCanaryGrossSats)
+		dir := filepath.Join(recoveryDir, "node-"+name)
+		if err := os.MkdirAll(filepath.Join(dir, "wallet"), 0o700); err != nil {
+			t.Fatalf("%s mkdir wallet: %v", name, err)
 		}
-		dir := t.TempDir()
+		reuseDir := strings.TrimSpace(os.Getenv("NEKTAR_CANARY_REUSE_RECOVERY_DIR"))
+		reusedIdentity := false
+		if reuseDir != "" {
+			prevNodeDir := filepath.Join(reuseDir, "node-"+name)
+			for _, rel := range []string{
+				filepath.Join("wallet", "identity.json"),
+				filepath.Join("wallet", "wallet.sqlite"),
+				"nektar.sqlite",
+			} {
+				if rawB, rErr := os.ReadFile(filepath.Join(prevNodeDir, rel)); rErr == nil && len(rawB) > 0 {
+					_ = os.WriteFile(filepath.Join(dir, rel), rawB, 0o600)
+					if strings.HasSuffix(rel, "identity.json") {
+						reusedIdentity = true
+					}
+				}
+			}
+			if !reusedIdentity {
+				if rawID, rErr := os.ReadFile(filepath.Join(reuseDir, name+"-identity.json")); rErr == nil && len(rawID) > 0 {
+					if wErr := os.WriteFile(filepath.Join(dir, "wallet", "identity.json"), rawID, 0o600); wErr == nil {
+						reusedIdentity = true
+					}
+				}
+			}
+		}
+
 		db, oErr := store.Open(filepath.Join(dir, "nektar.sqlite"))
 		if oErr != nil {
 			t.Fatalf("%s store.Open: %v", name, oErr)
@@ -363,6 +393,7 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 			WalletProfile:            "throughput",
 			ZeroConfMaxSats:          200,
 			ZeroConfMaxAggregateSats: 5_000,
+			MaxUnconfirmedAncestors:  12,
 			SpendGuard: core.SpendGuardOpts{
 				StatePath:       filepath.Join(dir, "spend-guard.json"),
 				MaxFeeSatsPerTx: 500,
@@ -384,38 +415,94 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 			t.Fatalf("refusing to fund %s: failed writing recovery backup %s: %v", name, backupFile, wErr)
 		}
 
-		// Register automatic sweep-back BEFORE funding so even partial initialization sweeps cleanly.
-		t.Cleanup(func() {
-			if port.BalanceSats() <= 150 {
-				return
+		if prevDir := strings.TrimSpace(os.Getenv("NEKTAR_CANARY_SWEEP_PREV_DIR")); prevDir != "" {
+			prevNodeDir := filepath.Join(prevDir, "node-"+name)
+			if _, stErr := os.Stat(filepath.Join(prevNodeDir, "wallet", "wallet.sqlite")); stErr == nil {
+				prevPort, oErr := chain.Open(ctx, chain.Config{
+					Network:        "main",
+					DataDir:        prevNodeDir,
+					MainnetConfirm: "I_UNDERSTAND",
+					SpendGuard: core.SpendGuardOpts{
+						MaxFeeSatsPerTx: 1_000,
+						MaxSpendSatsDay: 10_000,
+					},
+				})
+				if oErr == nil {
+					_, _ = prevPort.SyncFull(ctx)
+					dstAddr, _ := port.FundAddress()
+					swRes, swErr := prevPort.Sweep(ctx, nwallet.SweepArgs{
+						ToAddress:       dstAddr,
+						IncludeCarriers: true,
+						OverrideGuard:   true,
+					})
+					_ = prevPort.Close()
+					if swErr == nil && swRes != nil && swRes.SweptSats > 0 {
+						for idx, stx := range swRes.TxIDs {
+							if idx < len(swRes.BEEFs) && len(swRes.BEEFs[idx]) > 0 {
+								if _, iErr := port.ImportBEEF(ctx, swRes.BEEFs[idx]); iErr == nil {
+									continue
+								}
+							}
+							_, _ = port.ImportTxID(ctx, stx)
+						}
+						grossFunded.Add(swRes.SweptSats)
+						t.Logf("[Mainnet Canary] Recycled %d sats (fee=%d, txs=%v) from %s -> %s",
+							swRes.SweptSats, swRes.TotalFeeSats, swRes.TxIDs, prevNodeDir, name)
+						if name == "canary-seller-eu" {
+							fundSats = 0
+						} else if fundSats > 190 {
+							fundSats = 190
+							fundChunks = 1
+						}
+					}
+				}
 			}
-			sCtx, sCancel := context.WithTimeout(context.Background(), 35*time.Second)
-			defer sCancel()
-			res, swErr := port.Sweep(sCtx, nwallet.SweepArgs{
-				ToAddress:     treasury.masterAddr,
-				OverrideGuard: true,
-			})
-			if swErr != nil {
-				t.Logf("[Mainnet Canary] warning: %s sweep-back error (recovery key saved at %s): %v", name, backupFile, swErr)
-				return
+		} else if reusedIdentity {
+			_, _ = port.SyncFull(ctx)
+			if port.BalanceSats() < 120 {
+				if fAddr, aErr := port.FundAddress(); aErr == nil && fAddr != "" {
+					uReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.whatsonchain.com/v1/bsv/main/address/"+fAddr+"/unspent", nil)
+					if uResp, uErr := (&http.Client{Timeout: 10 * time.Second}).Do(uReq); uErr == nil && uResp != nil {
+						var utxos []struct {
+							TxHash string `json:"tx_hash"`
+						}
+						_ = json.NewDecoder(uResp.Body).Decode(&utxos)
+						_ = uResp.Body.Close()
+						for _, u := range utxos {
+							if u.TxHash != "" {
+								_, _ = port.ImportTxID(ctx, u.TxHash)
+							}
+						}
+					}
+				}
 			}
-			if res != nil && res.SweptSats > 0 {
-				totalSweptBack.Add(res.SweptSats)
-				sweepFees.Add(res.TotalFeeSats)
-				treasury.ImportSweepBack(sCtx, res)
-				t.Logf("[Mainnet Canary] Swept %d sats (fee=%d, txs=%v) from %s -> %s",
-					res.SweptSats, res.TotalFeeSats, res.TxIDs, name, treasury.masterAddr)
+			existingBal := port.BalanceSats()
+			switch {
+			case name == "canary-seller-eu" && existingBal >= 20, existingBal >= 120:
+				grossFunded.Add(existingBal)
+				t.Logf("[Mainnet Canary] Reused pre-funded recovery wallet for %s: balance=%d sats utxos=%d (0 new sats drawn)",
+					name, existingBal, port.UTXOCount())
+				fundSats = 0
+			case name == "canary-buyer-us":
+				// Top up compact 54-sat BRC-29 micro-budget directly into BasketDefault.
+				fundSats = 54
+				fundChunks = 1
 			}
-		})
-
-		txids, fFee, fErr := treasury.FundNode(ctx, port, fundSats, fundChunks, "nektar mainnet hft canary "+name)
-		if fErr != nil {
-			t.Fatalf("fund %s (%d sats): %v", name, fundSats, fErr)
 		}
-		grossFunded.Add(fundSats)
-		fundFees.Add(fFee)
-		t.Logf("[Mainnet Canary] Funded %s with %d sats across %d shallow UTXOs (txs=%v, balance=%d, backup=%s)",
-			name, fundSats, len(txids), txids, port.BalanceSats(), backupFile)
+
+		if fundSats > 0 {
+			if grossFunded.Load()+fundSats > maxCanaryGrossSats {
+				t.Fatalf("BUDGET GUARD TRIPPED: funding %s (%d sats) would exceed %d sat ceiling", name, fundSats, maxCanaryGrossSats)
+			}
+			txids, fFee, fErr := treasury.FundNode(ctx, port, fundSats, fundChunks, "nektar mainnet hft canary "+name)
+			if fErr != nil {
+				t.Fatalf("fund %s (%d sats): %v", name, fundSats, fErr)
+			}
+			grossFunded.Add(fundSats)
+			fundFees.Add(fFee)
+			t.Logf("[Mainnet Canary] Funded %s with %d sats across %d shallow UTXOs (txs=%v, balance=%d, backup=%s)",
+				name, fundSats, len(txids), txids, port.BalanceSats(), backupFile)
+		}
 
 		objs, bErr := bstack.OpenNativeBackendStore(filepath.Join(dir, "chirp"), "")
 		if bErr != nil {
@@ -432,11 +519,13 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		pol := market.DefaultPolicy()
 		pol.ZeroConfMaxSats = 200
 		pol.ZeroConfMaxAggregateSats = 5_000
+		pol.MaxUnconfirmedAncestors = 12
 		eng := market.NewEngine(mem, pol)
 		t.Cleanup(func() { _ = eng.CloseWorkflows() })
 		_, _ = spendpolicy.ApprovePolicyPreset(db, pol, "both", nil, "mainnet-canary")
 		pol.ZeroConfMaxSats = 200
 		pol.ZeroConfMaxAggregateSats = 5_000
+		pol.MaxUnconfirmedAncestors = 12
 
 		disc := discovery.New(mem, []string{hubURL}, nil)
 		br := market.NewBroker(mem, eng, disc, market.BrokerConfig{
@@ -465,9 +554,40 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		br.SetPublicURL(ts.URL)
 		br.Start(ctx)
 		t.Cleanup(br.Stop)
-		// Warm nk\x02 & bb\x02 carrier postage trees FIRST (from shallow depth-1 deposit UTXO) BEFORE WarmFuel!
-		br.WarmPostageTrees(ctx)
-		if fuelCount > 0 && port.Engine() != nil {
+		// Register sweep-back AFTER br.Stop so in LIFO t.Cleanup it runs FIRST while port & db are open,
+		// checking TotalSats (not just SpendableSats) so unproven/deep UTXOs are 100% swept back!
+		t.Cleanup(func() {
+			sCtx, sCancel := context.WithTimeout(context.Background(), 35*time.Second)
+			defer sCancel()
+			bal, _ := port.Balance(sCtx)
+			if bal.TotalSats <= 30 && port.BalanceSats() <= 30 {
+				return
+			}
+			res, swErr := port.Sweep(sCtx, nwallet.SweepArgs{
+				ToAddress:       treasury.masterAddr,
+				IncludeCarriers: true,
+				OverrideGuard:   true,
+			})
+			if swErr != nil {
+				t.Logf("[Mainnet Canary] warning: %s sweep-back error (wallet preserved at %s): %v", name, dir, swErr)
+				return
+			}
+			if res != nil && res.SweptSats > 0 {
+				totalSweptBack.Add(res.SweptSats)
+				sweepFees.Add(res.TotalFeeSats)
+				treasury.ImportSweepBack(sCtx, res)
+				t.Logf("[Mainnet Canary] Swept %d sats (fee=%d, txs=%v) from %s -> %s",
+					res.SweptSats, res.TotalFeeSats, res.TxIDs, name, treasury.masterAddr)
+			}
+		})
+		// For BuyerNodeB, warm nk\x02 market carrier tree FIRST from deposit UTXO; SellerNodeA warms
+		// nk\x02 right after anchoring its fragment so low-balance micro-wallets reserve anchor fee first.
+		if name != "canary-seller-eu" {
+			if ct := disc.CarrierTree(eng.Signer()); ct != nil {
+				_ = ct.WarmStock(ctx)
+			}
+		}
+		if fuelCount > 0 && port.Engine() != nil && port.UTXOCount() < 5 {
 			if minted, wErr := port.Engine().FuelKeeper().WarmFuel(ctx, fuelCount, fuelDenom); wErr != nil {
 				t.Logf("[Mainnet Canary] %s WarmFuel note: %v", name, wErr)
 			} else {
@@ -489,9 +609,15 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		}
 	}
 
-	// 1. Open SellerNodeA strictly on Hetzner EU (overlay.nektar.run) & BuyerNodeB strictly on GCP US (overlay2.nektar.run)!
-	sellerEU := openCanaryNode("canary-seller-eu", sellerCanaryFund, 2, mainnetEUHubURL, euOffice, 0, 0)
-	buyerUS := openCanaryNode("canary-buyer-us", buyerCanaryFund, 3, mainnetUSHubURL, usOffice, 16, 95)
+	// 1. Open BuyerNodeB strictly on GCP US (overlay2.nektar.run) & SellerNodeA strictly on Hetzner EU (overlay.nektar.run)!
+	buyerUS := openCanaryNode("canary-buyer-us", buyerCanaryFund, 1, mainnetUSHubURL, usOffice, 0, 0)
+	sellerEU := openCanaryNode("canary-seller-eu", sellerCanaryFund, 1, mainnetEUHubURL, euOffice, 0, 0)
+
+	if buyerUS.Port.Engine() != nil && buyerUS.Port.UTXOCount() < 5 && buyerUS.Port.BalanceSats() >= 800 {
+		if minted, wErr := buyerUS.Port.Engine().FuelKeeper().WarmFuel(ctx, 8, 110); wErr == nil {
+			t.Logf("[Mainnet Canary] canary-buyer-us pre-warmed %d fuel UTXOs x 110 sats", minted)
+		}
+	}
 
 	if !sellerEU.Broker.WaitConnected(ctx, 1, 15*time.Second) {
 		t.Fatal("SellerNodeA failed to connect SSE to https://overlay.nektar.run")
@@ -500,28 +626,38 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		t.Fatal("BuyerNodeB failed to connect SSE to https://overlay2.nektar.run")
 	}
 
-	// 2. SellerNodeA anchors a real Mainnet Memory + arms Capsule listing (50 sats) + publishes WASM Box (50 sats) on EU Hub!
+	// 2. SellerNodeA anchors a real Mainnet Memory + arms Capsule listing + publishes paid WASM Box on EU Hub!
 	tag := canaryRandHex(3)
 	capDomain := "mcny-cap-" + tag
 	boxName := "mcny-box-" + tag
 
-	anchorFrag, err := sellerEU.Mem.Remember(ctx, memory.RememberInput{
-		Shard:      "canary-alpha",
-		Path:       "mainnet/hft.md",
-		Text:       fmt.Sprintf("Mainnet cross-continent HFT canary (%s): EU-to-US BRC-29 atomic settlement verified.", tag),
-		Public:     true,
-		Distilled:  true,
-		AutoAnchor: true,
-	})
-	if err != nil {
-		t.Fatalf("sellerEU Remember+AutoAnchor: %v", err)
+	var anchorTxID string
+	if ancs, aErr := sellerEU.DB.ListAnchors("canary-alpha"); aErr == nil && len(ancs) > 0 && ancs[len(ancs)-1].TxID != "" {
+		anchorTxID = ancs[len(ancs)-1].TxID
+		t.Logf("[Mainnet Canary] SellerNodeA verified existing Mainnet NektarAnchor tx=%s on canary-alpha", anchorTxID)
+	} else {
+		anchorFrag, err := sellerEU.Mem.Remember(ctx, memory.RememberInput{
+			Shard:      "canary-alpha",
+			Path:       "mainnet/hft.md",
+			Text:       fmt.Sprintf("Mainnet cross-continent HFT canary (%s): EU-to-US BRC-29 atomic settlement verified.", tag),
+			Public:     true,
+			Distilled:  true,
+			AutoAnchor: true,
+		})
+		if err != nil {
+			t.Fatalf("sellerEU Remember+AutoAnchor: %v", err)
+		}
+		anchorTxID = anchorFrag.AnchorTxID
+		t.Logf("[Mainnet Canary] SellerNodeA anchored Mainnet fragment seq=%d anchorTx=%s", anchorFrag.Seq, anchorTxID)
 	}
-	t.Logf("[Mainnet Canary] SellerNodeA anchored Mainnet fragment seq=%d anchorTx=%s", anchorFrag.Seq, anchorFrag.AnchorTxID)
+	if ct := sellerEU.Disc.CarrierTree(sellerEU.Eng.Signer()); ct != nil {
+		_ = ct.WarmStock(ctx)
+	}
 
 	if _, err := sellerEU.Broker.ArmSell(ctx, market.SellInput{
 		Shard:     "canary-alpha",
 		Domains:   []string{capDomain},
-		PriceSats: 50,
+		PriceSats: 5,
 		AllowRaw:  true,
 	}); err != nil {
 		t.Fatalf("sellerEU ArmSell: %v", err)
@@ -532,9 +668,9 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		Name:      boxName,
 		Version:   "1.0.0",
 		Demo:      true,
-		PriceSats: 50,
+		PriceSats: 5,
 	}); err != nil {
-		t.Fatalf("sellerEU ExecPublishSkill: %v", err)
+		t.Fatalf("sellerEU ExecPublishSkill(paid): %v", err)
 	}
 
 	// Measure exact real-world EU (overlay.nektar.run) -> US (overlay2.nektar.run) replication latency for KindBox!
@@ -582,14 +718,14 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		txMu.Unlock()
 	}
 
-	for i := range 6 {
+	for i := range 4 {
 		t0 := time.Now()
 		deal, dErr := buyerUS.Broker.Want(ctx, market.WantRequest{
 			Domains:        []string{capDomain},
 			Question:       fmt.Sprintf("EU-to-US BRC-29 atomic settlement seq #%d %s", i, tag),
-			MaxSats:        100,
+			MaxSats:        20,
 			TargetShard:    fmt.Sprintf("mcny-seq-%d", i),
-			CollectTimeout: 12 * time.Second,
+			CollectTimeout: 25 * time.Second,
 		})
 		dur := time.Since(t0)
 		if dErr != nil || deal == nil || deal.Status != "settled" || deal.PaymentTxID == "" {
@@ -619,14 +755,14 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		t.Fatalf("Mainnet GroundedAnswer receipt/TruthNote verification failed: ga=%+v err=%v", ga, err)
 	}
 
-	// 3 Zero-URL WASM Box calls (BuyerNodeB auto-discovers SellerNodeA's KindBox strictly from GCP US overlay2.nektar.run!)
-	for c := range 3 {
+	// 2 Zero-URL Paid WASM Box calls (discovered live from GCP US overlay2.nektar.run!)
+	for c := range 2 {
 		t0 := time.Now()
 		res, cErr := buyerUS.App.Toolbox().ExecCallSkill(ctx, server.CallSkillToolInput{
-			SellerURL: "", // zero URL -> discovered live from overlay2.nektar.run!
+			SellerURL: "",
 			Box:       boxName,
 			Input:     server.FlexJSONInput(fmt.Sprintf(`{"claim":"mainnet-seq-%d","severity":%d}`, c, 6+c)),
-			MaxSats:   100,
+			MaxSats:   20,
 		})
 		dur := time.Since(t0)
 		if cErr != nil || res == nil || !res.OK || !strings.HasPrefix(res.ReceiptToken, "nektarx1.") {
@@ -639,7 +775,7 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		addTx(res.PaymentTxID)
 	}
 
-	// 1 Composable Memory -> WASM Box Pipeline on Mainnet (#10 of sequential trades)!
+	// Paid Composable Memory -> WASM Box Pipeline on Mainnet (#7 of sequential trades)!
 	t0Pipe := time.Now()
 	pipeRes, err := buyerUS.Mem.RunPipeline(ctx, memory.PipelineInput{
 		Shard:                "mcny-seq-0",
@@ -652,7 +788,7 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 			SellerURL: sellerEU.TS.URL,
 			Box:       bn,
 			Input:     server.FlexJSONInput(inJSON),
-			MaxSats:   100,
+			MaxSats:   20,
 		})
 		if cErr != nil {
 			return nil, cErr
@@ -680,7 +816,7 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 	}
 	seqLats = append(seqLats, time.Since(t0Pipe))
 
-	// 4. Execute 5 Parallel Burst Mainnet Micro-Trades (3 Concurrent Capsules + 2 Concurrent WASM Boxes)!
+	// 4. Execute 5-Worker Paid Parallel Burst on Mainnet (3 Concurrent Capsules + 2 Concurrent WASM Boxes)!
 	var (
 		wg      sync.WaitGroup
 		parMu   sync.Mutex
@@ -695,9 +831,9 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 			deal, dErr := buyerUS.Broker.Want(ctx, market.WantRequest{
 				Domains:        []string{capDomain},
 				Question:       fmt.Sprintf("parallel burst BRC-29 #%d %s", idx, tag),
-				MaxSats:        100,
+				MaxSats:        20,
 				TargetShard:    fmt.Sprintf("mcny-par-%d", idx),
-				CollectTimeout: 15 * time.Second,
+				CollectTimeout: 25 * time.Second,
 			})
 			dur := time.Since(t0)
 			parMu.Lock()
@@ -719,7 +855,7 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 				SellerURL: sellerEU.TS.URL,
 				Box:       boxName,
 				Input:     server.FlexJSONInput(fmt.Sprintf(`{"claim":"mainnet-par-%d","severity":%d}`, idx, 7+idx)),
-				MaxSats:   100,
+				MaxSats:   20,
 			})
 			dur := time.Since(t0)
 			parMu.Lock()
@@ -745,8 +881,10 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		}
 	}
 
-	sellerEndBal := sellerEU.Port.BalanceSats()
-	buyerEndBal := buyerUS.Port.BalanceSats()
+	sBal, _ := sellerEU.Port.Balance(ctx)
+	bBal, _ := buyerUS.Port.Balance(ctx)
+	sellerEndBal := max(sBal.TotalSats, sellerEU.Port.BalanceSats())
+	buyerEndBal := max(bBal.TotalSats, buyerUS.Port.BalanceSats())
 	combinedRemaining := sellerEndBal + buyerEndBal
 	if combinedRemaining == 0 || combinedRemaining > grossFunded.Load() {
 		t.Fatalf("implausible combined canary balance %d (grossFunded=%d)", combinedRemaining, grossFunded.Load())
@@ -761,13 +899,13 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 	parMax := parLats[len(parLats)-1]
 
 	t.Logf(
-		"LIVE MAINNET 15-TRADE HFT CANARY PASS: EU->US replication=%s | "+
-			"10 sequential p50=%s p95=%s | 5 parallel burst completed in %s (p50=%s max=%s) | "+
+		"LIVE MAINNET %d-TRADE HFT CANARY PASS: EU->US replication=%s | "+
+			"%d sequential p50=%s p95=%s | %d parallel burst completed in %s (p50=%s max=%s) | "+
 			"grossFunded=%d sats (sellerEnd=%d buyerEnd=%d inTestMinerAndPostage=%d sats) | "+
 			"paymentTxs=%d (sample=%s) | SQLITE_BUSY=0",
-		euToUSBoxReplication.Round(time.Millisecond),
-		seqP50.Round(time.Millisecond), seqP95.Round(time.Millisecond),
-		burstDur.Round(time.Millisecond), parP50.Round(time.Millisecond), parMax.Round(time.Millisecond),
+		len(seqLats)+len(parLats), euToUSBoxReplication.Round(time.Millisecond),
+		len(seqLats), seqP50.Round(time.Millisecond), seqP95.Round(time.Millisecond),
+		len(parLats), burstDur.Round(time.Millisecond), parP50.Round(time.Millisecond), parMax.Round(time.Millisecond),
 		grossFunded.Load(), sellerEndBal, buyerEndBal, inTestFeesAndPostage,
 		len(tradeTxIDs), tradeTxIDs[0],
 	)

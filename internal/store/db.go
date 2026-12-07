@@ -187,11 +187,8 @@ func Open(path string) (*DB, error) {
 		)
 	}
 	tc, _ := lru.New[string, cachedTrustItem](64)
-	d := &DB{ path: path, trustCache: tc }
-	db, err := openTrackedSQLite(dsn, &d.busyErrors)
-	if err != nil {
-		return nil, fmt.Errorf("store: open: %w", err)
-	}
+	d := &DB{path: path, trustCache: tc}
+	db := openTrackedSQLite(dsn, &d.busyErrors)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	_, _ = db.ExecContext(context.Background(), `PRAGMA busy_timeout = 5000`)
@@ -212,15 +209,14 @@ func Open(path string) (*DB, error) {
 			readerCacheKB,
 			mmapBytes,
 		)
-		if rdb, rErr := openTrackedSQLite(roDSN, &d.busyErrors); rErr == nil {
-			rdb.SetMaxOpenConns(4)
-			rdb.SetMaxIdleConns(2)
-			rdb.SetConnMaxIdleTime(2 * time.Minute)
-			if rdb.PingContext(context.Background()) == nil {
-				d.readSQL = rdb
-			} else {
-				_ = rdb.Close()
-			}
+		rdb := openTrackedSQLite(roDSN, &d.busyErrors)
+		rdb.SetMaxOpenConns(4)
+		rdb.SetMaxIdleConns(2)
+		rdb.SetConnMaxIdleTime(2 * time.Minute)
+		if rdb.PingContext(context.Background()) == nil {
+			d.readSQL = rdb
+		} else {
+			_ = rdb.Close()
 		}
 	}
 	return d, nil

@@ -327,6 +327,9 @@ func (b *Broker) deliverSealedBboxEnvelope(ctx context.Context, d sealedBboxDeli
 	if d.CheckTopicCarried && len(b.disc.CarriedTopicsWithPrefix(ctx, d.Hosts, "tm_bbox_")) == 0 {
 		return fallbackOrQueue(fmt.Errorf("market: no tm_bbox hub available for %s delivery", d.Box))
 	}
+	if !b.ensureLiveBboxPostageReady(ctx, d.UseWalletPostage, d.MintWallet) {
+		return fallbackOrQueue(ErrBboxTreeAwaitingBlock)
+	}
 	var (
 		carrierBEEF []byte
 		err         error
@@ -354,6 +357,26 @@ func (b *Broker) deliverSealedBboxEnvelope(ctx context.Context, d sealedBboxDeli
 		b.WakeBbox()
 	}
 	return nil
+}
+
+func (b *Broker) ensureLiveBboxPostageReady(ctx context.Context, useWalletPostage bool, mintWallet sdkwallet.Interface) bool {
+	if b.mem == nil || b.mem.Chain() == nil {
+		return true
+	}
+	netName := b.mem.Chain().Network()
+	if netName != "main" && netName != "testnet" {
+		return true
+	}
+	postage := b.ensureBboxPostage()
+	if useWalletPostage {
+		if wp := b.ensureWalletBboxPostage(); wp != nil {
+			postage = wp
+		}
+	}
+	if cur, _, _ := postage.Snapshot(); cur == nil && mintWallet != nil {
+		_ = postage.WarmStock(ctx, mintWallet)
+	}
+	return postage.HasProvenSlot(ctx)
 }
 
 func (b *Broker) maybeOffloadBboxPayloadToChirp(ctx context.Context, _ []string, innerRaw, fallback []byte) []byte {

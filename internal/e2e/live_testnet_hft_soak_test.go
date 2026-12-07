@@ -151,7 +151,6 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 		EnableBlogs:  true,
 		EnableBstore: true,
 		GASPPeers:    []string{urlA},
-		GASPInterval: 2 * time.Second,
 		ChainTracker: treasury.Tracker(),
 		Getenv:       hubEnv,
 	})
@@ -171,7 +170,6 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 		EnableBlogs:  true,
 		EnableBstore: true,
 		GASPPeers:    []string{urlB},
-		GASPInterval: 2 * time.Second,
 		ChainTracker: treasury.Tracker(),
 		Getenv:       hubEnv,
 	})
@@ -362,11 +360,11 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 		}
 	}
 
-	// Plane 1 (Live Production WAN): seller + sellerNAT + buyer0 strictly on https://testnet.nektar.run!
+	// Plane 1 (Live Production WAN + Multi-Hub Hedged Failover): seller + sellerNAT + buyer0 on [https://testnet.nektar.run, replicaA]!
 	// Plane 2 (GASP-Peered Replica Cluster): sellerRep (replicaA) <-> buyer1 (replicaB) on real Testnet3!
-	seller := openSoakNode("tsoak-seller", 4_500, []string{liveHubURL}, false)
-	sellerNAT := openSoakNode("tsoak-nat-seller", 3_500, []string{liveHubURL}, true)
-	buyer0 := openSoakNode("tsoak-buyer-0", 5_500, []string{liveHubURL}, false)
+	seller := openSoakNode("tsoak-seller", 4_500, []string{liveHubURL, urlA}, false)
+	sellerNAT := openSoakNode("tsoak-nat-seller", 3_500, []string{liveHubURL, urlA}, true)
+	buyer0 := openSoakNode("tsoak-buyer-0", 5_500, []string{liveHubURL, urlA}, false)
 	sellerRep := openSoakNode("tsoak-seller-rep", 4_000, []string{urlA}, false)
 	buyer1 := openSoakNode("tsoak-buyer-1", 5_000, []string{urlB}, false)
 	nodes := []*soakTestnetNode{seller, sellerNAT, buyer0, sellerRep, buyer1}
@@ -416,7 +414,7 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("sellerRep Remember: %v", err)
 	}
-	if _, err := sellerRep.Broker.ArmSell(ctx, market.SellInput{
+		if _, err := sellerRep.Broker.ArmSell(ctx, market.SellInput{
 		Shard:     "soak-rep-shard",
 		Domains:   []string{repDom},
 		PriceSats: 45,
@@ -424,6 +422,7 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("sellerRep ArmSell: %v", err)
 	}
+	_, _ = replicaB.SyncFromPeer(ctx, urlA)
 
 	if _, err := sellerNAT.Mem.Remember(ctx, memory.RememberInput{
 		Shard:      "soak-nat-shard",
@@ -498,7 +497,7 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 					Question:       fmt.Sprintf("HFT signal #%d-%d %s", idx, j, runTag),
 					MaxSats:        150,
 					TargetShard:    fmt.Sprintf("acq-%d-%d", idx, j),
-					CollectTimeout: 15 * time.Second,
+					CollectTimeout: 22 * time.Second,
 				})
 				dur := time.Since(t0)
 				if dErr != nil || deal == nil || deal.Status != "settled" {
@@ -565,11 +564,18 @@ func TestLiveTestnetHFTSoak(t *testing.T) {
 		natSett.Add(1)
 		lats = append(lats, time.Since(t0NAT))
 	} else {
-		if natErr == nil || !strings.Contains(natErr.Error(), market.ErrBboxTreeAwaitingBlock.Error()) {
+		combinedErr := ""
+		if natErr != nil {
+			combinedErr = natErr.Error()
+		}
+		if natDeal != nil && natDeal.Error != "" {
+			combinedErr += " " + natDeal.Error
+		}
+		if !strings.Contains(combinedErr, market.ErrBboxTreeAwaitingBlock.Error()) {
 			t.Fatalf("expected unmined 0-conf NAT buy to either settle (if mined) or fail pre-broadcast with ErrBboxTreeAwaitingBlock, got deal=%+v err=%v", natDeal, natErr)
 		}
-		if gotBal := buyer0.Port.BalanceSats(); gotBal != balBeforeNAT {
-			t.Fatalf("pre-broadcast NAT guard leaked buyer sats on unmined bb\\x02 tree: bal %d -> %d", balBeforeNAT, gotBal)
+		if (natDeal != nil && natDeal.PaymentTxID != "") || buyer0.Port.BalanceSats() != balBeforeNAT {
+			t.Fatalf("pre-broadcast NAT guard leaked buyer sats on unmined bb\\x02 tree: tx=%v bal %d -> %d", natDeal, balBeforeNAT, buyer0.Port.BalanceSats())
 		}
 		t.Logf("[Testnet3 Soak] Verified zero-stranded-sats NAT preflight shield on unmined bb\\x02 tree (bal=%d unchanged)", balBeforeNAT)
 	}

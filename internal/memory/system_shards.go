@@ -156,10 +156,25 @@ func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 	return prod, nil
 }
 
+func (s *Service) hasAuditPublisher() bool {
+	if s == nil {
+		return false
+	}
+	s.auditMu.RLock()
+	ok := s.auditPublish != nil
+	s.auditMu.RUnlock()
+	return ok
+}
+
 // AppendAuditEvent appends a canonical JSONL audit record onto the node's LightBSV `blogs` stream
 // (`blb\x01` carrier batch on `tm_log_nektar_nektarlogs`) and optionally flushes a mined `bla\x01`
 // RFC 6962 interval anchor token (`flushAnchor == true`).
 func (s *Service) AppendAuditEvent(ctx context.Context, payload any, flushAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
+	if s != nil && s.port != nil && !flushAnchor && !s.hasAuditPublisher() {
+		if netName := s.port.Network(); netName == "main" || netName == "testnet" {
+			return nil, nil, nil
+		}
+	}
 	prod, err := s.AuditStream()
 	if err != nil {
 		return nil, nil, err

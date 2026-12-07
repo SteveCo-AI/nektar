@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/bwallet"
+	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/chainview"
 	"github.com/lightwebinc/bcommon/guard"
 	bcpushdrop "github.com/lightwebinc/bcommon/pushdrop"
@@ -276,6 +277,9 @@ func carrierFundingDerivationForScript(rawScript []byte) (bcpushdrop.Derivation,
 		{[]byte{'b', 'l', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "blogs"}, KeyID: "batch"}},
 		{[]byte{'b', 'b', 0x02}, bcpushdrop.Derivation{Protocol: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "bbox message"}, KeyID: "envelope"}},
 	} {
+		if _, ok := carrier.DecodeFunding(&sc, entry.tag); ok {
+			return entry.deriv, true
+		}
 		if _, err := bcpushdrop.DecodeTagged(&sc, entry.tag, 1); err == nil {
 			return entry.deriv, true
 		}

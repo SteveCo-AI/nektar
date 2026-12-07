@@ -139,13 +139,19 @@ func (b *Broker) CallTEESkill(ctx context.Context, req CallTEESkillRequest) (*Ca
 	// Mode 2 (Seller-Hosted): zero TEE hardware required, .wasm stays 100% blackbox on Seller.
 	// Uses HTTP 402 when Seller has a reachable publicURL, or native `tm_bbox_<office>` (`boxrec.PlainPayment`) behind NAT!
 	if catMan.AllowsHostedInvoke() {
+		var httpErr error
 		if baseURL != "" {
-			res, httpErr := b.callHostedSkillHTTP402(ctx, hc, baseURL, catMan, catCommit, req)
-			if httpErr == nil || target.bboxOffice == "" || req.SellerURL != "" {
-				return res, httpErr
+			res, err := b.callHostedSkillHTTP402(ctx, hc, baseURL, catMan, catCommit, req)
+			if err == nil || target.bboxOffice == "" || req.SellerURL != "" {
+				return res, err
 			}
+			httpErr = err
 		}
-		return b.callHostedSkillViaBbox(ctx, target, req)
+		res, bboxErr := b.callHostedSkillViaBbox(ctx, target, req)
+		if bboxErr != nil && httpErr != nil {
+			return nil, fmt.Errorf("direct HTTP (%w) and NAT tm_bbox (%w) both failed", httpErr, bboxErr)
+		}
+		return res, bboxErr
 	}
 
 	// Strict tee-only skill on a node without AMD SEV-SNP hardware -> fail closed!

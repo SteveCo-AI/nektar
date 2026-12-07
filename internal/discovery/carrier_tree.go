@@ -123,11 +123,14 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 	if count <= 0 {
 		count = m.width
 	}
+	// Each nk\x02 slot locks 1 satoshi (31 slots + ~135 sat relay fee ≈ 166 sats total),
+	// so any wallet with >= 350 sats safely mints the full 31-slot width in a single unmined
+	// hop (staying within live Hub MaxUnminedFundingTreeDepth=3 and 1-tree-per-mined-UTXO limits).
 	if bal, err := m.port.BalanceChecked(ctx); err == nil && bal > 0 {
 		switch {
-		case bal < 800 && count > 8:
+		case bal < 220 && count > 8:
 			count = 8
-		case bal < 1_500 && count > 16:
+		case bal < 350 && count > 16:
 			count = 16
 		}
 	}

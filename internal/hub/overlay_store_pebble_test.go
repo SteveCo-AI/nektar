@@ -48,9 +48,13 @@ func TestOpenOverlayStoreWithEnv_DefaultsToPebbleAndPreservesLegacySQLite(t *tes
 	if err != nil {
 		t.Fatalf("OpenOverlayStoreWithEnv(fresh default): %v", err)
 	}
+	if got := st.Backend(); got != "pebble" {
+		_ = st.Close()
+		t.Fatalf("expected fresh Unix overlay store backend = pebble, got %q", got)
+	}
 	_ = st.Close()
-	if _, sErr := os.Stat(filepath.Join(freshDir, "overlay", "pebble", "CURRENT")); sErr != nil {
-		t.Fatalf("expected fresh Unix overlay store to default to pebble://, missing CURRENT: %v", sErr)
+	if matches, _ := filepath.Glob(filepath.Join(freshDir, "overlay", "pebble", "OPTIONS-*")); len(matches) == 0 {
+		t.Fatal("expected fresh Unix overlay store to write Pebble v2 OPTIONS-* file")
 	}
 
 	legacyDir := t.TempDir()

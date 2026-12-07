@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/kryptokrates/nektar/internal/chain"
@@ -76,8 +77,13 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackupNow: %v", err)
 	}
-	hasOverlayIdx := res.Manifest.Files["hub_host/overlay/index.sqlite"].Size > 0 ||
-		res.Manifest.Files["hub_host/overlay/pebble/CURRENT"].Size > 0
+	hasOverlayIdx := res.Manifest.Files["hub_host/overlay/index.sqlite"].Size > 0
+	for k, f := range res.Manifest.Files {
+		if (k == "hub_host/overlay/pebble/CURRENT" || strings.HasPrefix(k, "hub_host/overlay/pebble/OPTIONS-")) && f.Size > 0 {
+			hasOverlayIdx = true
+			break
+		}
+	}
 	if !hasOverlayIdx {
 		t.Fatalf("expected hub_host/overlay index (sqlite or pebble) in manifest, got %+v", res.Manifest.Files)
 	}
@@ -99,9 +105,9 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	}
 
 	_, errSQL := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "index.sqlite"))
-	_, errPebble := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "pebble", "CURRENT"))
-	if errSQL != nil && errPebble != nil {
-		t.Fatalf("expected restored hub_host/overlay index (sqlite=%v, pebble=%v)", errSQL, errPebble)
+	pebbleOpts, _ := filepath.Glob(filepath.Join(restoreDir, "hub_host", "overlay", "pebble", "OPTIONS-*"))
+	if errSQL != nil && len(pebbleOpts) == 0 {
+		t.Fatalf("expected restored hub_host/overlay index (sqlite=%v, pebbleOpts=%d)", errSQL, len(pebbleOpts))
 	}
 	gotSG, err := os.ReadFile(filepath.Join(restoreDir, "spend-guard.json"))
 	if err != nil || !bytes.Equal(gotSG, sgBytes) {

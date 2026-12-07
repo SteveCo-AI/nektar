@@ -1,7 +1,7 @@
 {
   "name": "Nektar",
   "short_name": "Nektar",
-  "description": "Verifiable, encrypted agent memory and AI knowledge market anchored on BSV.",
+  "description": "Provable memory for AI agents: Git-versioned Memories, automatic Bitcoin batch anchors, and standalone .receipt.json proofs.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#161413",

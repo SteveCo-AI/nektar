@@ -60,7 +60,7 @@ What default **Memory mode** does (and does *not* do):
 
 ### 2.2 Record, Prove & Verify Standalone `.receipt.json`
 ```sh
-# 1. Commit a memory (positional text or -text; single quotes avoid shell $500 expansion)
+# 1. Commit a memory (positional text; single quotes avoid shell $500 expansion)
 nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
 
 # 2. Auto-anchor if unanchored, ground claim, and write standalone receipt.json
@@ -70,7 +70,9 @@ nektar prove "Customer #4821" -o receipt.json
 
 # 3. Third-party standalone verification (opens ZERO SQLite DBs, needs NO daemon)
 nektar verify receipt.json
-nektar verify receipt.json --json
+nektar verify -network main receipt.json --json   # strict network-pinned production audit
+# Unanchored offline drafts (`nektar prove --allow-unanchored`) verify with:
+# nektar verify --offline-structural receipt.json
 ```
 
 ### 2.3 BSV Mainnet Setup (`:18420` — `~/.nektar/main`)
@@ -129,15 +131,15 @@ Automatically recalls authorized local Memories and streams grounded SSE respons
 | `up` | `nektar up [--mainnet --confirm I_UNDERSTAND] [--offline] [--enable-market] [--json]` — Detached background daemon + auto-dock + live receipt check. |
 | `down` | `nektar down [--uninstall-service]` — Gracefully stop background daemon. |
 | `dock` | `nektar dock [client \| hook \| mcp] [--dry] [--uninstall] [--enable-market]` — Wire 19 AI clients, run IDE hooks, or run stdio MCP bridge. |
-| `remember` | `nektar remember "<text>" [-memory M] [-path P] [-public] [-anchor]` — Commit a signed memory fragment. |
-| `recall` | `nektar recall [query] [-memory M] [-at anchor/0] [-spv]` — Hybrid BM25 + Mangle + DAG + optional local `bge-m3` recall. |
-| `prove` | `nektar prove <query-or-nektarr1-token> [-memory M -seq N] [-o receipt.json]` — Fail-closed disambiguation, auto-anchor, and standalone `.receipt.json` export. |
-| `verify` | `nektar verify <receipt.json \| nektarr1.* \| file.nkt> [--json]` — Standalone zero-SQLite `.receipt.json` verification, token check, or `.nkt` Capsule check. |
+| `remember` | `nektar remember '<text>' [-memory M] [-branch B] [-path P] [-public] [-anchor]` — Commit a signed memory fragment. |
+| `recall` | `nektar recall [query] [-memory M] [-branch B] [-at anchor/0] [-spv=true]` — Hybrid BM25 + Mangle + DAG + optional local `bge-m3` recall (SPV on by default). |
+| `prove` | `nektar prove <query-or-nektarr1-token> [-memory M -seq N] [-o receipt.json] [--allow-unanchored]` — Fail-closed disambiguation, auto-anchor, and standalone `.receipt.json` export. |
+| `verify` | `nektar verify <receipt.json \| nektarr1.* \| file.nkt> [-network NET] [--offline-structural] [--json]` — Standalone zero-SQLite `.receipt.json` verification, token check, or `.nkt` Capsule check. |
 | `status` | `nektar status [--json]` — Node identity pubkey, network, balance, Memories, and SpendGuard counters. |
-| `wallet` | `nektar wallet <status\|address --qr\|sync\|fund\|send\|sweep\|recovery\|network>` — Embedded BRC-100 SQLite wallet & BSV Desktop (`:3321`) bridge. |
-| `mem` *(help --all)* | `nektar mem <list\|switch\|commit\|recall\|anchor\|forget\|rm\|log\|diff\|blame\|branch\|merge\|export\|import\|ingest\|watch\|embed\|ontology>` — Full Git-style Memory VCS & local embeddings (`nektar mem embed setup --model bge-m3`). |
-| `doctor` *(help --all)* | `nektar doctor [--mainnet --strict] [--json]` — Pre-flight health and Mainnet dual-witness PoW header diagnostics. |
-| `ops` *(help --all)* | `nektar ops <backup\|service\|zk\|version\|upgrade>` — `NKTBAK02` encrypted WAL-safe backups (`nektar ops backup now`) and OS service management. |
+| `wallet` | `nektar wallet <status\|address --qr\|utxos\|actions\|ledger\|sync\|fund\|import\|send\|sweep\|consolidate\|fuel\|recovery\|network\|vault\|bond>` — Embedded BRC-100 SQLite wallet & BSV Desktop (`:3321`) bridge. |
+| `mem` *(help --all)* | `nektar mem <list\|switch\|commit\|recall\|anchor\|forget\|rm\|log\|show\|diff\|blame\|tree\|checkout\|branch\|merge\|tag\|revert\|cherry-pick\|bisect\|export\|import\|ingest\|watch\|unwatch\|distill\|embed\|ontology>` — Full Git-style Memory VCS & local embeddings (`nektar mem embed setup --model bge-m3`). |
+| `doctor` *(help --all)* | `nektar doctor [--mainnet] [--hub] [--strict] [--json]` — Pre-flight health, Hub, and Mainnet dual-witness PoW header diagnostics. |
+| `ops` *(help --all)* | `nektar ops <backup\|service\|zk\|seed\|version\|upgrade>` — `NKTBAK02` encrypted WAL-safe backups (`nektar ops backup now`), OS services, BN254 ZK tools, and signed upgrades. |
 
 ---
 

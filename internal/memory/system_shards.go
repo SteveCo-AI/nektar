@@ -39,12 +39,19 @@ func (s *Service) SetAuditStream(stream string) {
 		return
 	}
 	norm := bstack.NormalizeBlogsStream(stream)
+	var old *bstack.BlogsStreamProducer
 	s.auditMu.Lock()
 	if s.auditStreamName != norm {
+		old = s.auditStream
 		s.auditStreamName = norm
 		s.auditStream = nil
 	}
 	s.auditMu.Unlock()
+	if old != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = old.Close(cCtx)
+		cancel()
+	}
 }
 
 // AuditStream lazily opens and returns the node's LightBSV `blogs` audit stream producer.
@@ -148,6 +155,10 @@ func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 		SavePostage: func(st bstack.PersistedCarrierTrees) error {
 			return s.db.SetJSON(blogsAuditPostageKVKey, st)
 		},
+		LookupProofLocal:     s.port.ProofLocal,
+		PostageFlushInterval: 100 * time.Millisecond,
+		BatchWindow:          50 * time.Millisecond,
+		MaxBatchLines:        256,
 	})
 	if err != nil {
 		return nil, err
@@ -191,6 +202,36 @@ func (s *Service) AppendAuditEvent(ctx context.Context, payload any, flushAnchor
 		return batchRes, nil, err
 	}
 	return batchRes, anchorRes, nil
+}
+
+// EnqueueAuditEvent queues a canonical JSONL audit record into the node's bounded 50ms / 256-line
+// LightBSV `blogs` batch buffer so HFT settlement paths never block on per-event carrier minting or SQLite writes.
+func (s *Service) EnqueueAuditEvent(ctx context.Context, payload any) error {
+	if s != nil && s.port != nil && !s.hasAuditPublisher() {
+		if netName := s.port.Network(); netName == "main" || netName == "testnet" {
+			return nil
+		}
+	}
+	prod, err := s.AuditStream()
+	if err != nil {
+		return err
+	}
+	return prod.EnqueueJSONLine(ctx, payload)
+}
+
+func (s *Service) closeAuditStream() {
+	if s == nil {
+		return
+	}
+	s.auditMu.Lock()
+	prod := s.auditStream
+	s.auditStream = nil
+	s.auditMu.Unlock()
+	if prod != nil {
+		cCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = prod.Close(cCtx)
+		cancel()
+	}
 }
 
 // CommitSystemAuditRecord commits a signed canonical JSON law/receipt record into a reserved

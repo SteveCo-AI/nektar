@@ -490,7 +490,7 @@ func (e *Engine) buildAndVerifyBuyerReceipt(
 		}
 	}
 	dealReceiptJSON, _ := json.Marshal(dr)
-	if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {
+	if err := EnqueueDealAudit(rctx, e.mem, dr); err != nil {
 		log.Printf("market: commit buyer deal audit %s: %v", in.DealID, err)
 	}
 	return &dr, dealReceiptJSON, ""

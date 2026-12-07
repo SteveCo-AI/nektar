@@ -43,17 +43,12 @@ type PolicyAuditEntry struct {
 	ApprovedAt  int64    `json:"approvedAt"`
 }
 
-// CommitDealAudit emits a canonical settled DealReceipt digest as a LightBSV `blogs` `blb\x01` batch
-// carrier onto `tm_log_nektar_nektarlogs` (and mines an RFC 6962 `bla\x01` interval anchor when autoAnchor is true).
-func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, autoAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
-	if mem == nil {
-		return nil, nil, errors.New("market: nil memory service for CommitDealAudit")
-	}
+func buildDealAuditEntry(rcp DealReceipt) (DealAuditEntry, error) {
 	canon, err := core.CanonicalJSON(rcp)
 	if err != nil {
-		return nil, nil, err
+		return DealAuditEntry{}, err
 	}
-	entry := DealAuditEntry{
+	return DealAuditEntry{
 		Kind:          "deal_receipt_v1",
 		DealID:        rcp.DealID,
 		OfferID:       rcp.OfferID,
@@ -66,8 +61,33 @@ func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, 
 		ReceiptSHA256: hex.EncodeToString(core.SHA256(canon)),
 		Bilateral:     rcp.BuyerSig != "" && rcp.SellerSig != "",
 		SettledAt:     rcp.SettledAt,
+	}, nil
+}
+
+// CommitDealAudit emits a canonical settled DealReceipt digest as a LightBSV `blogs` `blb\x01` batch
+// carrier onto `tm_log_nektar_nektarlogs` (and mines an RFC 6962 `bla\x01` interval anchor when autoAnchor is true).
+func CommitDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt, autoAnchor bool) (*bstack.BlogsBatchResult, *bstack.BlogsAnchorResult, error) {
+	if mem == nil {
+		return nil, nil, errors.New("market: nil memory service for CommitDealAudit")
+	}
+	entry, err := buildDealAuditEntry(rcp)
+	if err != nil {
+		return nil, nil, err
 	}
 	return mem.AppendAuditEvent(ctx, entry, autoAnchor)
+}
+
+// EnqueueDealAudit appends a canonical settled DealReceipt digest into the bounded 50ms / 256-line
+// LightBSV `blogs` batch buffer without blocking synchronous HFT buyer/seller settlement paths.
+func EnqueueDealAudit(ctx context.Context, mem *memory.Service, rcp DealReceipt) error {
+	if mem == nil {
+		return errors.New("market: nil memory service for EnqueueDealAudit")
+	}
+	entry, err := buildDealAuditEntry(rcp)
+	if err != nil {
+		return err
+	}
+	return mem.EnqueueAuditEvent(ctx, entry)
 }
 
 // CommitPolicyAudit emits a canonical OperatorPolicyRecord commitment as a LightBSV `blogs` `blb\x01` batch

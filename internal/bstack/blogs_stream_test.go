@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
@@ -245,5 +247,80 @@ func TestBlogsStreamProducerAdmitsBatchesAndChainedAnchorsToUpstreamModule(t *te
 	})
 	if err != nil || ansAnchor2 == nil || len(ansAnchor2.Formulas) != 1 {
 		t.Fatalf("ls_log anchor lookup expected 1 formula, got ans=%+v err=%v", ansAnchor2, err)
+	}
+}
+
+func TestBlogsStreamProducerBatchCoalesceAndCloseDrain(t *testing.T) {
+	ctx := context.Background()
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &bwallet.Embedded{ProtoWallet: pw}
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+
+	var publishedBatches atomic.Int64
+	var stateSaves atomic.Int64
+	var nextHeight uint32 = 200
+	var savedState PersistedBlogsStreamState
+
+	prod, err := NewBlogsStreamProducer(BlogsStreamConfig{
+		Stream:               NormalizeBlogsStream("nektar"),
+		IdentityPubHex:       pubHex,
+		Wallet:               w,
+		BatchWindow:          50 * time.Millisecond,
+		MaxBatchLines:        16,
+		PostageFlushInterval: 100 * time.Millisecond,
+		FundTree: func(_ context.Context, fundLock *script.Script, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+			tx := transaction.NewTransaction()
+			tx.AddInput(&transaction.TransactionInput{
+				SourceTXID:       &chainhash.Hash{0x22, byte(nextHeight)},
+				SourceTxOutIndex: 0xffffffff,
+				UnlockingScript:  &script.Script{0x51},
+				SequenceNumber:   0xffffffff,
+			})
+			for _, out := range BuildCarrierTreeOutputs(fundLock, count, DefaultBlogsFundingSats) {
+				tx.AddOutput(out)
+			}
+			nextHeight++
+			mp := fakeMineTx(tx, nextHeight)
+			return tx, mp, nextHeight, nil
+		},
+		PublishTopic: func(_ context.Context, _ string, _ []byte) error {
+			publishedBatches.Add(1)
+			return nil
+		},
+		SaveState: func(s PersistedBlogsStreamState) error {
+			savedState = s
+			stateSaves.Add(1)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBlogsStreamProducer: %v", err)
+	}
+
+	// Enqueue 10 lines under a 50ms window (< MaxBatchLines=16) and Close immediately ->
+	// Close MUST deterministically drain all 10 lines into 1 single blb\x01 batch (seq=1) + 1 SaveState!
+	for i := range 10 {
+		if eErr := prod.EnqueueJSONLine(ctx, map[string]any{"seq": i}); eErr != nil {
+			t.Fatalf("EnqueueJSONLine(%d): %v", i, eErr)
+		}
+	}
+	if cErr := prod.Close(ctx); cErr != nil {
+		t.Fatalf("Close: %v", cErr)
+	}
+	if savedState.Seq != 1 || stateSaves.Load() != 1 {
+		t.Fatalf("expected 10 queued lines coalesced into seq=1 with 1 SaveState, got seq=%d saves=%d", savedState.Seq, stateSaves.Load())
+	}
+	if publishedBatches.Load() < 2 { // 1 funding tree + 1 coalesced batch
+		t.Fatalf("expected funding tree + coalesced batch published, got %d", publishedBatches.Load())
 	}
 }

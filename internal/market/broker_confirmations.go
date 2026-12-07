@@ -60,7 +60,7 @@ func (b *Broker) persistAndNotifySellerSettled(ctx context.Context, in sellerSet
 			log.Printf("market: record countersig_owed %s: %v", dealID, err)
 		}
 		if in.SellerReceipt != nil {
-			if _, _, err := CommitDealAudit(ctx, b.mem, *in.SellerReceipt, false); err != nil {
+			if err := EnqueueDealAudit(ctx, b.mem, *in.SellerReceipt); err != nil {
 				log.Printf("market: commit seller deal audit %s: %v", dealID, err)
 			}
 		}

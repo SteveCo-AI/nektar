@@ -688,6 +688,7 @@ func (s *Service) Close() error {
 		_ = s.sandboxEng.Close()
 	}
 	s.hookWG.Wait()
+	s.closeAuditStream()
 	return nil
 }
 

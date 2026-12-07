@@ -467,14 +467,23 @@ type BlogsStreamConfig struct {
 	Wallet              sdkwallet.Interface
 	FundTree            CarrierFundFunc
 	SettleAnchor        func(ctx context.Context, tx *transaction.Transaction) (*transaction.MerklePath, uint32, error)
-	FundAndSettleAnchor func(ctx context.Context, prevTx *transaction.Transaction, prevVout uint32, anchorLock *script.Script, unlocker transaction.UnlockingScriptTemplate) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
-	VerifyRoot          func(ctx context.Context, root *chainhash.Hash, height uint32) bool
-	PublishTopic        func(ctx context.Context, topic string, beef []byte) error
-	LoadState           func() (PersistedBlogsStreamState, bool)
-	SaveState           func(PersistedBlogsStreamState) error
-	LoadPostage         func() (PersistedCarrierTrees, bool)
-	SavePostage         func(PersistedCarrierTrees) error
+	FundAndSettleAnchor  func(ctx context.Context, prevTx *transaction.Transaction, prevVout uint32, anchorLock *script.Script, unlocker transaction.UnlockingScriptTemplate) (*transaction.Transaction, *transaction.MerklePath, uint32, error)
+	VerifyRoot           func(ctx context.Context, root *chainhash.Hash, height uint32) bool
+	LookupProofLocal     func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
+	PublishTopic         func(ctx context.Context, topic string, beef []byte) error
+	LoadState            func() (PersistedBlogsStreamState, bool)
+	SaveState            func(PersistedBlogsStreamState) error
+	LoadPostage          func() (PersistedCarrierTrees, bool)
+	SavePostage          func(PersistedCarrierTrees) error
+	PostageFlushInterval time.Duration
+	BatchWindow          time.Duration
+	MaxBatchLines        int
 }
+
+const (
+	defaultBlogsMaxBatchLines = 256
+	maxBlogsBufferedBytes     = 48 * 1024
+)
 
 // BlogsStreamProducer emits `blb\x01` carrier batches and `bla\x01` RFC 6962 interval anchors onto `tm_log_<stream>`.
 type BlogsStreamProducer struct {
@@ -492,6 +501,14 @@ type BlogsStreamProducer struct {
 	prevAnchorVout     uint32
 	firstUnanchoredSeq uint64
 	pendingCommits     [][32]byte
+
+	bufMu    sync.Mutex
+	bufBytes []byte
+	bufCount uint64
+	bufTimer *time.Timer
+	bufGen   uint64
+	closed   bool
+	bgWG     sync.WaitGroup
 }
 
 // NewBlogsStreamProducer initializes a LightBSV `blogs` stream producer backed by `CarrierPostage`.
@@ -516,15 +533,17 @@ func NewBlogsStreamProducer(cfg BlogsStreamConfig) (*BlogsStreamProducer, error)
 		firstUnanchoredSeq: 1,
 	}
 	p.postage = NewCarrierPostage(CarrierPostageConfig{
-		IdentityPubHex: cfg.IdentityPubHex,
-		Params:         BlogsCarrierParams,
-		Topic:          topic,
-		Width:          DefaultBlogsTreeWidth,
-		OutputSats:     DefaultBlogsFundingSats,
-		Fund:           cfg.FundTree,
-		VerifyRoot:     cfg.VerifyRoot,
-		LoadState:      cfg.LoadPostage,
-		SaveState:      cfg.SavePostage,
+		IdentityPubHex:    cfg.IdentityPubHex,
+		Params:            BlogsCarrierParams,
+		Topic:             topic,
+		Width:             DefaultBlogsTreeWidth,
+		OutputSats:        DefaultBlogsFundingSats,
+		Fund:              cfg.FundTree,
+		VerifyRoot:        cfg.VerifyRoot,
+		LookupProofLocal:  cfg.LookupProofLocal,
+		LoadState:         cfg.LoadPostage,
+		SaveState:         cfg.SavePostage,
+		SaveFlushInterval: cfg.PostageFlushInterval,
 		PublishTree: func(ctx context.Context, t string, treeBEEF []byte) {
 			if cfg.PublishTopic != nil {
 				_ = cfg.PublishTopic(ctx, t, treeBEEF)
@@ -584,6 +603,138 @@ func (p *BlogsStreamProducer) saveLocked() error {
 	return p.cfg.SaveState(st)
 }
 
+// EnqueueJSONLine buffers payload into a bounded (`256` lines / `48 KiB` / `BatchWindow`) multi-line
+// `blb\x01` batch so concurrent HFT deal audit events coalesce into a single carrier slot and SQLite
+// state write without contending on `p.mu` or `store.DB.mu`. When the buffer reaches capacity, it
+// flushes synchronously (deterministic backpressure; zero dropped audit events).
+func (p *BlogsStreamProducer) EnqueueJSONLine(ctx context.Context, payload any) error {
+	canon, err := core.CanonicalJSON(payload)
+	if err != nil {
+		return fmt.Errorf("blogs producer: canonical JSON: %w", err)
+	}
+	line := append(append([]byte(nil), canon...), '\n')
+	if p.cfg.BatchWindow <= 0 {
+		_, err = p.AppendLines(ctx, line, 1)
+		return err
+	}
+
+	maxLines := uint64(p.cfg.MaxBatchLines)
+	if maxLines == 0 {
+		maxLines = defaultBlogsMaxBatchLines
+	}
+
+	p.bufMu.Lock()
+	if p.closed {
+		p.bufMu.Unlock()
+		_, err = p.appendLinesDirect(ctx, line, 1)
+		return err
+	}
+	if p.bufCount > 0 && len(p.bufBytes)+len(line) > maxBlogsBufferedBytes {
+		flushBytes, flushCount := p.takeBufferedLocked()
+		p.bufBytes = append(p.bufBytes[:0], line...)
+		p.bufCount = 1
+		p.armFlushTimerLocked()
+		p.bufMu.Unlock()
+		_, err = p.appendLinesDirect(ctx, flushBytes, flushCount)
+		return err
+	}
+	p.bufBytes = append(p.bufBytes, line...)
+	p.bufCount++
+	if p.bufCount >= maxLines || len(p.bufBytes) >= maxBlogsBufferedBytes {
+		flushBytes, flushCount := p.takeBufferedLocked()
+		p.bufMu.Unlock()
+		_, err = p.appendLinesDirect(ctx, flushBytes, flushCount)
+		return err
+	}
+	p.armFlushTimerLocked()
+	p.bufMu.Unlock()
+	return nil
+}
+
+func (p *BlogsStreamProducer) armFlushTimerLocked() {
+	if p.bufTimer != nil || p.closed || p.cfg.BatchWindow <= 0 || p.bufCount == 0 {
+		return
+	}
+	p.bufGen++
+	gen := p.bufGen
+	p.bgWG.Add(1)
+	p.bufTimer = time.AfterFunc(p.cfg.BatchWindow, func() {
+		defer p.bgWG.Done()
+		p.flushBufferedGen(gen)
+	})
+}
+
+func (p *BlogsStreamProducer) takeBufferedLocked() ([]byte, uint64) {
+	if p.bufTimer != nil {
+		p.bufTimer.Stop()
+		p.bufTimer = nil
+	}
+	p.bufGen++
+	if p.bufCount == 0 || len(p.bufBytes) == 0 {
+		p.bufBytes = p.bufBytes[:0]
+		p.bufCount = 0
+		return nil, 0
+	}
+	out := append([]byte(nil), p.bufBytes...)
+	cnt := p.bufCount
+	p.bufBytes = p.bufBytes[:0]
+	p.bufCount = 0
+	return out, cnt
+}
+
+func (p *BlogsStreamProducer) flushBufferedGen(gen uint64) {
+	p.bufMu.Lock()
+	if p.bufGen != gen || p.bufCount == 0 {
+		p.bufTimer = nil
+		p.bufMu.Unlock()
+		return
+	}
+	p.bufTimer = nil
+	out := append([]byte(nil), p.bufBytes...)
+	cnt := p.bufCount
+	p.bufBytes = p.bufBytes[:0]
+	p.bufCount = 0
+	p.bufMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _ = p.appendLinesDirect(ctx, out, cnt)
+}
+
+// FlushBuffered synchronously drains any queued EnqueueJSONLine events as one multi-line `blb\x01` batch.
+func (p *BlogsStreamProducer) FlushBuffered(ctx context.Context) (*BlogsBatchResult, error) {
+	p.bufMu.Lock()
+	flushBytes, flushCount := p.takeBufferedLocked()
+	p.bufMu.Unlock()
+	if flushCount == 0 || len(flushBytes) == 0 {
+		return nil, nil
+	}
+	return p.appendLinesDirect(ctx, flushBytes, flushCount)
+}
+
+// Close stops background batch timers, flushes any buffered audit lines, and drains CarrierPostage cursor saves.
+func (p *BlogsStreamProducer) Close(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	p.bufMu.Lock()
+	p.closed = true
+	flushBytes, flushCount := p.takeBufferedLocked()
+	p.bufMu.Unlock()
+
+	p.bgWG.Wait()
+	var firstErr error
+	if flushCount > 0 && len(flushBytes) > 0 {
+		if _, err := p.appendLinesDirect(ctx, flushBytes, flushCount); err != nil {
+			firstErr = err
+		}
+	}
+	if p.postage != nil {
+		p.postage.Close(ctx)
+	}
+	return firstErr
+}
+
 // AppendJSONLine serializes payload as canonical JSON + LF, mints an unmined `blb\x01` carrier batch,
 // queues its commitment for the next RFC 6962 interval anchor, and publishes to `tm_log_<stream>`.
 func (p *BlogsStreamProducer) AppendJSONLine(ctx context.Context, payload any) (*BlogsBatchResult, error) {
@@ -595,8 +746,16 @@ func (p *BlogsStreamProducer) AppendJSONLine(ctx context.Context, payload any) (
 	return p.AppendLines(ctx, line, 1)
 }
 
-// AppendLines mints an unmined `blb\x01` carrier batch over `lines` (`count` LF-terminated UTF-8 lines).
+// AppendLines flushes any earlier buffered lines to preserve causal ordering, then mints an unmined
+// `blb\x01` carrier batch over `lines` (`count` LF-terminated UTF-8 lines).
 func (p *BlogsStreamProducer) AppendLines(ctx context.Context, lines []byte, count uint64) (*BlogsBatchResult, error) {
+	if _, err := p.FlushBuffered(ctx); err != nil {
+		return nil, err
+	}
+	return p.appendLinesDirect(ctx, lines, count)
+}
+
+func (p *BlogsStreamProducer) appendLinesDirect(ctx context.Context, lines []byte, count uint64) (*BlogsBatchResult, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -657,9 +816,12 @@ func (p *BlogsStreamProducer) AppendLines(ctx context.Context, lines []byte, cou
 	}, nil
 }
 
-// FlushAnchor mines a 1-sat `bla\x01` interval-anchor token committing all unanchored batch commitments
-// under `bcommon/commit.Root` (RFC 6962), chaining directly from the previous interval's anchor token.
+// FlushAnchor drains any buffered batch lines and mines a 1-sat `bla\x01` interval-anchor token committing
+// all unanchored batch commitments under `bcommon/commit.Root` (RFC 6962), chaining directly from the previous interval's anchor token.
 func (p *BlogsStreamProducer) FlushAnchor(ctx context.Context) (*BlogsAnchorResult, error) {
+	if _, err := p.FlushBuffered(ctx); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 

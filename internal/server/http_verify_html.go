@@ -915,7 +915,7 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       }
       const ansHtml = data.answer
         ? (v === 'red'
-          ? '<p class="meta" style="color:var(--red);font-weight:600">UNVERIFIED / TAMPERED CLAIM: <span style="text-decoration:line-through">' + esc(data.answer) + '</span></p>'
+          ? '<p class="meta" style="color:var(--bad);font-weight:600">UNVERIFIED / TAMPERED CLAIM: <span style="text-decoration:line-through">' + esc(data.answer) + '</span></p>'
           : '<p class="ans">' + esc(data.answer) + '</p>')
         : '';
       out.innerHTML = '<span class="st ' + badgeCls + '"><span class="dot"></span>' + esc(lbl) + '</span>' +

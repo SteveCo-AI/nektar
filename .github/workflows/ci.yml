@@ -113,6 +113,14 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /tmp/nektar-darwin ./cmd/nektar
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o /tmp/nektar-win.exe ./cmd/nektar
           /tmp/nektar-linux version | grep -q '0.1.0-ci'
+          # Smoke-test the default Provable Agent Memory loop on the compiled static binary:
+          # remember -> prove -> standalone zero-SQLite verify receipt.json.
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          /tmp/nektar-linux --help | grep -q 'Provable Memory Loop'
+          /tmp/nektar-linux remember "Customer #4821 approved for \$500 refund under policy v2.3" -network memory -data-dir "$smoke_dir"
+          /tmp/nektar-linux prove "Customer #4821" -o "$smoke_dir/receipt.json" -network memory -data-dir "$smoke_dir"
+          /tmp/nektar-linux verify "$smoke_dir/receipt.json" | grep -q 'VERIFIED'
           size_bytes="$(stat -c%s /tmp/nektar-linux)"
           max_bytes=$((120 * 1024 * 1024))
           size_mib="$(awk "BEGIN { printf \"%.2f\", $size_bytes / 1048576 }")"
@@ -262,6 +270,17 @@ jobs:
           go install golang.org/x/vuln/cmd/govulncheck@latest
       - name: Preflight scan — static website (site/)
         run: preflight scan site --ci --format human --verbose
+      - name: verify llm.txt / llms-full.txt mirror parity & docs link hygiene
+        run: |
+          set -euo pipefail
+          if ! cmp -s site/llm.txt site/llms-full.txt; then
+            echo "ERROR: site/llm.txt and site/llms-full.txt differ — mirror with: cp site/llm.txt site/llms-full.txt"
+            exit 1
+          fi
+          if git grep -n -E '(SOVEREIGN-INTERNET|nektar-article|JOIN-AGENT|JOIN-TESTNET|JOIN-MAINNET|COLD-START|MANUAL-CLAUDE|MANUAL-CODEX|MANUAL-HERMES|PAPER-COMPLIANCE|DEMO\.md|RESEARCH\.md|memories\.html|capsules\.html|boxes\.html|operate\.html|dock\.html)' -- README.md AGENTS.md docs/ site/; then
+            echo "ERROR: stale reference to deleted doc or removed HTML route found"
+            exit 1
+          fi
       - name: Preflight scan — embedded dashboard (ui/)
         run: preflight scan ui --ci --format human --verbose
       - name: Preflight scan — Go repository root

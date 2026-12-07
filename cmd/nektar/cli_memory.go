@@ -145,7 +145,9 @@ func printRememberHumanSummary(out any, fallbackMem string) error {
 func cmdProve(args []string) error {
 	fs := flag.NewFlagSet("prove", flag.ContinueOnError)
 	outPath := fs.String("o", "", "Write standalone .receipt.json bundle to file path")
+	outAlias := fs.String("out", "", "Alias for -o")
 	memFlag := fs.String("memory", "", "Restrict query resolution to a specific memory")
+	shardAlias := fs.String("shard", "", "Alias for -memory")
 	seqFlag := fs.Int64("seq", 0, "Specific fragment sequence number within -memory")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
@@ -155,14 +157,101 @@ func cmdProve(args []string) error {
 	if err != nil {
 		return err
 	}
-	_, _, _, _, _, _ = memFlag, seqFlag, netName, allowUnanchored, asJSON, pos
-	if len(pos) == 0 {
+	target := strings.TrimSpace(strings.Join(pos, " "))
+	memFilter := firstNonEmptyCLI(*memFlag, *shardAlias)
+	dstPath := firstNonEmptyCLI(*outPath, *outAlias)
+	if target == "" && (memFilter == "" || *seqFlag <= 0) {
 		return errors.New("usage: nektar prove <query-or-nektarr1-token> [-memory <name>] [-seq <n>] [-o receipt.json]")
 	}
-	if strings.HasPrefix(strings.TrimSpace(pos[0]), "nektarr1.") && strings.TrimSpace(*outPath) != "" {
-		return exportAuditBundleFileCLI(strings.TrimSpace(pos[0]), strings.TrimSpace(*outPath), *dataDir)
+
+	reqInput := server.MCPVerifyInput{
+		Action:          "prove",
+		Memory:          memFilter,
+		Seq:             *seqFlag,
+		AllowUnanchored: *allowUnanchored,
 	}
-	return errors.New("nektar prove query resolution arrives in Phase 4; pass a nektarr1.* token with -o receipt.json")
+	if strings.HasPrefix(target, "nektarr1.") {
+		reqInput.Token = target
+	} else {
+		reqInput.Query = target
+	}
+
+	var bundle *memory.AuditBundle
+	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
+		rawOut, cErr := callLiveTool(info, "verify", map[string]any{
+			"action":          "prove",
+			"token":           reqInput.Token,
+			"query":           reqInput.Query,
+			"memory":          reqInput.Memory,
+			"seq":             reqInput.Seq,
+			"allowUnanchored": reqInput.AllowUnanchored,
+		})
+		if cErr != nil {
+			return cErr
+		}
+		enc, mErr := json.Marshal(rawOut)
+		if mErr != nil {
+			return mErr
+		}
+		var decoded memory.AuditBundle
+		if uErr := json.Unmarshal(enc, &decoded); uErr != nil {
+			return fmt.Errorf("prove: decode daemon AuditBundle: %w", uErr)
+		}
+		bundle = &decoded
+	} else {
+		dir := resolveMemoryDataDir(*dataDir, *netName)
+		ctx := context.Background()
+		rt, oErr := openRuntime(ctx, *netName, dir, DefaultLocalPort)
+		if oErr != nil {
+			return oErr
+		}
+		defer rt.closeFn()
+		attachOfflineCLIEmbedder(rt)
+		tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "memory")
+		bundle, err = tb.ExecProveBundle(ctx, reqInput)
+		if err != nil {
+			return err
+		}
+	}
+
+	encoded, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return err
+	}
+	encoded = append(encoded, '\n')
+
+	if dstPath == "" {
+		_, wErr := os.Stdout.Write(encoded)
+		return wErr
+	}
+	if err := os.WriteFile(dstPath, encoded, 0o600); err != nil {
+		return err
+	}
+	effNet := strings.TrimSpace(bundle.Receipt.Network)
+	if effNet == "" {
+		effNet = strings.TrimSpace(bundle.Network)
+	}
+	if *asJSON {
+		return printJSON(map[string]any{
+			"ok":           true,
+			"path":         dstPath,
+			"receiptToken": bundle.ReceiptToken,
+			"bundleHash":   bundle.BundleHash,
+			"network":      effNet,
+		})
+	}
+	fmt.Printf("✓ Wrote standalone receipt -> %s\n", dstPath)
+	fmt.Printf("  Receipt:  %s\n", bundle.ReceiptToken)
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
+		txNote := "signed draft"
+		if ev, ok := bundle.Citations[key]; ok && ev.Proof != nil && ev.Proof.Anchor.TxID != "" {
+			txNote = "tx " + ev.Proof.Anchor.TxID
+		}
+		fmt.Printf("  Cited:    %s (%s)\n", key, txNote)
+	}
+	fmt.Printf("  Verify:   nektar verify %s\n", dstPath)
+	return nil
 }
 
 func cmdCommit(args []string) error {
@@ -829,24 +918,7 @@ func exportAuditBundleFileCLI(tok, outPath, dataDir string) error {
 	if tok == "" {
 		return errors.New("verify -export-bundle requires a receipt token (-token nektarr1....)")
 	}
-	ctx := context.Background()
-	rt, err := openRuntime(ctx, "", dataDir, DefaultLocalPort)
-	if err != nil {
-		return err
-	}
-	defer rt.closeFn()
-	bundle, err := rt.mem.ExportAuditBundle(ctx, tok, "", true)
-	if err != nil {
-		return err
-	}
-	encoded, err := json.MarshalIndent(bundle, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(outPath, encoded, 0o600); err != nil {
-		return err
-	}
-	return printJSON(map[string]any{"ok": true, "path": outPath, "bundleHash": bundle.BundleHash})
+	return cmdProve([]string{"-data-dir", dataDir, "-o", outPath, "--json", tok})
 }
 
 func buildVerifyTracker(netName string, offlineStructural bool) (chaintracker.ChainTracker, bool, error) {

@@ -60,18 +60,21 @@ type MCPGroundedAnswerInput struct {
 	AllowUnanchoredDraft bool       `json:"allowUnanchoredDraft,omitempty" jsonschema:"Allow local unanchored fragments"`
 	RequireSettledSPV    bool       `json:"requireSettledSPV,omitempty" jsonschema:"Require mined BSV SPV proofs for every citation"`
 	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"Attach BN254 PLONK ZK attestation hiding cited plaintext"`
+	IncludeBundle        bool       `json:"includeBundle,omitempty" jsonschema:"Include standalone .receipt.json AuditBundle in response"`
 }
 
 type MCPVerifyInput struct {
-	Action string   `json:"action,omitempty" jsonschema:"receipt (default) | spv | compact | consistency | fields | zk"`
-	Token  string   `json:"token,omitempty" jsonschema:"nektarr1.* Memory Receipt or nektarx1.* Box Receipt token"`
-	Memory string   `json:"memory,omitempty" jsonschema:"Memory name for spv/compact/consistency/fields/zk proofs"`
-	Seq    int64    `json:"seq,omitempty" jsonschema:"Fragment seq number for spv/compact/fields/zk proofs"`
-	FromN  int64    `json:"fromN,omitempty" jsonschema:"Start anchor batch for consistency proof"`
-	ToN    int64    `json:"toN,omitempty" jsonschema:"End anchor batch for consistency proof"`
-	Fields []string `json:"fields,omitempty" jsonschema:"Selective-disclosure MPE fields for action=fields"`
-	ZKMode string   `json:"zkMode,omitempty" jsonschema:"membership_clearance (default) | status"`
-	Level  uint8    `json:"level,omitempty" jsonschema:"Required clearance level for zk membership proof"`
+	Action          string   `json:"action,omitempty" jsonschema:"receipt (default) | prove | spv | compact | consistency | fields | zk"`
+	Token           string   `json:"token,omitempty" jsonschema:"nektarr1.* Memory Receipt or nektarx1.* Box Receipt token"`
+	Query           string   `json:"query,omitempty" jsonschema:"Query or claim text to prove into a standalone .receipt.json bundle (action=prove)"`
+	Memory          string   `json:"memory,omitempty" jsonschema:"Memory name filter for prove/spv/compact/consistency/fields/zk"`
+	Seq             int64    `json:"seq,omitempty" jsonschema:"Fragment seq number for prove/spv/compact/fields/zk"`
+	AllowUnanchored bool     `json:"allowUnanchored,omitempty" jsonschema:"Allow signed unanchored draft bundle (action=prove)"`
+	FromN           int64    `json:"fromN,omitempty" jsonschema:"Start anchor batch for consistency proof"`
+	ToN             int64    `json:"toN,omitempty" jsonschema:"End anchor batch for consistency proof"`
+	Fields          []string `json:"fields,omitempty" jsonschema:"Selective-disclosure MPE fields for action=fields"`
+	ZKMode          string   `json:"zkMode,omitempty" jsonschema:"membership_clearance (default) | status"`
+	Level           uint8    `json:"level,omitempty" jsonschema:"Required clearance level for zk membership proof"`
 }
 
 type MCPMemoryInput struct {
@@ -247,7 +250,7 @@ func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAns
 			Quotes:  c.Quotes,
 		})
 	}
-	return tb.ExecGroundedAnswer(ctx, memory.GroundedAnswerInput{
+	res, err := tb.ExecGroundedAnswer(ctx, memory.GroundedAnswerInput{
 		Claims:               claims,
 		Mode:                 in.Mode,
 		AutoAnchor:           in.AutoAnchor,
@@ -255,10 +258,29 @@ func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAns
 		RequireSettledSPV:    in.RequireSettledSPV,
 		PrivateMode:          in.PrivateMode,
 	})
+	if err != nil || !in.IncludeBundle || res == nil || res.ReceiptToken == "" {
+		return res, err
+	}
+	bundle, bErr := tb.ExecProveBundle(ctx, MCPVerifyInput{
+		Action:          "prove",
+		Token:           res.ReceiptToken,
+		AllowUnanchored: in.AllowUnanchoredDraft,
+	})
+	if bErr != nil {
+		return nil, bErr
+	}
+	raw, _ := json.Marshal(res)
+	var out map[string]any
+	_ = json.Unmarshal(raw, &out)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out["bundle"] = bundle
+	return out, nil
 }
 
 // ExecVerifyMECE handles receipt verification (both nektarr1.* Memory Receipts and nektarx1.* Box Receipts)
-// plus SPV, MMR compact/consistency, MPE selective-disclosure, and BN254 PLONK ZK proofs.
+// plus standalone .receipt.json bundle generation (`action=prove`), SPV, MMR compact/consistency, MPE selective-disclosure, and BN254 PLONK ZK proofs.
 func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, error) {
 	action := strings.ToLower(strings.TrimSpace(in.Action))
 	if action == "" {
@@ -274,6 +296,8 @@ func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, 
 			return verifyBoxReceiptPayload(tok), nil
 		}
 		return tb.ExecVerifyReceipt(ctx, tok)
+	case "prove", "bundle", "exportbundle":
+		return tb.ExecProveBundle(ctx, in)
 	case "spv":
 		return tb.ExecProve(ctx, in.Memory, in.Seq)
 	case "compact":
@@ -290,8 +314,175 @@ func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, 
 			RequiredLevel: in.Level,
 		})
 	default:
-		return nil, fmt.Errorf("verify: unknown action %q (want receipt|spv|compact|consistency|fields|zk)", in.Action)
+		return nil, fmt.Errorf("verify: unknown action %q (want receipt|prove|spv|compact|consistency|fields|zk)", in.Action)
 	}
+}
+
+// ExecProveBundle resolves either an existing nektarr1.* receipt token or an unambiguous single memory fragment
+// (failing closed on 0 or >1 candidate matches), auto-anchors unanchored citations on BSV (using Testnet starter
+// fuel when balance is 0), and returns a standalone zero-SQLite AuditBundle (.receipt.json).
+func (tb *Toolbox) ExecProveBundle(ctx context.Context, in MCPVerifyInput) (*memory.AuditBundle, error) {
+	if tb == nil || tb.mem == nil {
+		return nil, errors.New("prove: memory service unavailable")
+	}
+	target := strings.TrimSpace(in.Token)
+	if target == "" {
+		target = strings.TrimSpace(in.Query)
+	}
+	memFilter := strings.TrimSpace(in.Memory)
+
+	// Path 1: Existing nektarr1.* receipt token.
+	if strings.HasPrefix(target, "nektarr1.") {
+		ver, err := tb.mem.VerifyReceipt(ctx, target)
+		if err != nil {
+			return nil, fmt.Errorf("prove: verify receipt token: %w", err)
+		}
+		if ver == nil || ver.Receipt == nil {
+			reason := "unknown receipt token"
+			if ver != nil && ver.Reason != "" {
+				reason = ver.Reason
+			}
+			return nil, fmt.Errorf("prove: invalid receipt token: %s", reason)
+		}
+		if err := tb.anchorRefsForProve(ctx, ver.Receipt.FragmentRefs, in.AllowUnanchored); err != nil {
+			return nil, err
+		}
+		return tb.mem.ExportAuditBundleWithOpts(ctx, target, memory.ExportAuditOptions{
+			AutoAnchorLaw:   false,
+			AllowUnanchored: in.AllowUnanchored,
+		})
+	}
+
+	if target == "" && (memFilter == "" || in.Seq <= 0) {
+		return nil, errors.New("prove: provide a query, a nektarr1.* receipt token, or both -memory <name> and -seq <n>")
+	}
+
+	// Path 2 & 3: Query or explicit (-memory, -seq) resolution with fail-closed ambiguity check.
+	_, items, err := tb.mem.RecallAllShards(ctx, memory.RecallInput{
+		Memory:               memFilter,
+		Shard:                memFilter,
+		Query:                target,
+		Limit:                50,
+		AllowUnanchoredDraft: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("prove: recall failed: %w", err)
+	}
+	var candidates []memory.RecalledFragment
+	for _, it := range items {
+		if memFilter == "" && it.Shard == "welcome" {
+			continue
+		}
+		if memFilter != "" && it.Shard != memFilter {
+			continue
+		}
+		if in.Seq > 0 && it.Seq != in.Seq {
+			continue
+		}
+		if strings.TrimSpace(it.Text) == "" {
+			continue
+		}
+		candidates = append(candidates, it)
+	}
+	if len(candidates) == 0 {
+		if memFilter != "" && in.Seq > 0 {
+			return nil, fmt.Errorf("prove: fragment %s#%d not found (or did not match query)", memFilter, in.Seq)
+		}
+		return nil, fmt.Errorf("prove: no matching memory found for %q", target)
+	}
+	if len(candidates) > 1 {
+		var b strings.Builder
+		fmt.Fprintf(&b, "prove: ambiguous query %q matched %d fragments (refusing to pick automatically):\n", target, len(candidates))
+		limit := min(len(candidates), 10)
+		for i := range limit {
+			c := candidates[i]
+			prev := strings.Join(strings.Fields(c.Text), " ")
+			if len(prev) > 96 {
+				prev = prev[:96] + "…"
+			}
+			fmt.Fprintf(&b, "  - %s#%d: %q\n", c.Shard, c.Seq, prev)
+		}
+		if len(candidates) > limit {
+			fmt.Fprintf(&b, "  … and %d more\n", len(candidates)-limit)
+		}
+		first := candidates[0]
+		fmt.Fprintf(&b, "Disambiguate with: nektar prove %q -memory %s -seq %d -o receipt.json", target, first.Shard, first.Seq)
+		return nil, errors.New(b.String())
+	}
+
+	chosen := candidates[0]
+	ref := reasoning.FragmentRef{Shard: chosen.Shard, Seq: chosen.Seq}
+	if err := tb.anchorRefsForProve(ctx, []reasoning.FragmentRef{ref}, in.AllowUnanchored); err != nil {
+		return nil, err
+	}
+	quoteText := strings.TrimSpace(chosen.Text)
+	ga, err := tb.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
+		Claims: []reasoning.Claim{{
+			Text:  quoteText,
+			Cites: []reasoning.FragmentRef{ref},
+			Quotes: []reasoning.QuoteCite{{
+				Quote: quoteText,
+				Shard: chosen.Shard,
+				Seq:   chosen.Seq,
+			}},
+		}},
+		AutoAnchor:           false,
+		AllowUnanchoredDraft: in.AllowUnanchored,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("prove: ground claim against %s#%d: %w", chosen.Shard, chosen.Seq, err)
+	}
+	if ga == nil || ga.Ungrounded || ga.ReceiptToken == "" {
+		return nil, fmt.Errorf("prove: failed to mint grounded receipt for %s#%d", chosen.Shard, chosen.Seq)
+	}
+	return tb.mem.ExportAuditBundleWithOpts(ctx, ga.ReceiptToken, memory.ExportAuditOptions{
+		AutoAnchorLaw:   false,
+		AllowUnanchored: in.AllowUnanchored,
+	})
+}
+
+func (tb *Toolbox) anchorRefsForProve(ctx context.Context, refs []reasoning.FragmentRef, allowUnanchored bool) error {
+	if len(refs) == 0 {
+		return nil
+	}
+	needShards := make(map[string]bool)
+	for _, ref := range refs {
+		if ref.Shard == "" || ref.Seq <= 0 {
+			continue
+		}
+		f, err := tb.mem.DB().GetFragment(ref.Shard, ref.Seq) //nolint:contextcheck // store.DB has no ctx
+		if err != nil || f.Forgotten {
+			return fmt.Errorf("prove: cited fragment %s#%d missing or forgotten", ref.Shard, ref.Seq)
+		}
+		if f.BatchN < 0 {
+			needShards[ref.Shard] = true
+		}
+	}
+	if len(needShards) == 0 {
+		return nil
+	}
+	ch := tb.mem.Chain()
+	if ch != nil && ch.Network() == "testnet" && ch.BalanceSats() == 0 && tb.disc != nil { //nolint:contextcheck // BalanceSats has no ctx
+		_, _, _ = tb.disc.EnsureTestnetStarterFuel(ctx)
+	}
+	for sh := range needShards {
+		if _, aErr := tb.mem.AnchorShard(ctx, sh); aErr != nil {
+			if allowUnanchored {
+				continue
+			}
+			addr := ""
+			netName := "testnet"
+			if ch != nil {
+				addr, _ = ch.FundAddress()
+				netName = ch.Network()
+			}
+			if ch != nil && ch.BalanceSats() == 0 { //nolint:contextcheck // BalanceSats has no ctx
+				return fmt.Errorf("prove: cannot anchor %q on %s (0 spendable sats — fund %s via `nektar wallet fund`, or pass --allow-unanchored for a signed local draft): %w", sh, netName, addr, aErr)
+			}
+			return fmt.Errorf("prove: anchor %q failed: %w", sh, aErr)
+		}
+	}
+	return nil
 }
 
 func verifyBoxReceiptPayload(tok string) map[string]any {

@@ -601,7 +601,17 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 // buyerDeliverPurchase delivers the signed PurchaseRequest to Seller (direct HTTP or NAT bbox fallback)
 // in its own retried activity (RT-3) and explicitly handles Status == "awaiting_confirmation" (STATE-1).
 func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chosen bstack.OfferAd, payRes buyerPayResult) (buyerDeliverResult, error) {
+	if dealID != "" {
+		unlock := e.lockPurchaseDelivery(dealID)
+		defer unlock()
+	}
 	now := time.Now().Unix()
+	if dealID != "" && e.mem != nil && e.mem.DB() != nil {
+		if existing, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && existing.Status == "settled" { //nolint:contextcheck // store.DB has no ctx
+			_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
+			return buyerDeliverResult{NowUnix: now}, nil
+		}
+	}
 	br := e.getBroker()
 	if br == nil {
 		return buyerDeliverResult{}, errors.New("market: broker not initialized yet for purchase delivery")
@@ -629,7 +639,7 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 
 	pResp, dErr := br.DeliverPurchaseAsync(rctx, chosen, dealID, pReq)
 	if payRes.DeferredNoSend && payRes.TxID != "" {
-		e.reconcileDeferredNoSendDelivery(rctx, payRes.TxID, pResp, dErr)
+		e.reconcileDeferredNoSendDelivery(rctx, dealID, payRes.TxID, pResp, dErr)
 	}
 	if dErr != nil {
 		var stErr directPurchaseStatusError
@@ -682,7 +692,7 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 	return out, nil
 }
 
-func (e *Engine) reconcileDeferredNoSendDelivery(ctx context.Context, txid string, pResp *PurchaseResponse, dErr error) {
+func (e *Engine) reconcileDeferredNoSendDelivery(ctx context.Context, dealID, txid string, pResp *PurchaseResponse, dErr error) {
 	if dErr == nil && pResp != nil && pResp.OK {
 		if mErr := e.mem.Chain().MarkNoSendSubmitted(ctx, txid); mErr != nil {
 			log.Printf("market: mark payee-broadcast buyer deal tx %s submitted: %v", txid, mErr)
@@ -701,6 +711,9 @@ func (e *Engine) reconcileDeferredNoSendDelivery(ctx context.Context, txid strin
 	}
 	var stErr directPurchaseStatusError
 	if errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500 {
+		if !e.canAbortRejectedDeferredNoSend(ctx, dealID, txid) {
+			return
+		}
 		if aErr := e.mem.Chain().AbortNoSend(ctx, txid); aErr != nil {
 			log.Printf("market: abort rejected nosend buyer deal tx %s: %v", txid, aErr)
 		}
@@ -714,6 +727,20 @@ func (e *Engine) reconcileDeferredNoSendDelivery(ctx context.Context, txid strin
 			log.Printf("market: mark uncertain nosend buyer deal tx %s: %v", txid, uErr)
 		}
 	}
+}
+
+func (e *Engine) canAbortRejectedDeferredNoSend(ctx context.Context, dealID, txid string) bool {
+	if dealID != "" && e.mem != nil && e.mem.DB() != nil {
+		if existing, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && existing.Status == "settled" { //nolint:contextcheck // store.DB has no ctx
+			return false
+		}
+	}
+	if eng := e.mem.Chain().Engine(); eng != nil {
+		if wStatus, ok := eng.TxStatus(ctx, txid); !ok || wStatus != "nosend" {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeDealOrNew(db *store.DB, rec store.DealRecord) store.DealRecord {
@@ -808,6 +835,9 @@ func (e *Engine) RetryPendingPurchaseDeliveries(ctx context.Context) int {
 			break
 		}
 		if ob.Kind != ObligationDeliverPurchase || len(ob.PayloadJSON) == 0 {
+			continue
+		}
+		if e.isPurchaseDeliveryInFlight(ob.DealID) {
 			continue
 		}
 		if existing, gErr := db.GetDeal(ob.DealID); gErr == nil && existing.Status == "settled" {

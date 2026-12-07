@@ -21,12 +21,24 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
+func purchaseOfferStripe(offerID string) uint32 {
+	var h uint32 = 2166136261
+	for i := range len(offerID) {
+		h ^= uint32(offerID[i])
+		h *= 16777619
+	}
+	return h % 64
+}
+
 // HandlePurchase validates a buyer's AtomicBEEF payment + BRC-105 replay claim and reveals the BRC-369 content key k + SPV ProofBundle.
 // Called by BOTH direct HTTP POST /v1/market/purchase AND NAT bbox inbox delivery!
 func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*PurchaseResponse, error) {
 	if req.OfferID == "" || (len(req.PaymentBEEFRaw) == 0 && req.PaymentBEEFHex == "") {
 		return nil, errors.New("market: offerId and paymentBeefHex are required")
 	}
+	stripe := &b.purchaseStripes[purchaseOfferStripe(req.OfferID)]
+	stripe.Lock()
+	defer stripe.Unlock()
 	nowUnix := time.Now().Unix()
 	sale, err := b.loadValidatedPendingSale(ctx, req, nowUnix)
 	if err != nil {
@@ -180,6 +192,13 @@ func (b *Broker) checkIdempotentPurchase(ctx context.Context, sale *pendingSale,
 			keyHex = unwrapped
 		}
 		pb := b.refreshPendingSaleProof(ctx, sale)
+		var dr *DealReceipt
+		if len(existing.DealReceiptJSON) > 0 {
+			var parsedDR DealReceipt
+			if json.Unmarshal(existing.DealReceiptJSON, &parsedDR) == nil {
+				dr = &parsedDR
+			}
+		}
 		return &PurchaseResponse{
 			OK:            true,
 			Status:        "settled",
@@ -189,6 +208,7 @@ func (b *Broker) checkIdempotentPurchase(ctx context.Context, sale *pendingSale,
 			CiphertextHex: sale.SaleOffer.CiphertextHex,
 			ChirpURL:      sale.ChirpURL,
 			ProofBundle:   pb,
+			DealReceipt:   dr,
 		}, true, nil
 	}
 	if existing.Status == "payment_pending" && existing.PaymentTxID == txid {

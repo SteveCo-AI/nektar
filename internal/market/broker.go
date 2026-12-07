@@ -103,9 +103,10 @@ type Broker struct {
 	boxCandCache    *lru.Cache[string, cachedBoxCandidates]
 	attestSyncCache *lru.Cache[string, int64]
 
-	startMu    sync.Mutex
-	skillPayMu sync.Mutex
-	started    bool
+	startMu         sync.Mutex
+	skillPayMu      sync.Mutex
+	purchaseStripes [64]sync.Mutex
+	started         bool
 	stopping   bool
 	runCtx     context.Context
 	stopCancel context.CancelFunc

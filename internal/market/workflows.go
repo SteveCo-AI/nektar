@@ -37,6 +37,53 @@ type Engine struct {
 
 	zkMu  sync.Mutex
 	zkEng *zk.Engine
+
+	deliverMu       sync.Mutex
+	inFlightDeliver map[string]*dealDeliveryLock
+}
+
+type dealDeliveryLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (e *Engine) isPurchaseDeliveryInFlight(dealID string) bool {
+	if e == nil || dealID == "" {
+		return false
+	}
+	e.deliverMu.Lock()
+	slot := e.inFlightDeliver[dealID]
+	active := slot != nil && slot.refs > 0
+	e.deliverMu.Unlock()
+	return active
+}
+
+func (e *Engine) lockPurchaseDelivery(dealID string) func() {
+	if e == nil || dealID == "" {
+		return func() {}
+	}
+	e.deliverMu.Lock()
+	if e.inFlightDeliver == nil {
+		e.inFlightDeliver = make(map[string]*dealDeliveryLock)
+	}
+	slot := e.inFlightDeliver[dealID]
+	if slot == nil {
+		slot = &dealDeliveryLock{}
+		e.inFlightDeliver[dealID] = slot
+	}
+	slot.refs++
+	e.deliverMu.Unlock()
+
+	slot.mu.Lock()
+	return func() {
+		slot.mu.Unlock()
+		e.deliverMu.Lock()
+		slot.refs--
+		if slot.refs <= 0 {
+			delete(e.inFlightDeliver, dealID)
+		}
+		e.deliverMu.Unlock()
+	}
 }
 
 // NewEngine initializes the market Engine. When mem != nil, protected key loading is fail-closed (RCA-4):

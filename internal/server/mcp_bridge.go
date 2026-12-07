@@ -141,7 +141,7 @@ func detectLiveDaemonAtFile(path string) (*DaemonInfo, bool) {
 	} else if info.Token == "" && info.AuthToken != "" {
 		info.Token = info.AuthToken
 	}
-	hc := &http.Client{Timeout: 500 * time.Millisecond}
+	hc := &http.Client{Timeout: 1500 * time.Millisecond}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimRight(info.URL, "/")+"/v1/health", nil)
 	if err != nil {
 		return nil, false

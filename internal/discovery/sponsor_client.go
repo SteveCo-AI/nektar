@@ -228,6 +228,12 @@ func (s *Service) EnsureTestnetStarterFuel(ctx context.Context) (string, uint64,
 	if os.Getenv("NEKTAR_DISABLE_AUTO_FUEL") == "1" {
 		return "", 0, errors.New("discovery: auto-fuel disabled by NEKTAR_DISABLE_AUTO_FUEL=1")
 	}
+	for _, envKey := range []string{"NEKTAR_SPONSOR_URL", "NEKTAR_FAUCET_URL"} {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv(envKey))) {
+		case "off", "none", "disabled":
+			return "", 0, fmt.Errorf("discovery: auto-fuel disabled by %s=%s", envKey, strings.TrimSpace(os.Getenv(envKey)))
+		}
+	}
 	if bal := ch.BalanceSats(); bal > 0 { //nolint:contextcheck // BalanceSats has no ctx
 		return "", bal, nil
 	}

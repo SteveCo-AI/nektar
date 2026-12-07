@@ -22,11 +22,10 @@ func resolveMemoryDataDir(dataDirFlag, netFlag string) string {
 	if d := strings.TrimSpace(dataDirFlag); d != "" {
 		return d
 	}
-	net := strings.TrimSpace(netFlag)
-	if net == "" {
-		net = envOr("NEKTAR_NETWORK", "testnet")
+	if d := strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")); d != "" {
+		return d
 	}
-	return defaultDataDirForNetwork(net)
+	return defaultDataDirForNetwork(resolveEffectiveNetworkForDir(netFlag, dataDirFlag))
 }
 
 // resolveRepoDataDir is preserved for onboarding ratchet tests verifying network-scoped data dir resolution.

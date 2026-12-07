@@ -318,6 +318,67 @@ func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, 
 	}
 }
 
+func (tb *Toolbox) proveExistingReceiptToken(ctx context.Context, token string, allowUnanchored bool) (*memory.AuditBundle, error) {
+	ver, err := tb.mem.VerifyReceipt(ctx, token)
+	if err != nil {
+		return nil, fmt.Errorf("prove: verify receipt token: %w", err)
+	}
+	if ver == nil || ver.Receipt == nil {
+		reason := "unknown receipt token"
+		if ver != nil && ver.Reason != "" {
+			reason = ver.Reason
+		}
+		return nil, fmt.Errorf("prove: invalid receipt token: %s", reason)
+	}
+	if err := tb.anchorRefsForProve(ctx, ver.Receipt.FragmentRefs, allowUnanchored); err != nil {
+		return nil, err
+	}
+	return tb.mem.ExportAuditBundleWithOpts(ctx, token, memory.ExportAuditOptions{
+		AutoAnchorLaw:   false,
+		AllowUnanchored: allowUnanchored,
+	})
+}
+
+func filterProveCandidates(items []memory.RecalledFragment, memFilter string, seq int64) []memory.RecalledFragment {
+	var candidates []memory.RecalledFragment
+	for _, it := range items {
+		if memFilter == "" && it.Shard == "welcome" {
+			continue
+		}
+		if memFilter != "" && it.Shard != memFilter {
+			continue
+		}
+		if seq > 0 && it.Seq != seq {
+			continue
+		}
+		if strings.TrimSpace(it.Text) == "" {
+			continue
+		}
+		candidates = append(candidates, it)
+	}
+	return candidates
+}
+
+func formatProveAmbiguityError(target string, candidates []memory.RecalledFragment) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "prove: ambiguous query %q matched %d fragments (refusing to pick automatically):\n", target, len(candidates))
+	limit := min(len(candidates), 10)
+	for i := range limit {
+		c := candidates[i]
+		prev := strings.Join(strings.Fields(c.Text), " ")
+		if len(prev) > 96 {
+			prev = prev[:96] + "…"
+		}
+		fmt.Fprintf(&b, "  - %s#%d: %q\n", c.Shard, c.Seq, prev)
+	}
+	if len(candidates) > limit {
+		fmt.Fprintf(&b, "  … and %d more\n", len(candidates)-limit)
+	}
+	first := candidates[0]
+	fmt.Fprintf(&b, "Disambiguate with: nektar prove %q -memory %s -seq %d -o receipt.json", target, first.Shard, first.Seq)
+	return errors.New(b.String())
+}
+
 // ExecProveBundle resolves either an existing nektarr1.* receipt token or an unambiguous single memory fragment
 // (failing closed on 0 or >1 candidate matches), auto-anchors unanchored citations on BSV (using Testnet starter
 // fuel when balance is 0), and returns a standalone zero-SQLite AuditBundle (.receipt.json).
@@ -331,33 +392,13 @@ func (tb *Toolbox) ExecProveBundle(ctx context.Context, in MCPVerifyInput) (*mem
 	}
 	memFilter := strings.TrimSpace(in.Memory)
 
-	// Path 1: Existing nektarr1.* receipt token.
 	if strings.HasPrefix(target, "nektarr1.") {
-		ver, err := tb.mem.VerifyReceipt(ctx, target)
-		if err != nil {
-			return nil, fmt.Errorf("prove: verify receipt token: %w", err)
-		}
-		if ver == nil || ver.Receipt == nil {
-			reason := "unknown receipt token"
-			if ver != nil && ver.Reason != "" {
-				reason = ver.Reason
-			}
-			return nil, fmt.Errorf("prove: invalid receipt token: %s", reason)
-		}
-		if err := tb.anchorRefsForProve(ctx, ver.Receipt.FragmentRefs, in.AllowUnanchored); err != nil {
-			return nil, err
-		}
-		return tb.mem.ExportAuditBundleWithOpts(ctx, target, memory.ExportAuditOptions{
-			AutoAnchorLaw:   false,
-			AllowUnanchored: in.AllowUnanchored,
-		})
+		return tb.proveExistingReceiptToken(ctx, target, in.AllowUnanchored)
 	}
-
 	if target == "" && (memFilter == "" || in.Seq <= 0) {
 		return nil, errors.New("prove: provide a query, a nektarr1.* receipt token, or both -memory <name> and -seq <n>")
 	}
 
-	// Path 2 & 3: Query or explicit (-memory, -seq) resolution with fail-closed ambiguity check.
 	_, items, err := tb.mem.RecallAllShards(ctx, memory.RecallInput{
 		Memory:               memFilter,
 		Shard:                memFilter,
@@ -368,22 +409,7 @@ func (tb *Toolbox) ExecProveBundle(ctx context.Context, in MCPVerifyInput) (*mem
 	if err != nil {
 		return nil, fmt.Errorf("prove: recall failed: %w", err)
 	}
-	var candidates []memory.RecalledFragment
-	for _, it := range items {
-		if memFilter == "" && it.Shard == "welcome" {
-			continue
-		}
-		if memFilter != "" && it.Shard != memFilter {
-			continue
-		}
-		if in.Seq > 0 && it.Seq != in.Seq {
-			continue
-		}
-		if strings.TrimSpace(it.Text) == "" {
-			continue
-		}
-		candidates = append(candidates, it)
-	}
+	candidates := filterProveCandidates(items, memFilter, in.Seq)
 	if len(candidates) == 0 {
 		if memFilter != "" && in.Seq > 0 {
 			return nil, fmt.Errorf("prove: fragment %s#%d not found (or did not match query)", memFilter, in.Seq)
@@ -391,23 +417,7 @@ func (tb *Toolbox) ExecProveBundle(ctx context.Context, in MCPVerifyInput) (*mem
 		return nil, fmt.Errorf("prove: no matching memory found for %q", target)
 	}
 	if len(candidates) > 1 {
-		var b strings.Builder
-		fmt.Fprintf(&b, "prove: ambiguous query %q matched %d fragments (refusing to pick automatically):\n", target, len(candidates))
-		limit := min(len(candidates), 10)
-		for i := range limit {
-			c := candidates[i]
-			prev := strings.Join(strings.Fields(c.Text), " ")
-			if len(prev) > 96 {
-				prev = prev[:96] + "…"
-			}
-			fmt.Fprintf(&b, "  - %s#%d: %q\n", c.Shard, c.Seq, prev)
-		}
-		if len(candidates) > limit {
-			fmt.Fprintf(&b, "  … and %d more\n", len(candidates)-limit)
-		}
-		first := candidates[0]
-		fmt.Fprintf(&b, "Disambiguate with: nektar prove %q -memory %s -seq %d -o receipt.json", target, first.Shard, first.Seq)
-		return nil, errors.New(b.String())
+		return nil, formatProveAmbiguityError(target, candidates)
 	}
 
 	chosen := candidates[0]

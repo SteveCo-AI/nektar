@@ -142,26 +142,66 @@ func extractBlockHeightFromBEEF(beef []byte) int64 {
 	return int64(tx.MerklePath.BlockHeight)
 }
 
+func (s *Service) collectAcceptedFragmentAtoms(shard string, seq int64, plain []byte) []string {
+	edges, err := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: shard, Seq: seq, Status: "accepted"})
+	if err != nil {
+		return nil
+	}
+	var atoms []string
+	text := string(plain)
+	for _, ed := range edges {
+		if ed.EvidenceQuote == "" || strings.Contains(text, ed.EvidenceQuote) {
+			atoms = append(atoms, knowledgeEdgeToMangleAtoms(ed)...)
+		}
+	}
+	return atoms
+}
+
+func extractProofTailAuthorship(pb *contracts.ProofBundle) *contracts.AnchorAuthorship {
+	if pb == nil || len(pb.ChainTail) < 2 {
+		return nil
+	}
+	prev := pb.ChainTail[len(pb.ChainTail)-2]
+	cur := pb.ChainTail[len(pb.ChainTail)-1]
+	_, prevTx, _, err1 := guard.ParseBEEF(prev.AnchorBEEF, guard.DefaultBound)
+	_, curTx, _, err2 := guard.ParseBEEF(cur.AnchorBEEF, guard.DefaultBound)
+	if err1 != nil || err2 != nil || prevTx == nil || curTx == nil || len(prevTx.Outputs) == 0 {
+		return nil
+	}
+	auth, err := contracts.ExtractAnchorAuthorship(curTx, 0, prevTx.Outputs[0])
+	if err != nil {
+		return nil
+	}
+	return auth
+}
+
+func (s *Service) proveFragmentForAuditBundle(ctx context.Context, ref reasoning.FragmentRef, principal policy.Principal, unanchored, allowUnanchored bool) (*contracts.ProofBundle, error) {
+	if unanchored {
+		if !allowUnanchored {
+			return nil, fmt.Errorf("memory: AuditBundle requires anchored fragment (%s#%d is unanchored)", ref.Shard, ref.Seq)
+		}
+		return nil, nil
+	}
+	pb, vr, _, err := s.proveWithMemo(ctx, ref.Shard, ref.Seq, principal, nil)
+	if err != nil || pb == nil || vr == nil {
+		return nil, fmt.Errorf("memory: SPV proof failed for %s#%d", ref.Shard, ref.Seq)
+	}
+	validBroadcast := vr.Reason == "Unsettled" && contracts.VerifyFragmentStructural(*pb).OK
+	if !vr.OK && !validBroadcast {
+		return nil, fmt.Errorf("memory: SPV proof failed for %s#%d (%s)", ref.Shard, ref.Seq, vr.Reason)
+	}
+	return pb, nil
+}
+
 func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.FragmentRef, principal policy.Principal, allowUnanchored bool) (AuditFragmentEvidence, error) {
 	f, err := s.db.GetFragment(ref.Shard, ref.Seq)
 	if err != nil || f.Forgotten {
 		return AuditFragmentEvidence{}, fmt.Errorf("memory: fragment %s#%d missing or forgotten", ref.Shard, ref.Seq)
 	}
-	var pb *contracts.ProofBundle
 	unanchored := f.BatchN < 0
-	if unanchored {
-		if !allowUnanchored {
-			return AuditFragmentEvidence{}, fmt.Errorf("memory: AuditBundle requires anchored fragment (%s#%d is unanchored)", ref.Shard, ref.Seq)
-		}
-	} else {
-		var vr *contracts.VerifyResult
-		pb, vr, _, err = s.proveWithMemo(ctx, ref.Shard, ref.Seq, principal, nil)
-		if err != nil || pb == nil || vr == nil {
-			return AuditFragmentEvidence{}, fmt.Errorf("memory: SPV proof failed for %s#%d", ref.Shard, ref.Seq)
-		}
-		if !vr.OK && !(vr.Reason == "Unsettled" && contracts.VerifyFragmentStructural(*pb).OK) {
-			return AuditFragmentEvidence{}, fmt.Errorf("memory: SPV proof failed for %s#%d (%s)", ref.Shard, ref.Seq, vr.Reason)
-		}
+	pb, err := s.proveFragmentForAuditBundle(ctx, ref, principal, unanchored, allowUnanchored)
+	if err != nil {
+		return AuditFragmentEvidence{}, err
 	}
 	plain := f.Data
 	if len(plain) == 0 && (f.LatticeEpoch > 0 || f.BorgGroup != "") {
@@ -173,26 +213,6 @@ func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.
 			return AuditFragmentEvidence{}, fmt.Errorf("memory: failed to open %s#%d for AuditBundle", ref.Shard, ref.Seq)
 		}
 		plain = opened
-	}
-	var edgeAtoms []string
-	if edges, eErr := s.db.ListKnowledgeEdges(store.KnowledgeEdgeFilter{Shard: ref.Shard, Seq: ref.Seq, Status: "accepted"}); eErr == nil {
-		for _, ed := range edges {
-			if ed.EvidenceQuote == "" || strings.Contains(string(plain), ed.EvidenceQuote) {
-				edgeAtoms = append(edgeAtoms, knowledgeEdgeToMangleAtoms(ed)...)
-			}
-		}
-	}
-	var auth *contracts.AnchorAuthorship
-	if pb != nil && len(pb.ChainTail) >= 2 {
-		prev := pb.ChainTail[len(pb.ChainTail)-2]
-		cur := pb.ChainTail[len(pb.ChainTail)-1]
-		_, prevTx, _, err1 := guard.ParseBEEF(prev.AnchorBEEF, guard.DefaultBound)
-		_, curTx, _, err2 := guard.ParseBEEF(cur.AnchorBEEF, guard.DefaultBound)
-		if err1 == nil && err2 == nil && prevTx != nil && curTx != nil && len(prevTx.Outputs) > 0 {
-			if a, aErr := contracts.ExtractAnchorAuthorship(curTx, 0, prevTx.Outputs[0]); aErr == nil {
-				auth = a
-			}
-		}
 	}
 	var ctHashHex string
 	if len(f.Ciphertext) > 0 {
@@ -213,10 +233,10 @@ func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.
 		TransitionHash:   f.TransitionHash,
 		Data:             plain,
 		Provenance:       f.Provenance,
-		AcceptedAtoms:    edgeAtoms,
+		AcceptedAtoms:    s.collectAcceptedFragmentAtoms(ref.Shard, ref.Seq, plain),
 		UnanchoredDraft:  unanchored,
 		Proof:            pb,
-		Authorship:       auth,
+		Authorship:       extractProofTailAuthorship(pb),
 	}, nil
 }
 
@@ -227,6 +247,49 @@ func (s *Service) ExportAuditBundle(ctx context.Context, tokenOrHash string, gen
 		GenesisIssuerPub: genesisIssuerPub,
 		AutoAnchorLaw:    autoAnchorLaw,
 	})
+}
+
+func (s *Service) attachAuditLawAndReceiptProofs(ctx context.Context, bundle *AuditBundle, rec *store.ReceiptRow, rcp *reasoning.Receipt, principal policy.Principal) {
+	if dag := s.PolicyDAG(); dag != nil {
+		bundle.PolicyDAGRoot = dag.RootHex()
+	}
+	if rec.ShardSeq > 0 {
+		if f, err := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); err == nil && f.BatchN >= 0 {
+			if pb, vr, _, pErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, principal, nil); pErr == nil && vr != nil && (vr.OK || vr.Reason == "Unsettled") {
+				bundle.ReceiptProof = pb
+			}
+		}
+	}
+	if rcp.PolicyRef == nil || rcp.PolicyRef.Shard == "" || rcp.PolicyRef.Seq <= 0 {
+		return
+	}
+	if pf, fErr := s.db.GetFragment(rcp.PolicyRef.Shard, rcp.PolicyRef.Seq); fErr == nil && pf.BatchN >= 0 {
+		if ev, eErr := s.buildAuditFragmentEvidence(ctx, *rcp.PolicyRef, principal, false); eErr == nil {
+			bundle.PolicyFragment = &ev
+		}
+	}
+}
+
+func (s *Service) populateAuditRuleEvidence(ctx context.Context, bundle *AuditBundle, rcp *reasoning.Receipt, principal policy.Principal, allowUnanchored bool) error {
+	seenRules := make(map[reasoning.FragmentRef]bool)
+	var allRuleRefs []reasoning.FragmentRef
+	for _, rr := range rcp.RuleRefs {
+		if !seenRules[rr] {
+			seenRules[rr] = true
+			allRuleRefs = append(allRuleRefs, rr)
+		}
+	}
+	for i := range rcp.Derivations {
+		collectDerivationRuleRefs(&rcp.Derivations[i], seenRules, &allRuleRefs)
+	}
+	for _, rr := range allRuleRefs {
+		ev, err := s.buildAuditFragmentEvidence(ctx, rr, principal, allowUnanchored)
+		if err != nil {
+			return err
+		}
+		bundle.Rules[refKeyStr(rr)] = ev
+	}
+	return nil
 }
 
 // ExportAuditBundleWithOpts constructs a self-contained §16 AuditBundle with configurable unanchored-draft handling.
@@ -258,23 +321,7 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 		PolicyDAGProofs: make(map[string]*policy.PolicyDAGProof),
 		TruthNote:       reasoning.TruthNote,
 	}
-	if dag := s.PolicyDAG(); dag != nil {
-		bundle.PolicyDAGRoot = dag.RootHex()
-	}
-	if rec.ShardSeq > 0 {
-		if f, err := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); err == nil && f.BatchN >= 0 {
-			if pb, vr, _, pErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, principal, nil); pErr == nil && vr != nil && (vr.OK || vr.Reason == "Unsettled") {
-				bundle.ReceiptProof = pb
-			}
-		}
-	}
-	if rcp.PolicyRef != nil && rcp.PolicyRef.Shard != "" && rcp.PolicyRef.Seq > 0 {
-		if pf, fErr := s.db.GetFragment(rcp.PolicyRef.Shard, rcp.PolicyRef.Seq); fErr == nil && pf.BatchN >= 0 {
-			if ev, eErr := s.buildAuditFragmentEvidence(ctx, *rcp.PolicyRef, principal, false); eErr == nil {
-				bundle.PolicyFragment = &ev
-			}
-		}
-	}
+	s.attachAuditLawAndReceiptProofs(ctx, &bundle, rec, rcp, principal)
 	for _, ref := range rcp.FragmentRefs {
 		ev, err := s.buildAuditFragmentEvidence(ctx, ref, principal, opts.AllowUnanchored)
 		if err != nil {
@@ -293,23 +340,8 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 			bundle.PolicyDAGProofs[key] = dagProof
 		}
 	}
-	seenRules := make(map[reasoning.FragmentRef]bool)
-	var allRuleRefs []reasoning.FragmentRef
-	for _, rr := range rcp.RuleRefs {
-		if !seenRules[rr] {
-			seenRules[rr] = true
-			allRuleRefs = append(allRuleRefs, rr)
-		}
-	}
-	for i := range rcp.Derivations {
-		collectDerivationRuleRefs(&rcp.Derivations[i], seenRules, &allRuleRefs)
-	}
-	for _, rr := range allRuleRefs {
-		ev, err := s.buildAuditFragmentEvidence(ctx, rr, principal, opts.AllowUnanchored)
-		if err != nil {
-			return nil, err
-		}
-		bundle.Rules[refKeyStr(rr)] = ev
+	if err := s.populateAuditRuleEvidence(ctx, &bundle, rcp, principal, opts.AllowUnanchored); err != nil {
+		return nil, err
 	}
 	if strings.TrimSpace(opts.GenesisIssuerPub) != "" {
 		bundle.GenesisIssuerPub = strings.ToLower(strings.TrimSpace(opts.GenesisIssuerPub))

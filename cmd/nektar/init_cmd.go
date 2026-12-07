@@ -321,6 +321,36 @@ func cmdSwitchNetwork(args []string) error {
 	return nil
 }
 
+func maybeArmDefaultMarketPolicy(rt *runtimeBundle) string {
+	pols, err := rt.mem.DB().ListOperatorPolicies()
+	if err != nil {
+		return "already_armed"
+	}
+	for _, p := range pols {
+		if p.Active {
+			return "already_armed"
+		}
+	}
+	profName, role := "easy", "both"
+	if rt.mem.Chain().Mainnet() {
+		profName, role = "standard", "seller"
+	}
+	prof, ok := market.PolicyProfileDefaults(profName)
+	if !ok {
+		return "already_armed"
+	}
+	ai := prof.AIMatching
+	zc := prof.ZeroConfMax
+	if _, aErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), role, nil, &market.PolicyLimitsOverride{
+		MaxPerDeal:  prof.MaxPerDeal,
+		MaxPerDay:   prof.MaxPerDay,
+		ZeroConfMax: &zc,
+	}, "init-"+profName, &ai); aErr == nil {
+		return fmt.Sprintf("armed:%s:%s", profName, role)
+	}
+	return "already_armed"
+}
+
 func truncateStr(s string, max int) string {
 	if len(s) <= max {
 		return s

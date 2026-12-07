@@ -176,42 +176,9 @@ func cmdProve(args []string) error {
 		reqInput.Query = target
 	}
 
-	var bundle *memory.AuditBundle
-	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
-		rawOut, cErr := callLiveTool(info, "verify", map[string]any{
-			"action":          "prove",
-			"token":           reqInput.Token,
-			"query":           reqInput.Query,
-			"memory":          reqInput.Memory,
-			"seq":             reqInput.Seq,
-			"allowUnanchored": reqInput.AllowUnanchored,
-		})
-		if cErr != nil {
-			return cErr
-		}
-		enc, mErr := json.Marshal(rawOut)
-		if mErr != nil {
-			return mErr
-		}
-		var decoded memory.AuditBundle
-		if uErr := json.Unmarshal(enc, &decoded); uErr != nil {
-			return fmt.Errorf("prove: decode daemon AuditBundle: %w", uErr)
-		}
-		bundle = &decoded
-	} else {
-		dir := resolveMemoryDataDir(*dataDir, *netName)
-		ctx := context.Background()
-		rt, oErr := openRuntime(ctx, *netName, dir, DefaultLocalPort)
-		if oErr != nil {
-			return oErr
-		}
-		defer rt.closeFn()
-		attachOfflineCLIEmbedder(rt)
-		tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "memory")
-		bundle, err = tb.ExecProveBundle(ctx, reqInput)
-		if err != nil {
-			return err
-		}
+	bundle, err := resolveProveBundleCLI(*dataDir, *netName, reqInput)
+	if err != nil {
+		return err
 	}
 
 	encoded, err := json.MarshalIndent(bundle, "", "  ")

@@ -15,7 +15,7 @@ import (
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/transaction"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
@@ -205,10 +205,7 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 		)
 	}
 
-	sqlDB, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, nil, fmt.Errorf("wallet: open modernc sqlite: %w", err)
-	}
+	sqlDB := core.OpenPreparedSQLDB(&sqlite.Driver{}, dsn, nil)
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
@@ -235,15 +232,14 @@ func openPureGoSQLite(ctx context.Context, dbPath string, inMemory bool) (*sql.D
 			readerCacheKB,
 			mmapBytes,
 		)
-		if rdb, rErr := sql.Open("sqlite", roDSN); rErr == nil {
-			rdb.SetMaxOpenConns(4)
-			rdb.SetMaxIdleConns(2)
-			rdb.SetConnMaxIdleTime(2 * time.Minute)
-			if rdb.PingContext(ctx) == nil {
-				readDB = rdb
-			} else {
-				_ = rdb.Close()
-			}
+		rdb := core.OpenPreparedSQLDB(&sqlite.Driver{}, roDSN, nil)
+		rdb.SetMaxOpenConns(4)
+		rdb.SetMaxIdleConns(2)
+		rdb.SetConnMaxIdleTime(2 * time.Minute)
+		if rdb.PingContext(ctx) == nil {
+			readDB = rdb
+		} else {
+			_ = rdb.Close()
 		}
 	}
 	return sqlDB, readDB, nil

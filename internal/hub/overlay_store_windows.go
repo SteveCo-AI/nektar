@@ -22,7 +22,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/lightwebinc/bcommon/guard"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
@@ -151,10 +151,7 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 		return nil, err
 	}
 	dsn := "file:" + filepath.ToSlash(absIdx) + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=wal_autocheckpoint(4000)&_pragma=journal_size_limit(67108864)"
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
+	db := core.OpenPreparedSQLDB(&sqlite.Driver{}, dsn, nil)
 	db.SetMaxOpenConns(1)
 	schema := `
 CREATE TABLE IF NOT EXISTS outputs (

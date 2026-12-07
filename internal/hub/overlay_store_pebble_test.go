@@ -4,6 +4,7 @@ package hub
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -36,5 +37,39 @@ func TestOpenOverlayStoreWithEnv_PebbleV2(t *testing.T) {
 	}
 	if err := st.CheckpointTo(context.Background(), filepath.Join(dir, "ckpt"), false); err != nil {
 		t.Fatalf("CheckpointTo: %v", err)
+	}
+}
+
+func TestOpenOverlayStoreWithEnv_DefaultsToPebbleAndPreservesLegacySQLite(t *testing.T) {
+	freshDir := t.TempDir()
+	st, err := OpenOverlayStoreWithEnv(context.Background(), filepath.Join(freshDir, "overlay", "index.sqlite"), filepath.Join(freshDir, "overlay", "blobs"), nil)
+	if err != nil {
+		t.Fatalf("OpenOverlayStoreWithEnv(fresh default): %v", err)
+	}
+	_ = st.Close()
+	if _, sErr := os.Stat(filepath.Join(freshDir, "overlay", "pebble", "CURRENT")); sErr != nil {
+		t.Fatalf("expected fresh Unix overlay store to default to pebble://, missing CURRENT: %v", sErr)
+	}
+
+	legacyDir := t.TempDir()
+	sqliteIdx := filepath.Join(legacyDir, "overlay", "index.sqlite")
+	stSQL, err := OpenOverlayStoreWithEnv(context.Background(), sqliteIdx, filepath.Join(legacyDir, "overlay", "blobs"), func(k string) string {
+		if k == "OVERLAY_STORE_INDEX" {
+			return "sqlite://" + filepath.ToSlash(sqliteIdx)
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("OpenOverlayStoreWithEnv(seed sqlite): %v", err)
+	}
+	_ = stSQL.Close()
+
+	stReopen, err := OpenOverlayStoreWithEnv(context.Background(), sqliteIdx, filepath.Join(legacyDir, "overlay", "blobs"), nil)
+	if err != nil {
+		t.Fatalf("OpenOverlayStoreWithEnv(reopen legacy sqlite): %v", err)
+	}
+	_ = stReopen.Close()
+	if _, pErr := os.Stat(filepath.Join(legacyDir, "overlay", "pebble")); !os.IsNotExist(pErr) {
+		t.Fatalf("expected existing sqlite directory to stay on sqlite:// without creating pebble dir, err=%v", pErr)
 	}
 }

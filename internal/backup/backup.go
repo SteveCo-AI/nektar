@@ -576,8 +576,10 @@ func stageOptionalDataDirFiles(
 		"bstore",
 		"chirp",
 		"client-txs",
+		"hub_host/overlay/pebble",
 		"hub_host/overlay/blobs",
 		"hub_host/state",
+		"overlay/pebble",
 		"overlay/blobs",
 		"state",
 		"hub_modules",
@@ -635,7 +637,7 @@ func stageSubdirFiles(ctx context.Context, dataDir, tmpDir string, prefixes []st
 			return fmt.Errorf("backup: walk %s dir: %w", dirPrefix, wErr)
 		}
 		for _, relSlash := range relPaths {
-			if strings.HasSuffix(relSlash, "-wal") || strings.HasSuffix(relSlash, "-shm") || strings.HasSuffix(relSlash, "-journal") {
+			if strings.HasSuffix(relSlash, "-wal") || strings.HasSuffix(relSlash, "-shm") || strings.HasSuffix(relSlash, "-journal") || filepath.Base(relSlash) == "LOCK" {
 				continue
 			}
 			srcFile := filepath.Join(dataDir, filepath.FromSlash(relSlash))
@@ -1570,8 +1572,10 @@ func RestoreArchiveReaderForNetwork(ctx context.Context, wallet sdkwallet.Interf
 		if (strings.HasPrefix(rel, "bstore/") ||
 			strings.HasPrefix(rel, "chirp/") ||
 			strings.HasPrefix(rel, "client-txs/") ||
+			strings.HasPrefix(rel, "hub_host/overlay/pebble/") ||
 			strings.HasPrefix(rel, "hub_host/overlay/blobs/") ||
 			strings.HasPrefix(rel, "hub_host/state/") ||
+			strings.HasPrefix(rel, "overlay/pebble/") ||
 			strings.HasPrefix(rel, "overlay/blobs/") ||
 			strings.HasPrefix(rel, "state/") ||
 			strings.HasPrefix(rel, "hub_modules/")) &&

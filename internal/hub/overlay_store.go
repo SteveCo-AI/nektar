@@ -142,8 +142,50 @@ func toOverlayStoreURL(scheme, absPath string) string {
 	return scheme + "://" + slash
 }
 
-// OpenOverlayStore opens Lightweb's stock `overlay-engine/pkg/store.Store` with a SQLite outpoint index
-// at idxPath and atomic sharded fileblobs at blobsDir.
+func resolveUnixOverlayIndexURL(defaultIdxPath, envIdxURL string) (string, error) {
+	if envIdxURL != "" {
+		if dirPath, ok := strings.CutPrefix(envIdxURL, "pebble://"); ok {
+			if err := os.MkdirAll(filepath.FromSlash(dirPath), 0o700); err != nil {
+				return "", fmt.Errorf("hub overlay store: mkdir pebble index: %w", err)
+			}
+		} else if filePath, ok := strings.CutPrefix(envIdxURL, "sqlite://"); ok {
+			if err := os.MkdirAll(filepath.Dir(filepath.FromSlash(filePath)), 0o700); err != nil {
+				return "", fmt.Errorf("hub overlay store: mkdir sqlite index: %w", err)
+			}
+		}
+		return envIdxURL, nil
+	}
+	absIdx, err := filepath.Abs(defaultIdxPath)
+	if err != nil {
+		return "", fmt.Errorf("hub overlay store: abs index path: %w", err)
+	}
+	overlayDir := filepath.Dir(absIdx)
+	pebbleDir := filepath.Join(overlayDir, "pebble")
+	if pInfo, pErr := os.Stat(pebbleDir); pErr != nil || !pInfo.IsDir() {
+		if sInfo, sErr := os.Stat(absIdx); sErr == nil && !sInfo.IsDir() && sInfo.Size() > 0 {
+			return toOverlayStoreURL("sqlite", absIdx), nil
+		}
+	}
+	if err := os.MkdirAll(pebbleDir, 0o700); err != nil {
+		return "", fmt.Errorf("hub overlay store: mkdir pebble index: %w", err)
+	}
+	return toOverlayStoreURL("pebble", pebbleDir), nil
+}
+
+// defaultPebbleWALSync is the group-commit WAL fsync cadence for Linux/macOS Pebble v2 overlay stores.
+//
+// Crash-Recovery Semantics (`pebble://` with `WALSync = 100ms`):
+//  1. Immutable `<txid>.beef` payloads are written to `overlay/blobs` BEFORE Pebble index batches (`PrestageBlob`),
+//     so an index entry can never reference a missing blob after crash recovery.
+//  2. Under `SIGKILL` or sudden power loss, Pebble recovers atomically to the last synced WAL record, rolling back
+//     at most the trailing `<= 100ms` of index mutations with zero SSTable or MANIFEST corruption.
+//  3. Any `<= 100ms` admissions lost across a hard crash are idempotently re-replicated on startup via BRC-88 GASP +
+//     `module.Replayer` (`OVERLAY_GASP_PEERS`) or normal client retry.
+const defaultPebbleWALSync = 100 * time.Millisecond
+
+// OpenOverlayStore opens Lightweb's stock `overlay-engine/pkg/store.Store` (defaulting to pure-Go Pebble v2
+// with `WALSync = 100ms` on fresh Linux/macOS directories while preserving existing `index.sqlite` directories)
+// and atomic sharded fileblobs at blobsDir.
 func OpenOverlayStore(ctx context.Context, idxPath, blobsDir string) (*OverlayStore, error) {
 	return OpenOverlayStoreWithEnv(ctx, idxPath, blobsDir, nil)
 }
@@ -159,24 +201,9 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 		return strings.TrimSpace(getenv(k))
 	}
 
-	idxURL := get("OVERLAY_STORE_INDEX")
-	if idxURL == "" {
-		absIdx, err := filepath.Abs(defaultIdxPath)
-		if err != nil {
-			return nil, fmt.Errorf("hub overlay store: abs index path: %w", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(absIdx), 0o700); err != nil {
-			return nil, fmt.Errorf("hub overlay store: mkdir index: %w", err)
-		}
-		idxURL = toOverlayStoreURL("sqlite", absIdx)
-	} else if dirPath, ok := strings.CutPrefix(idxURL, "pebble://"); ok {
-		if err := os.MkdirAll(filepath.FromSlash(dirPath), 0o700); err != nil {
-			return nil, fmt.Errorf("hub overlay store: mkdir pebble index: %w", err)
-		}
-	} else if filePath, ok := strings.CutPrefix(idxURL, "sqlite://"); ok {
-		if err := os.MkdirAll(filepath.Dir(filepath.FromSlash(filePath)), 0o700); err != nil {
-			return nil, fmt.Errorf("hub overlay store: mkdir sqlite index: %w", err)
-		}
+	idxURL, err := resolveUnixOverlayIndexURL(defaultIdxPath, get("OVERLAY_STORE_INDEX"))
+	if err != nil {
+		return nil, err
 	}
 
 	blobsURL := get("OVERLAY_STORE_BLOBS")
@@ -198,6 +225,9 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 	storeCfg := oestore.Config{
 		IndexURL: idxURL,
 		BlobsURL: blobsURL,
+	}
+	if strings.HasPrefix(idxURL, "pebble://") {
+		storeCfg.WALSync = defaultPebbleWALSync
 	}
 	if raw := get("OVERLAY_STORE_WAL_SYNC_MS"); raw != "" {
 		if ms, err := strconv.Atoi(raw); err == nil && ms >= 0 {

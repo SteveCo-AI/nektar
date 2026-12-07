@@ -76,8 +76,10 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BackupNow: %v", err)
 	}
-	if res.Manifest.Files["hub_host/overlay/index.sqlite"].Size == 0 {
-		t.Fatalf("expected hub_host/overlay/index.sqlite in manifest, got %+v", res.Manifest.Files)
+	hasOverlayIdx := res.Manifest.Files["hub_host/overlay/index.sqlite"].Size > 0 ||
+		res.Manifest.Files["hub_host/overlay/pebble/CURRENT"].Size > 0
+	if !hasOverlayIdx {
+		t.Fatalf("expected hub_host/overlay index (sqlite or pebble) in manifest, got %+v", res.Manifest.Files)
 	}
 	if res.Manifest.Files["hub_host/topics.json"].Size == 0 {
 		t.Fatalf("expected hub_host/topics.json in manifest, got %+v", res.Manifest.Files)
@@ -96,8 +98,10 @@ func TestBackupRestoresHubOverlayStoreModulesAndWorkflowKey(t *testing.T) {
 		t.Fatalf("RestoreArchiveFile: %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "index.sqlite")); err != nil {
-		t.Fatalf("expected restored hub_host/overlay/index.sqlite: %v", err)
+	_, errSQL := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "index.sqlite"))
+	_, errPebble := os.Stat(filepath.Join(restoreDir, "hub_host", "overlay", "pebble", "CURRENT"))
+	if errSQL != nil && errPebble != nil {
+		t.Fatalf("expected restored hub_host/overlay index (sqlite=%v, pebble=%v)", errSQL, errPebble)
 	}
 	gotSG, err := os.ReadFile(filepath.Join(restoreDir, "spend-guard.json"))
 	if err != nil || !bytes.Equal(gotSG, sgBytes) {

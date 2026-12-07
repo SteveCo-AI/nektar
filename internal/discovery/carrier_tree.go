@@ -147,6 +147,8 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 			count = 8
 		case bal < 350 && count > 16:
 			count = 16
+		case bal < 5000 && count > bstack.MaxUnminedFundingTreeOutputs-1:
+			count = bstack.MaxUnminedFundingTreeOutputs - 1
 		}
 	}
 	if m.port.Network() != "memory" && count >= bstack.MaxUnminedFundingTreeOutputs {

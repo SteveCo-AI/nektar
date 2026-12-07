@@ -77,6 +77,9 @@ type Engine struct {
 	fanoutMax  uint64
 	rootKey    *ec.PrivateKey
 	fundKey    *ec.PrivateKey
+	idPub      *ec.PublicKey
+	idPubHex   string
+	fundPub    *ec.PublicKey
 	fundScript *script.Script
 	fundAddr   string
 	fastCrypto *fastCryptoState
@@ -131,11 +134,17 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Clone rootKey for the embedded sdkwallet.ProtoWallet so Engine.CloseContext zeroing
+	// e.rootKey can never data-race with in-flight BRC-104 / AuthFetch VerifyHMAC calls.
+	rawRoot := rootKey.Serialize()
+	protoKey, _ := ec.PrivateKeyFromBytes(rawRoot)
+	clear(rawRoot)
 	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
 		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: rootKey,
+		PrivateKey: protoKey,
 	})
 	if err != nil {
+		zeroECKey(protoKey)
 		zeroECKey(rootKey)
 		return nil, fmt.Errorf("wallet: init ProtoWallet: %w", err)
 	}
@@ -180,6 +189,10 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	cache := newTxLRU(cfg.TxCacheSize)
 	svc := newChainSync(cfg, cache)
 
+	idPub := rootKey.PubKey()
+	idPubHex := hex.EncodeToString(idPub.Compressed())
+	fundPub := fundKey.PubKey()
+
 	e := &Engine{
 		ProtoWallet: pw,
 		cfg:         cfg,
@@ -188,6 +201,9 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 		fanoutMax:   fanoutMax,
 		rootKey:     rootKey,
 		fundKey:     fundKey,
+		idPub:       idPub,
+		idPubHex:    idPubHex,
+		fundPub:     fundPub,
 		fundScript:  fundScript,
 		fundAddr:    fundAddr,
 		fastCrypto:  fastCrypto,
@@ -435,9 +451,9 @@ func (e *Engine) logf(format string, args ...any) {
 
 // Public accessors.
 func (e *Engine) Tracker() chaintracker.ChainTracker { return e.cfg.Tracker }
-func (e *Engine) IdentityKey() *ec.PublicKey         { return e.rootKey.PubKey() }
-func (e *Engine) IdentityPubHex() string             { return hex.EncodeToString(e.rootKey.PubKey().Compressed()) }
-func (e *Engine) FundPubKey() *ec.PublicKey          { return e.fundKey.PubKey() }
+func (e *Engine) IdentityKey() *ec.PublicKey         { return e.idPub }
+func (e *Engine) IdentityPubHex() string             { return e.idPubHex }
+func (e *Engine) FundPubKey() *ec.PublicKey          { return e.fundPub }
 func (e *Engine) FundAddress() string                { return e.fundAddr }
 func (e *Engine) FundScript() *script.Script         { return e.fundScript }
 func (e *Engine) Signer() *bwallet.Signer            { return e.signer }
@@ -450,6 +466,11 @@ func (e *Engine) FuelDenom() uint64                  { return e.fuelDenom }
 func (e *Engine) SignIdentityHash(digest []byte) ([]byte, error) {
 	if len(digest) != 32 {
 		return nil, errors.New("wallet: SignIdentityHash requires 32-byte digest")
+	}
+	e.keyMu.RLock()
+	defer e.keyMu.RUnlock()
+	if e.rootKey == nil || e.rootKey.D == nil || e.rootKey.D.Sign() == 0 {
+		return nil, errors.New("wallet: engine closed")
 	}
 	if e.fastCrypto != nil && e.fastCrypto.rootPriv != nil {
 		return core.FastSignWithPriv(e.fastCrypto.rootPriv, digest)
@@ -466,6 +487,11 @@ func (e *Engine) SignIdentityHash(digest []byte) ([]byte, error) {
 func (e *Engine) SignFundHash(digest []byte) ([]byte, error) {
 	if len(digest) != 32 {
 		return nil, errors.New("wallet: SignFundHash requires 32-byte digest")
+	}
+	e.keyMu.RLock()
+	defer e.keyMu.RUnlock()
+	if e.fundKey == nil || e.fundKey.D == nil || e.fundKey.D.Sign() == 0 {
+		return nil, errors.New("wallet: engine closed")
 	}
 	if e.fastCrypto != nil && e.fastCrypto.fundPriv != nil {
 		return core.FastSignWithPriv(e.fastCrypto.fundPriv, digest)

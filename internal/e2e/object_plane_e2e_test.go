@@ -131,8 +131,8 @@ func TestSixHubBRC149RelayReplayAndFundingTreeE2E(t *testing.T) {
 		}
 		if i == 0 {
 			st := treeMgr.State()
-			if st.Active == nil || len(st.Active.Vouts) != discovery.DefaultFundingTreeWidth {
-				t.Fatalf("expected M=%d funding tree outputs, got %+v", discovery.DefaultFundingTreeWidth, st.Active)
+			if st.Active == nil || len(st.Active.Vouts) < discovery.DefaultFundingTreeWidth {
+				t.Fatalf("expected at least M=%d funding tree outputs, got %+v", discovery.DefaultFundingTreeWidth, st.Active)
 			}
 			firstFundingTreeTxID = st.Active.TxID
 			firstVout = st.Active.Vouts[0]

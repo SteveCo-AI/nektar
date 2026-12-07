@@ -15,11 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/brc104"
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bbox/boxrec"
+	"github.com/lightwebinc/bstore/auth104"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -60,15 +62,23 @@ func gzipBytesIfSmaller(raw []byte) []byte {
 }
 
 func (b *Broker) signPurchaseRequest(req *PurchaseRequest) {
-	if req == nil || b.engine == nil || b.engine.signer == nil {
+	if req == nil {
 		return
 	}
 	if req.BuyerPub == "" {
 		req.BuyerPub = b.PubHex()
 	}
 	req.TS = time.Now().Unix()
-	if sig, err := bstack.SignArtifactWithSigner(b.engine.signer, req.Signable()); err == nil {
-		req.BuyerSig = sig
+	if b.engine != nil && b.engine.signer != nil {
+		if sig, err := bstack.SignArtifactWithSigner(b.engine.signer, req.Signable()); err == nil {
+			req.BuyerSig = sig
+			return
+		}
+	}
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().WalletInterface() != nil {
+		if sig, err := bstack.SignArtifactWithWallet(context.Background(), b.mem.Chain().WalletInterface(), req.Signable()); err == nil {
+			req.BuyerSig = sig
+		}
 	}
 }
 
@@ -645,18 +655,175 @@ type directPurchaseStatusError struct {
 
 func (e directPurchaseStatusError) Error() string { return e.msg }
 
+func (b *Broker) peerAuth104Server() *auth104.Server {
+	if b == nil || b.mem == nil || b.mem.Chain() == nil || b.mem.Chain().WalletInterface() == nil {
+		return nil
+	}
+	b.auth104Once.Do(func() {
+		ctx := b.runCtx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if srv, err := auth104.New(ctx, auth104.Config{
+			Wallet: b.mem.Chain().WalletInterface(),
+		}); err == nil {
+			b.auth104Srv = srv
+		}
+	})
+	return b.auth104Srv
+}
+
+// ServePurchaseHTTP serves POST /v1/market/purchase with optional/mutual BRC-104 authentication (`auth104.Server`).
+func (b *Broker) ServePurchaseHTTP(
+	w http.ResponseWriter,
+	r *http.Request,
+	fn func(ctx context.Context, req PurchaseRequest) (*PurchaseResponse, int, error),
+) {
+	if fn == nil {
+		fn = func(ctx context.Context, req PurchaseRequest) (*PurchaseResponse, int, error) {
+			resp, err := b.HandlePurchase(ctx, req)
+			if err != nil {
+				return nil, http.StatusBadRequest, err
+			}
+			status := http.StatusOK
+			if resp != nil && resp.Status == "awaiting_confirmation" {
+				status = http.StatusAccepted
+			}
+			return resp, status, nil
+		}
+	}
+	decodeAndExec := func(ctx context.Context, body []byte, callerHex string) (int, any) {
+		var req PurchaseRequest
+		if err := json.Unmarshal(body, &req); err != nil {
+			return http.StatusBadRequest, PurchaseResponse{OK: false, Error: err.Error()}
+		}
+		if callerHex != "" {
+			norm := strings.ToLower(strings.TrimSpace(callerHex))
+			if req.BuyerPub != "" && !strings.EqualFold(req.BuyerPub, norm) {
+				return http.StatusForbidden, PurchaseResponse{OK: false, OfferID: req.OfferID, Error: "buyerPub does not match BRC-104 authenticated caller"}
+			}
+			req.BuyerPub = norm
+			req.AuthenticatedBuyerPub = norm
+		}
+		resp, status, err := fn(ctx, req)
+		if err != nil {
+			if status == 0 {
+				status = http.StatusBadRequest
+			}
+			return status, PurchaseResponse{OK: false, OfferID: req.OfferID, Error: err.Error()}
+		}
+		if status == 0 {
+			status = http.StatusOK
+		}
+		return status, resp
+	}
+
+	if aSrv := b.peerAuth104Server(); aSrv != nil && r.Header.Get(brc104.HeaderRequestID) != "" {
+		aSrv.Serve(w, r, 4<<20, func(ctx context.Context, _ *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+			callerHex := ""
+			if who != nil {
+				callerHex = who.Hex
+			}
+			code, out := decodeAndExec(ctx, body, callerHex)
+			return auth104.JSON(code, out)
+		})
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+	if err != nil {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(PurchaseResponse{OK: false, Error: err.Error()})
+		return
+	}
+	code, out := decodeAndExec(r.Context(), body, "")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(out)
+}
+
+// MountDirectPurchaseRoutes mounts BRC-104 handshake (`POST /.well-known/auth`), `POST /v1/market/purchase`,
+// and `POST /v1/market/receipt-countersig` onto a standalone HTTP mux.
+func (b *Broker) MountDirectPurchaseRoutes(mux *http.ServeMux) {
+	if b == nil || mux == nil {
+		return
+	}
+	if aSrv := b.peerAuth104Server(); aSrv != nil {
+		mux.HandleFunc(auth104.HandshakePath, aSrv.Handshake)
+	}
+	mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
+		b.ServePurchaseHTTP(w, r, nil)
+	})
+	mux.HandleFunc("POST /v1/market/receipt-countersig", func(w http.ResponseWriter, r *http.Request) {
+		if aSrv := b.peerAuth104Server(); aSrv != nil && r.Header.Get(brc104.HeaderRequestID) != "" {
+			aSrv.Serve(w, r, 256<<10, func(ctx context.Context, _ *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+				var msg DealCountersigMessage
+				if err := json.Unmarshal(body, &msg); err != nil {
+					return auth104.JSON(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+				}
+				if who != nil && who.Hex != "" {
+					if msg.BuyerPub != "" && !strings.EqualFold(msg.BuyerPub, who.Hex) {
+						return auth104.JSON(http.StatusForbidden, map[string]any{"ok": false, "error": "buyerPub does not match BRC-104 caller"})
+					}
+					msg.BuyerPub = strings.ToLower(who.Hex)
+				}
+				if b.engine != nil {
+					if err := b.engine.HandleDealCountersig(ctx, msg); err != nil {
+						return auth104.JSON(http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+					}
+				}
+				return auth104.JSON(http.StatusOK, map[string]any{"ok": true})
+			})
+			return
+		}
+		var msg DealCountersigMessage
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&msg); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		if b.engine != nil {
+			if err := b.engine.HandleDealCountersig(r.Context(), msg); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	})
+}
+
 func (b *Broker) sendDirectPurchase(ctx context.Context, sellerURL string, req PurchaseRequest) (*PurchaseResponse, error) {
 	target := strings.TrimRight(sellerURL, "/") + "/v1/market/purchase"
 	if req.PaymentBEEFHex == "" && len(req.PaymentBEEFRaw) > 0 {
 		req.PaymentBEEFHex = hex.EncodeToString(req.PaymentBEEFRaw)
 	}
 	raw, _ := json.Marshal(req)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
-	if err != nil {
-		return nil, err
+	var (
+		resp *http.Response
+		err  error
+	)
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().WalletInterface() != nil {
+		resp, _, err = discovery.FetchWithBRC104And105Detailed(
+			ctx,
+			b.mem.Chain(),
+			b.httpClient,
+			nil,
+			nil,
+			"market_purchase",
+			http.MethodPost,
+			target,
+			map[string]string{"Content-Type": "application/json"},
+			raw,
+		)
+	} else {
+		httpReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, target, bytes.NewReader(raw))
+		if rErr != nil {
+			return nil, rErr
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		resp, err = b.httpClient.Do(httpReq)
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	resp, err := b.httpClient.Do(httpReq)
 	if err != nil {
 		return nil, err
 	}

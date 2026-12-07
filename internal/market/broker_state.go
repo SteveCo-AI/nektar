@@ -34,9 +34,11 @@ type BrokerConfig struct {
 	GraceTimeout   time.Duration // wait after first offer for competing quotes (default 200ms, or 500ms with AI matcher)
 	OnStateChange  func(event string, payload any)
 	HTTPClient     *http.Client
-	WorkflowClient *WorkflowClient    // active embedded go-workflows durable executor client (BuyerDeal, SellerDeal, Custody, Tx, AnchorCadence)
-	Matcher        Matcher            // optional Jev System One semantic matcher
-	Watchdog       *autonomy.Watchdog // optional clock-skew & spend anomaly safety watchdog
+	WorkflowClient    *WorkflowClient    // active embedded go-workflows durable executor client (BuyerDeal, SellerDeal, Custody, Tx, AnchorCadence)
+	Matcher           Matcher            // optional Jev System One semantic matcher
+	Watchdog          *autonomy.Watchdog // optional clock-skew & spend anomaly safety watchdog
+	EnableCreditTabs  bool               // explicitly enable bounded BRC-104/29 credit tabs & warm direct quotes (even on memory test net)
+	DisableCreditTabs bool               // explicitly disable bounded BRC-104/29 credit tabs & warm direct quotes
 }
 
 // WantRequest describes a buyer's live knowledge purchase request across active hubs.
@@ -97,8 +99,9 @@ type PurchaseRequest struct {
 	EscrowSellerPKH   string `json:"escrowSellerPkh,omitempty"`
 	EscrowRefundAfter uint64 `json:"escrowRefundAfter,omitempty"`
 	EscrowMaxFee      uint64 `json:"escrowMaxFee,omitempty"`
-	TS                int64  `json:"ts,omitempty"`
-	BuyerSig          string `json:"buyerSig,omitempty"`
+	TS                    int64  `json:"ts,omitempty"`
+	BuyerSig              string `json:"buyerSig,omitempty"`
+	AuthenticatedBuyerPub string `json:"-"` // populated exclusively by verified BRC-104 HTTP or BRC-169 bbox caller identity
 }
 
 // PurchaseRequestSignable is the canonical CBOR-signed payload proving buyer ownership on purchase & key re-reveal.
@@ -147,9 +150,10 @@ type PurchaseResponse struct {
 	ClaimTxBEEFHex string                 `json:"claimTxBeefHex,omitempty"`
 	CiphertextHex  string                 `json:"ciphertextHex,omitempty"`
 	ChirpURL       string                 `json:"chirpUrl,omitempty"`
-	ProofBundle    *contracts.ProofBundle `json:"proofBundle,omitempty"`
-	DealReceipt    *DealReceipt           `json:"dealReceipt,omitempty"`
-	Error          string                 `json:"error,omitempty"`
+	ProofBundle      *contracts.ProofBundle `json:"proofBundle,omitempty"`
+	DealReceipt      *DealReceipt           `json:"dealReceipt,omitempty"`
+	TabRemainingSats *uint64                `json:"tabRemainingSats,omitempty"`
+	Error            string                 `json:"error,omitempty"`
 }
 
 type pendingConfirmEntry struct {

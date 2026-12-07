@@ -64,6 +64,19 @@ func (a *App) handleMarketPurchase(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, market.PurchaseResponse{OK: false, Error: err.Error()})
 		return
 	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		callerPub := strings.ToLower(strings.TrimSpace(who.Hex))
+		if req.BuyerPub != "" && !strings.EqualFold(req.BuyerPub, callerPub) {
+			writeJSON(w, http.StatusForbidden, market.PurchaseResponse{
+				OK:      false,
+				OfferID: req.OfferID,
+				Error:   "buyerPub does not match BRC-104 authenticated caller",
+			})
+			return
+		}
+		req.BuyerPub = callerPub
+		req.AuthenticatedBuyerPub = callerPub
+	}
 	resp, err := a.broker.HandlePurchase(r.Context(), req)
 	if err != nil {
 		code := http.StatusBadRequest
@@ -93,6 +106,14 @@ func (a *App) handleMarketReceiptCountersig(w http.ResponseWriter, r *http.Reque
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&msg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
+	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		callerPub := strings.ToLower(strings.TrimSpace(who.Hex))
+		if msg.BuyerPub != "" && !strings.EqualFold(msg.BuyerPub, callerPub) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "buyerPub does not match BRC-104 authenticated caller"})
+			return
+		}
+		msg.BuyerPub = callerPub
 	}
 	if err := a.mkt.HandleDealCountersig(r.Context(), msg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})

@@ -14,6 +14,10 @@ import (
 	"testing"
 	"time"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/lightwebinc/bstore/auth104"
+
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -54,14 +58,59 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 	var phase atomic.Int32
 	phase.Store(1) // 1 = emit seq 1..2, 2 = emit seq 3 + supersede seq 1, 3 = HTTP 410 dead feed
 
-	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		subID := r.Header.Get(nmu.HeaderSubID)
-		pub := r.Header.Get(nmu.HeaderPub)
-		sig := r.Header.Get(nmu.HeaderSig)
-		nonce := r.Header.Get(nmu.HeaderNonce)
-		ts, _ := strconv.ParseInt(r.Header.Get(nmu.HeaderTS), 10, 64)
-		if err := nmu.VerifyFeedAuth(pub, sig, "market-ops", subID, ts, time.Now().Unix(), nonce, strings.ToLower(r.Host)); err != nil {
-			http.Error(w, err.Error(), http.StatusUnauthorized)
+	sellerPriv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sellerWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: sellerPriv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sellerAuth, err := auth104.New(t.Context(), auth104.Config{Wallet: sellerWallet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ticketMu sync.Mutex
+	validTickets := make(map[string]bool)
+	var ticketSeq atomic.Int64
+
+	sseMux := http.NewServeMux()
+	sseMux.HandleFunc(auth104.HandshakePath, sellerAuth.Handshake)
+	sseMux.HandleFunc("POST /v1/market/feeds/market-ops/ticket", func(w http.ResponseWriter, r *http.Request) {
+		sellerAuth.Serve(w, r, 4<<10, func(_ context.Context, _ *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+			if who == nil || who.Hex == "" {
+				return auth104.Error(http.StatusUnauthorized, "ERR_AUTH_REQUIRED", "BRC-104 auth required")
+			}
+			if phase.Load() == 3 {
+				return auth104.Error(http.StatusGone, "ERR_GONE", "gone")
+			}
+			var in struct {
+				SubID string `json:"subId"`
+			}
+			if json.Unmarshal(body, &in) != nil || strings.TrimSpace(in.SubID) == "" {
+				return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "subId required")
+			}
+			tkt := fmt.Sprintf("tkt-%d", ticketSeq.Add(1))
+			ticketMu.Lock()
+			validTickets[tkt] = true
+			ticketMu.Unlock()
+			return auth104.JSON(http.StatusOK, map[string]any{"ok": true, "ticket": tkt})
+		})
+	})
+	sseMux.HandleFunc("GET /v1/market/feeds/market-ops", func(w http.ResponseWriter, r *http.Request) {
+		authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+		tkt, hasBearer := strings.CutPrefix(authHdr, "Bearer ")
+		ticketMu.Lock()
+		okTkt := hasBearer && validTickets[tkt]
+		if okTkt {
+			delete(validTickets, tkt)
+		}
+		ticketMu.Unlock()
+		if !okTkt {
+			http.Error(w, "invalid or replayed BRC-104 stream ticket", http.StatusUnauthorized)
 			return
 		}
 		since, _ := strconv.ParseInt(r.URL.Query().Get("sinceSeq"), 10, 64)
@@ -115,7 +164,8 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 			}
 			<-r.Context().Done()
 		}
-	}))
+	})
+	sseSrv := httptest.NewServer(sseMux)
 	defer sseSrv.Close()
 
 	// Boot #1: register active buyer subscription, stream seq 1 & 2, then shut down (simulating reboot).

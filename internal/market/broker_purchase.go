@@ -116,17 +116,19 @@ func (b *Broker) loadValidatedPendingSale(ctx context.Context, req PurchaseReque
 	if !ok {
 		return nil, fmt.Errorf("market: unknown or expired offerId %q", req.OfferID)
 	}
-	if sale.BuyerPub != "" && (strings.TrimSpace(req.BuyerPub) == "" || sale.BuyerPub != req.BuyerPub) {
+	if sale.BuyerPub != "" && (strings.TrimSpace(req.BuyerPub) == "" || !strings.EqualFold(sale.BuyerPub, req.BuyerPub)) {
 		return nil, errors.New("market: buyerPub does not match offer recipient")
 	}
-	if strings.TrimSpace(req.BuyerPub) == "" || strings.TrimSpace(req.BuyerSig) == "" {
-		return nil, errors.New("market: signed buyer purchase request (buyerPub + buyerSig) is required")
-	}
-	if req.TS < nowUnix-7200 || req.TS > nowUnix+300 {
-		return nil, errors.New("market: expired or missing purchase request timestamp")
-	}
-	if err := bstack.VerifyArtifact(req.BuyerPub, req.BuyerSig, req.Signable()); err != nil {
-		return nil, fmt.Errorf("market: invalid buyer purchase signature: %w", err)
+	if req.AuthenticatedBuyerPub == "" || !strings.EqualFold(req.AuthenticatedBuyerPub, req.BuyerPub) {
+		if strings.TrimSpace(req.BuyerPub) == "" || strings.TrimSpace(req.BuyerSig) == "" {
+			return nil, errors.New("market: BRC-104 authentication or signed buyer purchase request (buyerPub + buyerSig) is required")
+		}
+		if req.TS < nowUnix-7200 || req.TS > nowUnix+300 {
+			return nil, errors.New("market: expired or missing purchase request timestamp")
+		}
+		if err := bstack.VerifyArtifact(req.BuyerPub, req.BuyerSig, req.Signable()); err != nil {
+			return nil, fmt.Errorf("market: invalid buyer purchase signature: %w", err)
+		}
 	}
 	return sale, nil
 }

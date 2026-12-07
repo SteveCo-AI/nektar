@@ -358,6 +358,28 @@ func (d *DB) BuyerPeerAvailableTabSats(net, sellerPub string, nowUnix int64) uin
 	return uint64(sum)
 }
 
+// TotalBuyerRemainingTabSats returns total remaining prepaid satoshis across all active buyer tabs
+// on net so tab sizing never exceeds remaining Policy.MaxPerDay budget.
+func (d *DB) TotalBuyerRemainingTabSats(net string, nowUnix int64) uint64 {
+	if d == nil || d.CheckOpen() != nil {
+		return 0
+	}
+	rdb, release := d.rdb()
+	defer release()
+	var sum int64
+	_ = rdb.QueryRowContext(context.Background(),
+		`SELECT COALESCE(SUM(remaining_sats), 0)
+		 FROM credit_tabs
+		 WHERE role = 'buyer' AND net = ? AND status = 'active' AND expires_at > ?`,
+		strings.ToLower(strings.TrimSpace(net)),
+		nowUnix,
+	).Scan(&sum)
+	if sum <= 0 {
+		return 0
+	}
+	return uint64(sum)
+}
+
 // ReserveSellerCreditTabDeduction atomically enforces idempotency + non-negative balance reservation
 // on Seller for one incoming (tab_id, call_nonce) draw. Concurrent parallel requests against the same
 // tab serialize under d.mu + SQLite transaction and can NEVER overdraw remaining_sats.

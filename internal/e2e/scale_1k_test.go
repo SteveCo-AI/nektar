@@ -124,20 +124,7 @@ func openScaleAgentNode(
 	if withPublicHTTP {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(mem.Objects(), nil))
-		mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
-			var req market.PurchaseRequest
-			if dErr := json.NewDecoder(r.Body).Decode(&req); dErr != nil {
-				http.Error(w, dErr.Error(), http.StatusBadRequest)
-				return
-			}
-			resp, hErr := broker.HandlePurchase(r.Context(), req)
-			if hErr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(market.PurchaseResponse{OK: false, Error: hErr.Error()})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		})
+		broker.MountDirectPurchaseRoutes(mux)
 		ts := httptest.NewServer(mux)
 		tb.Cleanup(ts.Close)
 		broker.SetPublicURL(ts.URL)

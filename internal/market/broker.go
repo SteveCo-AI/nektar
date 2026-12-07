@@ -17,6 +17,7 @@ import (
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/engineask"
+	"github.com/lightwebinc/bstore/auth104"
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -102,10 +103,13 @@ type Broker struct {
 	repWakeCh       chan struct{}
 	boxCandCache    *lru.Cache[string, cachedBoxCandidates]
 	attestSyncCache *lru.Cache[string, int64]
+	warmSellers     *lru.Cache[string, []warmSellerEntry]
+	tabUnsupported  *lru.Cache[string, int64]
 
 	startMu         sync.Mutex
 	skillPayMu      sync.Mutex
 	purchaseStripes [64]sync.Mutex
+	tabOpenStripes  [32]sync.Mutex
 	started         bool
 	stopping   bool
 	runCtx     context.Context
@@ -122,6 +126,8 @@ type Broker struct {
 	offerVerifyTransportDrops atomic.Int64
 	telMu                     sync.RWMutex
 	tel                       *telemetry.Collector
+	auth104Once               sync.Once
+	auth104Srv                *auth104.Server
 }
 
 // Telemetry returns the Broker's Prometheus/OpenMetrics collector (never nil once NewBroker runs).
@@ -214,6 +220,8 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 	}
 	boxCache, _ := lru.New[string, cachedBoxCandidates](256)
 	attCache, _ := lru.New[string, int64](1024)
+	warmCache, _ := lru.New[string, []warmSellerEntry](256)
+	tabUnsupCache, _ := lru.New[string, int64](256)
 	b := &Broker{
 		mem:                   mem,
 		engine:                engine,
@@ -252,6 +260,8 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		repWakeCh:             make(chan struct{}, 1),
 		boxCandCache:          boxCache,
 		attestSyncCache:       attCache,
+		warmSellers:           warmCache,
+		tabUnsupported:        tabUnsupCache,
 		sseConnCh:             make(chan struct{}, 1),
 		lookupWakeCh:          make(chan struct{}, 1),
 		bboxWakeCh:            make(chan struct{}, 1),

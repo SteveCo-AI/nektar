@@ -1,7 +1,6 @@
 package market
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/sandbox"
 	"github.com/kryptokrates/nektar/internal/store"
@@ -48,15 +48,22 @@ func (e *Engine) DeliverBuyerCountersig(ctx context.Context, dr DealReceipt, sel
 	}
 
 	br := e.getBroker()
-	if ep := strings.TrimRight(strings.TrimSpace(sellerEndpoint), "/"); ep != "" && br != nil && br.httpClient != nil {
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, ep+"/v1/market/receipt-countersig", bytes.NewReader(body))
-		if rErr == nil {
-			req.Header.Set("Content-Type", "application/json")
-			if resp, hErr := br.httpClient.Do(req); hErr == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-					return
-				}
+	if ep := strings.TrimRight(strings.TrimSpace(sellerEndpoint), "/"); ep != "" && br != nil && br.httpClient != nil && e.mem != nil && e.mem.Chain() != nil && e.mem.Chain().WalletInterface() != nil {
+		if resp, _, hErr := discovery.FetchWithBRC104And105Detailed(
+			ctx,
+			e.mem.Chain(),
+			br.httpClient,
+			nil,
+			nil,
+			"receipt_countersig",
+			http.MethodPost,
+			ep+"/v1/market/receipt-countersig",
+			map[string]string{"Content-Type": "application/json"},
+			body,
+		); hErr == nil && resp != nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				return
 			}
 		}
 	}

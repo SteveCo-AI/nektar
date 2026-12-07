@@ -3,18 +3,18 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/market"
@@ -175,18 +175,29 @@ func TestNMUShardSubscriptionReplayWindowAndGradeSSupersessionPush(t *testing.T)
 	defer ts.Close()
 
 	buyerPriv, _ := ec.NewPrivateKey()
-	buyerPub := hex.EncodeToString(buyerPriv.PubKey().Compressed())
+	buyerWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: buyerPriv,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buyerAF := authhttp.New(buyerWallet, authhttp.WithHttpClient(ts.Client()), authhttp.WithoutLogging())
 
-	subReqBody, _ := json.Marshal(map[string]any{"shard": "market-ops", "buyerPub": buyerPub})
+	subReqBody, _ := json.Marshal(map[string]any{"shard": "market-ops"})
 	payHdr, _ := json.Marshal(BRC105PaymentHeader{
 		TxID:       "2222222222222222222222222222222222222222222222222222222222222222",
 		AmountSats: 200,
 		Inputs:     []string{"subprev:0"},
 	})
-	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/market/subscriptions", bytes.NewReader(subReqBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-BSV-Payment", string(payHdr))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := buyerAF.Fetch(context.Background(), ts.URL+"/v1/market/subscriptions", &authhttp.SimplifiedFetchRequestOptions{
+		Method: http.MethodPost,
+		Headers: map[string]string{
+			"Content-Type":  "application/json",
+			"X-BSV-Payment": string(payHdr),
+		},
+		Body: subReqBody,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,53 +206,57 @@ func TestNMUShardSubscriptionReplayWindowAndGradeSSupersessionPush(t *testing.T)
 		t.Fatalf("expected 200 OK on subscribe, got %d", resp.StatusCode)
 	}
 	var subOut struct {
-		OK          bool                `json:"ok"`
-		SubID       string              `json:"subId"`
-		FeedURL     string              `json:"feedUrl"`
-		ExpiresAt   int64               `json:"expiresAt"`
-		DealReceipt *market.DealReceipt `json:"dealReceipt"`
+		OK           bool                `json:"ok"`
+		SubID        string              `json:"subId"`
+		FeedURL      string              `json:"feedUrl"`
+		ExpiresAt    int64               `json:"expiresAt"`
+		StreamTicket string              `json:"streamTicket"`
+		DealReceipt  *market.DealReceipt `json:"dealReceipt"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&subOut); err != nil {
 		t.Fatal(err)
 	}
-	if !subOut.OK || subOut.SubID == "" || subOut.DealReceipt == nil {
+	if !subOut.OK || subOut.SubID == "" || subOut.StreamTicket == "" || subOut.DealReceipt == nil {
 		t.Fatalf("unexpected subscribe response: %+v", subOut)
 	}
 
-	// 1. Captured-header replay outside +/-60s MUST fail with 401 Unauthorized!
-	staleTS := time.Now().Unix() - 120
-	staleReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/market/feeds/market-ops", nil)
-	staleNonce := "nonce-stale-0001"
-	pubH, sigH, err := nmu.SignFeedAuth(buyerPriv, "market-ops", subOut.SubID, staleTS, staleNonce, staleReq.Host)
+	// 1. Unauthenticated or wrong-identity BRC-104 caller requesting a stream ticket MUST fail closed!
+	unauthReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/market/feeds/market-ops", nil)
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleReq.Header.Set(nmu.HeaderSubID, subOut.SubID)
-	staleReq.Header.Set(nmu.HeaderPub, pubH)
-	staleReq.Header.Set(nmu.HeaderSig, sigH)
-	staleReq.Header.Set(nmu.HeaderTS, strconv.FormatInt(staleTS, 10))
-	staleReq.Header.Set(nmu.HeaderNonce, staleNonce)
-	staleResp, err := http.DefaultClient.Do(staleReq)
-	if err != nil {
-		t.Fatal(err)
-	}
-	staleResp.Body.Close()
-	if staleResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 Unauthorized for stale >60s header, got %d", staleResp.StatusCode)
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized without BRC-104 stream ticket, got %d", unauthResp.StatusCode)
 	}
 
-	// 2. Live authenticated SSE stream receives replayed fragment_distilled AND real-time Grade S fragment_superseded!
+	otherPriv, _ := ec.NewPrivateKey()
+	otherWallet, _ := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: otherPriv,
+	})
+	otherAF := authhttp.New(otherWallet, authhttp.WithHttpClient(ts.Client()), authhttp.WithoutLogging())
+	tktBody, _ := json.Marshal(map[string]string{"subId": subOut.SubID})
+	wrongOwnerResp, err := otherAF.Fetch(context.Background(), ts.URL+"/v1/market/feeds/market-ops/ticket", &authhttp.SimplifiedFetchRequestOptions{
+		Method:  http.MethodPost,
+		Headers: map[string]string{"Content-Type": "application/json"},
+		Body:    tktBody,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongOwnerResp.Body.Close()
+	if wrongOwnerResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for wrong BRC-104 caller on /ticket, got %d", wrongOwnerResp.StatusCode)
+	}
+
+	// 2. Live authenticated SSE stream using BRC-104 stream ticket receives replayed fragment_distilled AND real-time Grade S fragment_superseded,
+	// and single-use ticket replay MUST fail with 401 Unauthorized!
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	nowTS := time.Now().Unix()
 	sseReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/market/feeds/market-ops", nil)
-	liveNonce := "nonce-live-0001"
-	pubH2, sigH2, _ := nmu.SignFeedAuth(buyerPriv, "market-ops", subOut.SubID, nowTS, liveNonce, sseReq.Host)
-	sseReq.Header.Set(nmu.HeaderSubID, subOut.SubID)
-	sseReq.Header.Set(nmu.HeaderPub, pubH2)
-	sseReq.Header.Set(nmu.HeaderSig, sigH2)
-	sseReq.Header.Set(nmu.HeaderTS, strconv.FormatInt(nowTS, 10))
-	sseReq.Header.Set(nmu.HeaderNonce, liveNonce)
+	sseReq.Header.Set("Authorization", "Bearer "+subOut.StreamTicket)
 	sseResp, err := http.DefaultClient.Do(sseReq)
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +264,17 @@ func TestNMUShardSubscriptionReplayWindowAndGradeSSupersessionPush(t *testing.T)
 	defer sseResp.Body.Close()
 	if sseResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK SSE stream, got %d", sseResp.StatusCode)
+	}
+
+	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/market/feeds/market-ops", nil)
+	replayReq.Header.Set("Authorization", "Bearer "+subOut.StreamTicket)
+	replayResp, err := http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayResp.Body.Close()
+	if replayResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized on replayed single-use stream ticket, got %d", replayResp.StatusCode)
 	}
 
 	var mu sync.Mutex

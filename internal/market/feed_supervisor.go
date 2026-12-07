@@ -1,10 +1,7 @@
 package market
 
 import (
-	"bytes"
 	"context"
-	crand "crypto/rand"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -314,7 +311,10 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 		}
 	}
 
-	buyerPub := s.engine.SalePubHex()
+	buyerPub := s.mem.Chain().IdentityPubHex()
+	if buyerPub == "" {
+		buyerPub = s.engine.SalePubHex()
+	}
 	payload, err := json.Marshal(map[string]any{
 		"shard":    shard,
 		"buyerPub": buyerPub,
@@ -326,27 +326,45 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 	hc := core.SafeHTTPClientForNetwork(s.mem.Chain().Network(), 15*time.Second)
 	subEndpoint := baseURL + "/v1/market/subscriptions"
 
-	doPost := func(payHdr string) (*http.Response, error) {
-		httpReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, subEndpoint, bytes.NewReader(payload))
-		if rErr != nil {
-			return nil, rErr
+	payeeCheck := func(payeePubHex string, sats uint64) error {
+		if err := verifyBRC105ChallengeIdentity(req.SellerPub, "", payeePubHex); err != nil {
+			return err
 		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		if payHdr != "" {
-			httpReq.Header.Set("X-BSV-Payment", payHdr)
+		if req.MaxSats > 0 && sats > req.MaxSats {
+			return fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", sats, req.MaxSats)
 		}
-		return hc.Do(httpReq)
+		if s.engine.Policy() != nil {
+			if err := s.engine.Policy().CanSpendForDomains(payeePubHex, req.Domains, sats); err != nil { //nolint:contextcheck // external non-ctx dependency
+				return err
+			}
+		}
+		return nil
+	}
+	approver := func(_ string, sats uint64) error {
+		if req.MaxSats > 0 && sats > req.MaxSats {
+			return fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", sats, req.MaxSats)
+		}
+		return nil
 	}
 
-	resp, err := doPost("")
+	resp, payMeta, err := discovery.FetchWithBRC104And105PayeeCheck(
+		ctx,
+		s.mem.Chain(),
+		hc,
+		approver,
+		payeeCheck,
+		nil,
+		"market_subscription:"+shard,
+		http.MethodPost,
+		subEndpoint,
+		map[string]string{"Content-Type": "application/json"},
+		payload,
+	)
 	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode == http.StatusPaymentRequired {
-		resp, err = s.paySubscribeBRC105(ctx, resp, req, shard, doPost)
-		if err != nil {
-			return nil, err
+		if payMeta.PaidSats > 0 {
+			s.recordWatchdogSpend(err)
 		}
+		return nil, err
 	}
 	defer resp.Body.Close()
 	bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
@@ -397,52 +415,17 @@ func (s *SubscriptionSupervisor) SubscribePeer(ctx context.Context, req Subscrib
 }
 
 type subscribeHTTPResponse struct {
-	OK          bool         `json:"ok"`
-	SubID       string       `json:"subId"`
-	Shard       string       `json:"shard"`
-	FeedURL     string       `json:"feedUrl"`
-	StartedAt   int64        `json:"startedAt"`
-	ExpiresAt   int64        `json:"expiresAt"`
-	UsageRights string       `json:"usageRights"`
-	PaidSats    uint64       `json:"paidSats"`
-	PaymentTxID string       `json:"paymentTxid"`
-	DealReceipt *DealReceipt `json:"dealReceipt"`
-}
-
-func (s *SubscriptionSupervisor) paySubscribeBRC105(
-	ctx context.Context,
-	resp *http.Response,
-	req SubscribePeerRequest,
-	shard string,
-	doPost func(string) (*http.Response, error),
-) (*http.Response, error) {
-	ch, parseErr := parseBRC105Challenge(resp)
-	_ = resp.Body.Close()
-	if parseErr != nil {
-		return nil, parseErr
-	}
-	if err := verifyBRC105ChallengeIdentity(req.SellerPub, ch.SellerPub, ch.PayeePub); err != nil {
-		return nil, err
-	}
-	if req.MaxSats > 0 && ch.AmountSats > req.MaxSats {
-		return nil, fmt.Errorf("market: subscription price %d sats exceeds cap %d sats", ch.AmountSats, req.MaxSats)
-	}
-	if s.engine.Policy() != nil {
-		if err := s.engine.Policy().CanSpendForDomains(ch.PayeePub, req.Domains, ch.AmountSats); err != nil { //nolint:contextcheck // external non-ctx dependency
-			return nil, err
-		}
-	}
-	payHdr, _, payErr := discovery.BuildStandaloneHubPayment(ctx, s.mem.Chain(), ch.PayeePub, ch.DerivPrefix, "market_subscription:"+shard, ch.AmountSats)
-	if payErr != nil {
-		s.recordWatchdogSpend(payErr)
-		return nil, payErr
-	}
-	paidResp, err := doPost(payHdr)
-	if err != nil {
-		s.recordWatchdogSpend(err)
-		return nil, err
-	}
-	return paidResp, nil
+	OK           bool         `json:"ok"`
+	SubID        string       `json:"subId"`
+	Shard        string       `json:"shard"`
+	FeedURL      string       `json:"feedUrl"`
+	StreamTicket string       `json:"streamTicket"`
+	StartedAt    int64        `json:"startedAt"`
+	ExpiresAt    int64        `json:"expiresAt"`
+	UsageRights  string       `json:"usageRights"`
+	PaidSats     uint64       `json:"paidSats"`
+	PaymentTxID  string       `json:"paymentTxid"`
+	DealReceipt  *DealReceipt `json:"dealReceipt"`
 }
 
 func decodeSubscribeResponse(bodyBytes []byte) (subscribeHTTPResponse, error) {
@@ -729,57 +712,4 @@ func (w *gradeSFeedWorker) handleSupersededFeedEvent(ctx context.Context, db *st
 		w.parent.cfg.OnUpdate("subscription_superseded", sub.SubID)
 	}
 	return true
-}
-
-type brc105Challenge struct {
-	AmountSats  uint64
-	PayeePub    string
-	DerivPrefix string
-	SellerPub   string
-}
-
-func parseBRC105Challenge(resp *http.Response) (brc105Challenge, error) {
-	if resp == nil {
-		return brc105Challenge{}, errors.New("market: nil 402 response")
-	}
-	var body struct {
-		AmountSats       uint64 `json:"amountSats"`
-		IdentityKey      string `json:"identityKey"`
-		DerivationPrefix string `json:"derivationPrefix"`
-		SellerPub        string `json:"sellerPub"`
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	_ = json.Unmarshal(raw, &body)
-
-	amountSats := body.AmountSats
-	if h := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Satoshis-Required")); h != "" {
-		if v, pErr := strconv.ParseUint(h, 10, 64); pErr == nil && v > 0 {
-			amountSats = v
-		}
-	}
-	payeePub := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Identity"))
-	if payeePub == "" {
-		payeePub = strings.TrimSpace(body.IdentityKey)
-	}
-	derivPrefix := strings.TrimSpace(resp.Header.Get("X-BSV-Payment-Derivation-Prefix"))
-	if derivPrefix == "" {
-		derivPrefix = strings.TrimSpace(body.DerivationPrefix)
-	}
-	if derivPrefix == "" {
-		var rnd [16]byte
-		if _, rErr := crand.Read(rnd[:]); rErr != nil {
-			return brc105Challenge{}, fmt.Errorf("market: generate derivation prefix: %w", rErr)
-		}
-		derivPrefix = base64.StdEncoding.EncodeToString(rnd[:])
-	}
-	sellerPub := strings.ToLower(strings.TrimSpace(body.SellerPub))
-	if amountSats == 0 || payeePub == "" {
-		return brc105Challenge{}, fmt.Errorf("market: incomplete BRC-105 402 challenge (sats=%d payee=%v)", amountSats, payeePub != "")
-	}
-	return brc105Challenge{
-		AmountSats:  amountSats,
-		PayeePub:    strings.ToLower(payeePub),
-		DerivPrefix: derivPrefix,
-		SellerPub:   sellerPub,
-	}, nil
 }

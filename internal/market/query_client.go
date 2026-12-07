@@ -1,7 +1,6 @@
 package market
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -181,39 +180,61 @@ func (b *Broker) executePeerQuery402Once(
 ) (*PeerQueryResult, error) {
 	wd := b.Watchdog()
 	pol := b.engine.Policy()
-	doPost := func(payHdr string) (*http.Response, error) {
-		httpReq, rErr := http.NewRequestWithContext(qCtx, http.MethodPost, endpoint, bytes.NewReader(bodyPayload))
-		if rErr != nil {
-			return nil, rErr
+	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
+
+	payeeCheck := func(payeePubHex string, sats uint64) error {
+		if err := verifyBRC105ChallengeIdentity(sellerPub, "", payeePubHex); err != nil {
+			return err
 		}
-		httpReq.Header.Set("Content-Type", "application/json")
-		if payHdr != "" {
-			httpReq.Header.Set("X-BSV-Payment", payHdr)
+		targetSeller := sellerPub
+		if targetSeller == "" {
+			targetSeller = strings.ToLower(strings.TrimSpace(payeePubHex))
 		}
-		return hc.Do(httpReq)
+		if req.MaxSats > 0 && sats > req.MaxSats {
+			return fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", sats, req.MaxSats)
+		}
+		if pol != nil {
+			if err := pol.CanSpendForDomains(targetSeller, req.Domains, sats); err != nil { //nolint:contextcheck // external non-ctx dependency
+				return err
+			}
+		}
+		return nil
+	}
+	approver := func(_ string, sats uint64) error {
+		if req.MaxSats > 0 && sats > req.MaxSats {
+			return fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", sats, req.MaxSats)
+		}
+		return nil
 	}
 
-	resp, err := doPost("")
+	resp, payMeta, err := discovery.FetchWithBRC104And105PayeeCheck(
+		qCtx,
+		b.mem.Chain(),
+		hc,
+		approver,
+		payeeCheck,
+		nil,
+		"market_query:"+shard,
+		http.MethodPost,
+		endpoint,
+		map[string]string{"Content-Type": "application/json"},
+		bodyPayload,
+	)
 	if err != nil {
+		if wd != nil && payMeta.PaidSats > 0 {
+			wd.RecordSpendOutcome(err)
+		}
 		return nil, err
 	}
-	var expectedTxID string
-	var paidSats uint64
-	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
-	var statusCode int
-	var rawBody []byte
+	defer resp.Body.Close()
 
-	if resp.StatusCode == http.StatusPaymentRequired {
-		paid, payErr := b.payPeerQuery402Challenge(qCtx, resp, shard, sellerPub, req, doPost)
-		if payErr != nil {
-			return nil, payErr
-		}
-		statusCode, rawBody, sellerPub, expectedTxID, paidSats = paid.statusCode, paid.rawBody, paid.sellerPub, paid.expectedTxID, paid.paidSats
-	} else {
-		statusCode = resp.StatusCode
-		rawBody, _ = io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-		_ = resp.Body.Close()
+	if sellerPub == "" && payMeta.ServerIdentity != "" {
+		sellerPub = strings.ToLower(strings.TrimSpace(payMeta.ServerIdentity))
 	}
+	expectedTxID := strings.ToLower(strings.TrimSpace(payMeta.TxID))
+	paidSats := payMeta.PaidSats
+	statusCode := resp.StatusCode
+	rawBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	if statusCode != http.StatusOK {
 		httpErr := fmt.Errorf("market: per_query HTTP %d: %s", statusCode, strings.TrimSpace(string(rawBody)))
 		if wd != nil && paidSats > 0 {
@@ -269,69 +290,6 @@ func (b *Broker) executePeerQuery402Once(
 		Items:            verifiedItems,
 		StoredSeqs:       storedSeqs,
 		SPVVerifiedCount: spvCount,
-	}, nil
-}
-
-type peerQueryPaidResp struct {
-	statusCode   int
-	rawBody      []byte
-	sellerPub    string
-	expectedTxID string
-	paidSats     uint64
-}
-
-func (b *Broker) payPeerQuery402Challenge(
-	qCtx context.Context,
-	resp *http.Response,
-	shard, sellerPub string,
-	req PeerQueryRequest,
-	doPost func(string) (*http.Response, error),
-) (peerQueryPaidResp, error) {
-	ch, parseErr := parseBRC105Challenge(resp)
-	_ = resp.Body.Close()
-	if parseErr != nil {
-		return peerQueryPaidResp{}, parseErr
-	}
-	if err := verifyBRC105ChallengeIdentity(sellerPub, ch.SellerPub, ch.PayeePub); err != nil {
-		return peerQueryPaidResp{}, err
-	}
-	if sellerPub == "" && ch.SellerPub != "" {
-		sellerPub = ch.SellerPub
-	}
-	if sellerPub == "" {
-		sellerPub = ch.PayeePub
-	}
-	if req.MaxSats > 0 && ch.AmountSats > req.MaxSats {
-		return peerQueryPaidResp{}, fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", ch.AmountSats, req.MaxSats)
-	}
-	if pol := b.engine.Policy(); pol != nil {
-		if err := pol.CanSpendForDomains(sellerPub, req.Domains, ch.AmountSats); err != nil { //nolint:contextcheck // external non-ctx dependency
-			return peerQueryPaidResp{}, err
-		}
-	}
-	wd := b.Watchdog()
-	payHdr, txid, payErr := discovery.BuildStandaloneHubPayment(qCtx, b.mem.Chain(), ch.PayeePub, ch.DerivPrefix, "market_query:"+shard, ch.AmountSats)
-	if payErr != nil {
-		if wd != nil {
-			wd.RecordSpendOutcome(payErr)
-		}
-		return peerQueryPaidResp{}, payErr
-	}
-	paidResp, err := doPost(payHdr)
-	if err != nil {
-		if wd != nil {
-			wd.RecordSpendOutcome(err)
-		}
-		return peerQueryPaidResp{}, err
-	}
-	defer paidResp.Body.Close()
-	rawBody, _ := io.ReadAll(io.LimitReader(paidResp.Body, 512<<10))
-	return peerQueryPaidResp{
-		statusCode:   paidResp.StatusCode,
-		rawBody:      rawBody,
-		sellerPub:    sellerPub,
-		expectedTxID: txid,
-		paidSats:     ch.AmountSats,
 	}, nil
 }
 

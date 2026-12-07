@@ -50,20 +50,7 @@ func newTestNode(t *testing.T, ctx context.Context, shared *chain.SharedMemoryCh
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/chirp/v1/", bstack.ServeChirpObjectsHandler(mem.Objects(), nil))
-	mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
-		var req market.PurchaseRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		resp, err := broker.HandlePurchase(r.Context(), req)
-		if err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			_ = json.NewEncoder(w).Encode(market.PurchaseResponse{OK: false, Error: err.Error()})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(resp)
-	})
+	broker.MountDirectPurchaseRoutes(mux)
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
 	broker.SetPublicURL(ts.URL)

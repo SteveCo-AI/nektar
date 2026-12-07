@@ -289,10 +289,11 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 }
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /v1/market/purchase", a.handleMarketPurchase)
-	mux.HandleFunc("POST /v1/market/receipt-countersig", a.handleMarketReceiptCountersig)
+	mux.Handle("POST /v1/market/purchase", a.withBRC104Optional(http.HandlerFunc(a.handleMarketPurchase)))
+	mux.Handle("POST /v1/market/receipt-countersig", a.withBRC104Optional(http.HandlerFunc(a.handleMarketReceiptCountersig)))
 	mux.Handle("POST /v1/market/query", a.withBRC104Optional(http.HandlerFunc(a.handleMarketQuery)))
 	mux.Handle("POST /v1/market/subscriptions", a.withBRC104Optional(http.HandlerFunc(a.handleMarketSubscribe)))
+	mux.HandleFunc("POST /v1/market/feeds/{shard}/ticket", a.handleMarketFeedTicket)
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)
 	mux.HandleFunc("GET /v1/market/ticker", a.handleMarketTicker)
 	mux.Handle("POST /v1/market/claim-preview", a.withOperatorAuth(http.HandlerFunc(a.handleClaimPreview)))

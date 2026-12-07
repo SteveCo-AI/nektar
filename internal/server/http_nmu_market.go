@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -256,6 +257,14 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 	if shard == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard is required"})
 		return
+	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		callerPub := strings.ToLower(strings.TrimSpace(who.Hex))
+		if in.BuyerPub != "" && !strings.EqualFold(in.BuyerPub, callerPub) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "buyerPub does not match BRC-104 authenticated caller"})
+			return
+		}
+		in.BuyerPub = callerPub
 	}
 	if err := nmu.ValidateWantFilters(in.MinGrade, "", "", ""); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

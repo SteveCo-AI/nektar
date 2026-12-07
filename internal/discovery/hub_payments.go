@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,16 +24,9 @@ import (
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
-// PeerPaymentHeader is the direct peer-to-peer X-BSV-Payment JSON header used on Nektar agent endpoints (/v1/market/query, /mcp).
-type PeerPaymentHeader struct {
-	TxID              string `json:"txid"`
-	AmountSats        uint64 `json:"amountSats,omitempty"`
-	BEEFHex           string `json:"beefHex"`
-	OutputIndex       uint32 `json:"outputIndex"`
-	DerivationPrefix  string `json:"derivationPrefix"`
-	DerivationSuffix  string `json:"derivationSuffix"`
-	SenderIdentityKey string `json:"senderIdentityKey"`
-}
+// PayeeApprover validates the server's BRC-104/105 payee identity key and satoshi amount
+// fail-closed before CreateAction signs or broadcasts any BRC-29 payment.
+type PayeeApprover func(payeePubHex string, sats uint64) error
 
 // NewHeldPayClient wraps base with Lightweb's stock bcommon/heldpay.Tap transport so callers
 // sending BRC-105 x-bsv-payment headers automatically detect HTTP 202 ERR_PAYMENT_HELD responses
@@ -74,10 +66,11 @@ type BRC105PaymentMeta struct {
 // operator HubFeeApprover fail-closed BEFORE CreateAction builds or signs any BRC-105 payment.
 type gatedPaymentWallet struct {
 	sdkwallet.Interface
-	port     *chain.Port
-	action   string
-	approver HubFeeApprover
-	recorder HubFeeRecorder
+	port          *chain.Port
+	action        string
+	approver      HubFeeApprover
+	payeeApprover PayeeApprover
+	recorder      HubFeeRecorder
 
 	mu             sync.Mutex
 	lastTxID       string
@@ -113,6 +106,11 @@ func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.Cr
 					derivSuffix = strings.TrimSpace(ci.DerivationSuffix)
 				}
 			}
+		}
+	}
+	if g.payeeApprover != nil {
+		if err := g.payeeApprover(payeeHex, totalOut); err != nil {
+			return nil, err
 		}
 	}
 	if g.approver == nil {
@@ -326,15 +324,34 @@ func FetchWithBRC104And105Detailed(
 	headers map[string]string,
 	body []byte,
 ) (*http.Response, BRC105PaymentMeta, error) {
+	return FetchWithBRC104And105PayeeCheck(ctx, port, baseHTTP, approver, nil, recorder, action, method, targetURL, headers, body)
+}
+
+// FetchWithBRC104And105PayeeCheck executes an authenticated BRC-104 + BRC-105 HTTP request while
+// enforcing payeeApprover against the server's BRC-105 payee identity BEFORE signing any payment.
+func FetchWithBRC104And105PayeeCheck(
+	ctx context.Context,
+	port *chain.Port,
+	baseHTTP *http.Client,
+	approver HubFeeApprover,
+	payeeApprover PayeeApprover,
+	recorder HubFeeRecorder,
+	action string,
+	method string,
+	targetURL string,
+	headers map[string]string,
+	body []byte,
+) (*http.Response, BRC105PaymentMeta, error) {
 	if port == nil || port.WalletInterface() == nil {
 		return nil, BRC105PaymentMeta{}, errors.New("discovery: BRC-100 wallet required for BRC-104/105 request")
 	}
 	gw := &gatedPaymentWallet{
-		Interface: port.WalletInterface(),
-		port:      port,
-		action:    action,
-		approver:  approver,
-		recorder:  recorder,
+		Interface:     port.WalletInterface(),
+		port:          port,
+		action:        action,
+		approver:      approver,
+		payeeApprover: payeeApprover,
+		recorder:      recorder,
 	}
 	af := getPooledAuthFetch(port, baseHTTP)
 	callCtx := context.WithValue(ctx, brc105CallCtxKey{}, gw)
@@ -442,43 +459,4 @@ func waitPortTxMined(ctx context.Context, port *chain.Port, tx *transaction.Tran
 		case <-t.C:
 		}
 	}
-}
-
-// BuildStandaloneHubPayment builds and broadcasts a direct BRC-29 payment for Nektar's peer-to-peer
-// `/v1/market/query` and `/mcp` BRC-105 gates.
-func BuildStandaloneHubPayment(ctx context.Context, port *chain.Port, payeePub, prefixB64, action string, amountSats uint64) (string, string, error) {
-	if port == nil {
-		return "", "", errors.New("discovery: chain port required for BRC-29 payment")
-	}
-	if payeePub == "" || prefixB64 == "" || amountSats == 0 {
-		return "", "", errors.New("discovery: payeePub, derivationPrefix, and amountSats > 0 required")
-	}
-	feeMeta := nwallet.ActionPayHubFee(action, amountSats)
-	res, err := port.Send(ctx, nwallet.SendArgs{
-		ToIdentityKey:    strings.TrimSpace(payeePub),
-		DerivationPrefix: strings.TrimSpace(prefixB64),
-		Satoshis:         amountSats,
-		Description:      feeMeta.Description,
-		Labels:           feeMeta.Labels,
-	})
-	if err != nil {
-		return "", "", err
-	}
-	beefHex := res.BEEFHex
-	if beefHex == "" && len(res.BEEF) > 0 {
-		beefHex = hex.EncodeToString(res.BEEF)
-	}
-	hdrBytes, err := json.Marshal(PeerPaymentHeader{
-		TxID:              res.TxID,
-		AmountSats:        amountSats,
-		BEEFHex:           beefHex,
-		OutputIndex:       res.OutputIndex,
-		DerivationPrefix:  res.DerivationPrefix,
-		DerivationSuffix:  res.DerivationSuffix,
-		SenderIdentityKey: res.SenderIdentityKey,
-	})
-	if err != nil {
-		return "", "", err
-	}
-	return string(hdrBytes), res.TxID, nil
 }

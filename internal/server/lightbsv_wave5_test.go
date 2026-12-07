@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -135,13 +134,28 @@ func TestWave5MetricsAuthZeroPollDashboardAndShardFeedSSE(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	buyerEng := market.NewEngine(mem, market.DefaultPolicy())
+	buyerDir := t.TempDir()
+	buyerDB, err := store.Open(buyerDir + "/nektar.sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = buyerDB.Close() })
+	buyerPort, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: buyerDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = buyerPort.Close() })
+	buyerMem, err := memory.New(buyerDB, buyerPort, nil, nil, memory.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	buyerEng := market.NewEngine(buyerMem, market.DefaultPolicy())
 	t.Cleanup(func() { _ = buyerEng.CloseWorkflows() })
 	nowUnix := time.Now().Unix()
 	if err := db.CreateShardSubscription(store.ShardSubscription{
 		SubID:       "sub-wave5",
 		Shard:       "live-ops",
-		BuyerPub:    buyerEng.SalePubHex(),
+		BuyerPub:    buyerPort.IdentityPubHex(),
 		SellerPub:   mkt.SalePubHex(),
 		PricingMode: string(nmu.ModeSubscription),
 		PriceSats:   100,
@@ -155,18 +169,12 @@ func TestWave5MetricsAuthZeroPollDashboardAndShardFeedSSE(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	nonce, _ := nmu.NewFeedNonce()
-	aud := strings.TrimPrefix(ts.URL, "http://")
-	pubHex, sigHex, err := buyerEng.SignFeedAuthHeaders("live-ops", "sub-wave5", nowUnix, nonce, aud)
+	ticket, err := buyerEng.AcquireFeedStreamTicket(ctx, ts.URL+"/v1/market/feeds/live-ops", "live-ops", "sub-wave5", mkt.SalePubHex(), ts.Client())
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("AcquireFeedStreamTicket: %v", err)
 	}
 	feedReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/v1/market/feeds/live-ops?sinceSeq=1", nil)
-	feedReq.Header.Set(nmu.HeaderSubID, "sub-wave5")
-	feedReq.Header.Set(nmu.HeaderPub, pubHex)
-	feedReq.Header.Set(nmu.HeaderSig, sigHex)
-	feedReq.Header.Set(nmu.HeaderTS, strconv.FormatInt(nowUnix, 10))
-	feedReq.Header.Set(nmu.HeaderNonce, nonce)
+	feedReq.Header.Set("Authorization", "Bearer "+ticket)
 
 	feedResp, err := http.DefaultClient.Do(feedReq)
 	if err != nil {

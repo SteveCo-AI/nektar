@@ -101,20 +101,7 @@ func newAutonomyAgentNode(t *testing.T, runCtx context.Context, shared *chain.Sh
 			CollectTimeout: 4 * time.Second,
 			GraceTimeout:   50 * time.Millisecond,
 		})
-		mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
-			var req PurchaseRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			resp, err := brk.HandlePurchase(r.Context(), req)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(&PurchaseResponse{OK: false, Error: err.Error()})
-				return
-			}
-			_ = json.NewEncoder(w).Encode(resp)
-		})
+		brk.MountDirectPurchaseRoutes(mux)
 	} else {
 		brk = NewBroker(mem, eng, disc, BrokerConfig{ //nolint:contextcheck // external non-ctx dependency
 			PublicURL:      "", // 100% behind NAT — must settle via cross-Hub bbox + Hub bstore CHIRP!

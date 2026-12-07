@@ -663,6 +663,26 @@ func (b *Broker) handleBboxPurchaseBeef(ctx context.Context, hubURL, normOffice,
 	if !ok {
 		return nil
 	}
+	if normSender := strings.ToLower(strings.TrimSpace(senderPub)); normSender != "" {
+		if pReq.BuyerPub != "" && !strings.EqualFold(pReq.BuyerPub, normSender) {
+			pResp := &PurchaseResponse{OK: false, OfferID: pReq.OfferID, SellerPub: b.PubHex(), Error: "market: bbox senderPub does not match buyerPub"}
+			replyTS := time.Now().Unix()
+			replyBody, _ := json.Marshal(pResp)
+			_ = b.sendBboxCarrierMessage(ctx, bboxSendInput{
+				Hosts:        []string{hubURL},
+				Office:       normOffice,
+				RecipientPub: senderPub,
+				DealID:       dealID,
+				Kind:         "purchase_reply",
+				NowTS:        replyTS,
+				TTLSeconds:   1800,
+				BodyRaw:      replyBody,
+			})
+			return nil
+		}
+		pReq.BuyerPub = normSender
+		pReq.AuthenticatedBuyerPub = normSender
+	}
 	pResp, err := b.HandlePurchase(ctx, pReq)
 	if err != nil {
 		pResp = &PurchaseResponse{OK: false, OfferID: pReq.OfferID, SellerPub: b.PubHex(), Error: err.Error()}

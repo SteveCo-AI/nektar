@@ -96,20 +96,25 @@ func TestMidDealDaemonCrashRestartZeroDoubleSpendAndUncertainBroadcastE2E(t *tes
 		defer sellerApp.Close()
 		var purchaseCalls atomic.Int32
 		var observedPaymentTxID atomic.Value
+		faultMux := http.NewServeMux()
+		sellerBroker.MountDirectPurchaseRoutes(faultMux)
 		sellerSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.well-known/auth" {
+				faultMux.ServeHTTP(w, r)
+				return
+			}
 			if r.URL.Path == "/v1/market/purchase" {
-				purchaseCalls.Add(1)
-				var req market.PurchaseRequest
-				_ = json.NewDecoder(r.Body).Decode(&req)
-				if req.TxID != "" {
-					observedPaymentTxID.Store(req.TxID)
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(market.PurchaseResponse{
-					OK:        true,
-					Status:    "awaiting_confirmation",
-					OfferID:   req.OfferID,
-					ClaimTxID: req.TxID,
+				sellerBroker.ServePurchaseHTTP(w, r, func(_ context.Context, req market.PurchaseRequest) (*market.PurchaseResponse, int, error) {
+					purchaseCalls.Add(1)
+					if req.TxID != "" {
+						observedPaymentTxID.Store(req.TxID)
+					}
+					return &market.PurchaseResponse{
+						OK:        true,
+						Status:    "awaiting_confirmation",
+						OfferID:   req.OfferID,
+						ClaimTxID: req.TxID,
+					}, http.StatusOK, nil
 				})
 				return
 			}

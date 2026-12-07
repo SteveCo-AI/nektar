@@ -457,6 +457,73 @@ func (a *App) handleA2A(w http.ResponseWriter, r *http.Request) {
 	a.withPaywall(toolName, exec).ServeHTTP(w, r)
 }
 
+func (a *App) checkAuditBundleDenyList(w http.ResponseWriter, bundle *memory.AuditBundle, receiptHash string) bool {
+	if a.denyList == nil {
+		return false
+	}
+	if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, receiptHash); blocked {
+		a.denyList.WriteHTTP451(w, reason)
+		return true
+	}
+	if bundle.Receipt.IssuerPub != "" {
+		if reason, blocked := a.denyList.Check(policy.DenyKindPubKey, bundle.Receipt.IssuerPub); blocked {
+			a.denyList.WriteHTTP451(w, reason)
+			return true
+		}
+	}
+	for _, ev := range bundle.Citations {
+		anchorTxID := ""
+		if ev.Proof != nil {
+			anchorTxID = ev.Proof.Anchor.TxID
+		}
+		for _, pair := range [][2]string{
+			{policy.DenyKindTxID, anchorTxID},
+			{policy.DenyKindSHA256, ev.Leaf},
+			{policy.DenyKindSHA256, ev.CommitHash},
+		} {
+			if pair[1] == "" {
+				continue
+			}
+			if reason, blocked := a.denyList.Check(pair[0], pair[1]); blocked {
+				a.denyList.WriteHTTP451(w, reason)
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func buildAuditBundleCitationViews(bundle *memory.AuditBundle) []map[string]any {
+	citations := make([]map[string]any, 0, len(bundle.Receipt.FragmentRefs))
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
+		ev, exists := bundle.Citations[key]
+		if !exists {
+			continue
+		}
+		txid := ""
+		var height int64
+		if ev.Proof != nil {
+			txid = ev.Proof.Anchor.TxID
+			height = memory.ExtractBlockHeightFromBEEF(ev.Proof.AnchorBEEF)
+		}
+		preview := strings.TrimSpace(string(ev.Data))
+		if len(preview) > 240 {
+			preview = preview[:240] + "…"
+		}
+		citations = append(citations, map[string]any{
+			"shard":           ev.Shard,
+			"seq":             ev.Seq,
+			"anchorTxId":      txid,
+			"blockHeight":     height,
+			"commitHash":      ev.CommitHash,
+			"unanchoredDraft": ev.UnanchoredDraft,
+			"preview":         preview,
+		})
+	}
+	return citations
+}
+
 func (a *App) handleVerifyAuditBundle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
@@ -500,64 +567,10 @@ func (a *App) handleVerifyAuditBundle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "verdict": "red", "error": err.Error()})
 		return
 	}
-	if a.denyList != nil && ver != nil {
-		if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, ver.ReceiptHash); blocked {
-			a.denyList.WriteHTTP451(w, reason)
-			return
-		}
-		if bundle.Receipt.IssuerPub != "" {
-			if reason, blocked := a.denyList.Check(policy.DenyKindPubKey, bundle.Receipt.IssuerPub); blocked {
-				a.denyList.WriteHTTP451(w, reason)
-				return
-			}
-		}
-		for _, ev := range bundle.Citations {
-			anchorTxID := ""
-			if ev.Proof != nil {
-				anchorTxID = ev.Proof.Anchor.TxID
-			}
-			for _, pair := range [][2]string{
-				{policy.DenyKindTxID, anchorTxID},
-				{policy.DenyKindSHA256, ev.Leaf},
-				{policy.DenyKindSHA256, ev.CommitHash},
-			} {
-				if pair[1] != "" {
-					if reason, blocked := a.denyList.Check(pair[0], pair[1]); blocked {
-						a.denyList.WriteHTTP451(w, reason)
-						return
-					}
-				}
-			}
-		}
+	if ver != nil && a.checkAuditBundleDenyList(w, &bundle, ver.ReceiptHash) {
+		return
 	}
-
-	citations := make([]map[string]any, 0, len(bundle.Receipt.FragmentRefs))
-	for _, ref := range bundle.Receipt.FragmentRefs {
-		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
-		ev, exists := bundle.Citations[key]
-		if !exists {
-			continue
-		}
-		txid := ""
-		var height int64
-		if ev.Proof != nil {
-			txid = ev.Proof.Anchor.TxID
-			height = memory.ExtractBlockHeightFromBEEF(ev.Proof.AnchorBEEF)
-		}
-		preview := strings.TrimSpace(string(ev.Data))
-		if len(preview) > 240 {
-			preview = preview[:240] + "…"
-		}
-		citations = append(citations, map[string]any{
-			"shard":           ev.Shard,
-			"seq":             ev.Seq,
-			"anchorTxId":      txid,
-			"blockHeight":     height,
-			"commitHash":      ev.CommitHash,
-			"unanchoredDraft": ev.UnanchoredDraft,
-			"preview":         preview,
-		})
-	}
+	citations := buildAuditBundleCitationViews(&bundle)
 	effNet := bundle.Receipt.Network
 	if effNet == "" {
 		effNet = bundle.Network

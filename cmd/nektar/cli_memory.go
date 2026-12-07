@@ -749,20 +749,55 @@ func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) erro
 	return nil
 }
 
+func resolveProveBundleCLI(dataDir, netName string, reqInput server.MCPVerifyInput) (*memory.AuditBundle, error) {
+	if info, ok := detectDaemon(dataDir, netName); ok && info != nil { //nolint:contextcheck // detectDaemon has no ctx
+		rawOut, cErr := callLiveTool(info, "verify", map[string]any{ //nolint:contextcheck // callLiveTool uses bounded internal timeout
+			"action":          "prove",
+			"token":           reqInput.Token,
+			"query":           reqInput.Query,
+			"memory":          reqInput.Memory,
+			"seq":             reqInput.Seq,
+			"allowUnanchored": reqInput.AllowUnanchored,
+		})
+		if cErr != nil {
+			return nil, cErr
+		}
+		enc, mErr := json.Marshal(rawOut)
+		if mErr != nil {
+			return nil, mErr
+		}
+		var decoded memory.AuditBundle
+		if uErr := json.Unmarshal(enc, &decoded); uErr != nil {
+			return nil, fmt.Errorf("prove: decode daemon AuditBundle: %w", uErr)
+		}
+		return &decoded, nil
+	}
+	dir := resolveMemoryDataDir(dataDir, netName)
+	ctx := context.Background()
+	rt, oErr := openRuntime(ctx, netName, dir, DefaultLocalPort)
+	if oErr != nil {
+		return nil, oErr
+	}
+	defer rt.closeFn()
+	attachOfflineCLIEmbedder(rt)
+	tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "memory")
+	return tb.ExecProveBundle(ctx, reqInput)
+}
+
 func isAuditBundleFileOnDisk(p string) bool {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return false
 	}
-	st, err := os.Stat(p)
+	cleanPath := filepath.Clean(p)
+	st, err := os.Stat(cleanPath) //nolint:gosec // CLI argument path intentionally inspected by operator
 	if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > 16<<20 {
 		return false
 	}
-	lower := strings.ToLower(p)
-	if !strings.HasSuffix(lower, ".json") {
+	if !strings.HasSuffix(strings.ToLower(cleanPath), ".json") {
 		return false
 	}
-	raw, err := os.ReadFile(p)
+	raw, err := os.ReadFile(cleanPath) //nolint:gosec // CLI argument path intentionally read by operator
 	if err != nil {
 		return false
 	}

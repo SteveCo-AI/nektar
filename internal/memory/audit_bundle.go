@@ -249,13 +249,13 @@ func (s *Service) ExportAuditBundle(ctx context.Context, tokenOrHash string, gen
 	})
 }
 
-func (s *Service) attachAuditLawAndReceiptProofs(ctx context.Context, bundle *AuditBundle, rec *store.ReceiptRow, rcp *reasoning.Receipt, principal policy.Principal) {
+func (s *Service) attachAuditLawAndReceiptProofs(ctx context.Context, bundle *AuditBundle, recShardSeq int64, rcp *reasoning.Receipt, principal policy.Principal) {
 	if dag := s.PolicyDAG(); dag != nil {
 		bundle.PolicyDAGRoot = dag.RootHex()
 	}
-	if rec.ShardSeq > 0 {
-		if f, err := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); err == nil && f.BatchN >= 0 {
-			if pb, vr, _, pErr := s.proveWithMemo(ctx, ReceiptsShard, rec.ShardSeq, principal, nil); pErr == nil && vr != nil && (vr.OK || vr.Reason == "Unsettled") {
+	if recShardSeq > 0 {
+		if f, err := s.db.GetFragment(ReceiptsShard, recShardSeq); err == nil && f.BatchN >= 0 {
+			if pb, vr, _, pErr := s.proveWithMemo(ctx, ReceiptsShard, recShardSeq, principal, nil); pErr == nil && vr != nil && (vr.OK || vr.Reason == "Unsettled") {
 				bundle.ReceiptProof = pb
 			}
 		}
@@ -321,7 +321,7 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 		PolicyDAGProofs: make(map[string]*policy.PolicyDAGProof),
 		TruthNote:       reasoning.TruthNote,
 	}
-	s.attachAuditLawAndReceiptProofs(ctx, &bundle, rec, rcp, principal)
+	s.attachAuditLawAndReceiptProofs(ctx, &bundle, rec.ShardSeq, rcp, principal)
 	for _, ref := range rcp.FragmentRefs {
 		ev, err := s.buildAuditFragmentEvidence(ctx, ref, principal, opts.AllowUnanchored)
 		if err != nil {
@@ -410,6 +410,56 @@ func verifyAuditSPVBundle(ctx context.Context, pb *contracts.ProofBundle, opts A
 	return "", fmt.Errorf("SPV verification failed: %s", vr.Reason)
 }
 
+func pad32Zero(b []byte) []byte {
+	if len(b) == 32 {
+		return b
+	}
+	return make([]byte, 32)
+}
+
+func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
+	hdpBytes, err := hex.DecodeString(strings.TrimSpace(ev.HDP))
+	if err != nil || len(hdpBytes) != 32 {
+		return "", fmt.Errorf("fragment %s#%d invalid 32-byte HDP", ev.Shard, ev.Seq)
+	}
+	if ev.UnanchoredDraft && len(ev.Provenance) == 0 {
+		return "", fmt.Errorf("fragment %s#%d unanchored draft missing signed provenance", ev.Shard, ev.Seq)
+	}
+	if len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
+		return "", fmt.Errorf("fragment %s#%d plaintext/provenance HDP verification failed", ev.Shard, ev.Seq)
+	}
+	mpeBytes, err := hex.DecodeString(strings.TrimSpace(ev.MPERoot))
+	if err != nil || len(mpeBytes) != 32 {
+		return "", fmt.Errorf("fragment %s#%d invalid 32-byte MPERoot", ev.Shard, ev.Seq)
+	}
+	contentB, _ := hex.DecodeString(ev.ContentSHA256)
+	commitB, _ := hex.DecodeString(ev.CommitHash)
+	transB, _ := hex.DecodeString(ev.TransitionHash)
+	if len(contentB) == 32 && !core.EqualBytes(core.SHA256(ev.Data), contentB) {
+		return "", fmt.Errorf("fragment %s#%d decrypted data SHA-256 mismatches ContentSHA256", ev.Shard, ev.Seq)
+	}
+	ehBytes := core.ComputeEH(nil)
+	if ctHex := strings.TrimSpace(ev.CiphertextSHA256); ctHex != "" {
+		decodedEH, ehErr := hex.DecodeString(ctHex)
+		if ehErr != nil || len(decodedEH) != 32 {
+			return "", fmt.Errorf("fragment %s#%d invalid 32-byte CiphertextSHA256", ev.Shard, ev.Seq)
+		}
+		if len(ev.Provenance) == 0 && len(contentB) != 32 {
+			return "", fmt.Errorf("fragment %s#%d encrypted citation missing signed provenance/contentSha256", ev.Shard, ev.Seq)
+		}
+		ehBytes = decodedEH
+	}
+	return core.ToHex(core.SHA256(core.Concat(
+		core.TagLeaf,
+		pad32Zero(hdpBytes),
+		ehBytes,
+		pad32Zero(mpeBytes),
+		pad32Zero(contentB),
+		pad32Zero(commitB),
+		pad32Zero(transB),
+	))), nil
+}
+
 func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions) (string, string, error) {
 	if !ev.UnanchoredDraft {
 		if ev.Proof == nil || !strings.EqualFold(ev.Leaf, ev.Proof.Leaf) {
@@ -418,59 +468,10 @@ func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, 
 	} else if !opts.AllowUnanchored {
 		return "", "", fmt.Errorf("fragment %s#%d is unanchored (pass --offline-structural to accept signed draft)", ev.Shard, ev.Seq)
 	}
-	hdpBytes, err := hex.DecodeString(strings.TrimSpace(ev.HDP))
-	if err != nil || len(hdpBytes) != 32 {
-		return "", "", fmt.Errorf("fragment %s#%d invalid 32-byte HDP", ev.Shard, ev.Seq)
+	gotLeaf, err := recomputeAuditEvidenceLeaf(ev)
+	if err != nil {
+		return "", "", err
 	}
-	if ev.UnanchoredDraft && len(ev.Provenance) == 0 {
-		return "", "", fmt.Errorf("fragment %s#%d unanchored draft missing signed provenance", ev.Shard, ev.Seq)
-	}
-	if len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
-		return "", "", fmt.Errorf("fragment %s#%d plaintext/provenance HDP verification failed", ev.Shard, ev.Seq)
-	}
-	mpeBytes, err := hex.DecodeString(strings.TrimSpace(ev.MPERoot))
-	if err != nil || len(mpeBytes) != 32 {
-		return "", "", fmt.Errorf("fragment %s#%d invalid 32-byte MPERoot", ev.Shard, ev.Seq)
-	}
-	var contentB, commitB, transB []byte
-	if ev.ContentSHA256 != "" {
-		contentB, _ = hex.DecodeString(ev.ContentSHA256)
-	}
-	if ev.CommitHash != "" {
-		commitB, _ = hex.DecodeString(ev.CommitHash)
-	}
-	if ev.TransitionHash != "" {
-		transB, _ = hex.DecodeString(ev.TransitionHash)
-	}
-	if len(contentB) == 32 && !core.EqualBytes(core.SHA256(ev.Data), contentB) {
-		return "", "", fmt.Errorf("fragment %s#%d decrypted data SHA-256 mismatches ContentSHA256", ev.Shard, ev.Seq)
-	}
-	ehBytes := core.ComputeEH(nil)
-	if strings.TrimSpace(ev.CiphertextSHA256) != "" {
-		decodedEH, ehErr := hex.DecodeString(strings.TrimSpace(ev.CiphertextSHA256))
-		if ehErr != nil || len(decodedEH) != 32 {
-			return "", "", fmt.Errorf("fragment %s#%d invalid 32-byte CiphertextSHA256", ev.Shard, ev.Seq)
-		}
-		if len(ev.Provenance) == 0 && len(contentB) != 32 {
-			return "", "", fmt.Errorf("fragment %s#%d encrypted citation missing signed provenance/contentSha256", ev.Shard, ev.Seq)
-		}
-		ehBytes = decodedEH
-	}
-	pad32Local := func(b []byte) []byte {
-		if len(b) == 32 {
-			return b
-		}
-		return make([]byte, 32)
-	}
-	gotLeaf := core.ToHex(core.SHA256(core.Concat(
-		core.TagLeaf,
-		pad32Local(hdpBytes),
-		ehBytes,
-		pad32Local(mpeBytes),
-		pad32Local(contentB),
-		pad32Local(commitB),
-		pad32Local(transB),
-	)))
 	if !strings.EqualFold(gotLeaf, ev.Leaf) {
 		return "", "", fmt.Errorf("fragment %s#%d recomputed Leaf mismatch", ev.Shard, ev.Seq)
 	}

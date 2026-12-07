@@ -206,7 +206,7 @@ func FormatStartupBanner(opts StartupBannerOpts) string {
 		fmt.Fprintf(&b, "│ Fee Key   : %s (%d sats)%s\n", opts.FeeAddress, opts.BalanceSats, hint)
 	}
 	if opts.GeneratedTokens {
-		b.WriteString("│ Auth      : auto-generated tokens saved in data dir (use pairing link above)\n")
+		b.WriteString("│ Auth      : auto-generated Bearer token saved in <data-dir>/http-token (or run 'nektar up --open')\n")
 	}
 	if opts.ContainerMode {
 		fmt.Fprintf(&b, "│ Dock Apps : nektar dock   (or OPENAI_BASE_URL=%s/v1/proxy/openai/v1)\n", base)

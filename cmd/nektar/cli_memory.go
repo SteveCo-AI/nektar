@@ -476,8 +476,23 @@ func cmdAnchor(args []string) error {
 	return printJSON(res)
 }
 
+func looksLikeLocalArtifactPath(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
+	}
+	lower := strings.ToLower(p)
+	return strings.HasSuffix(lower, ".json") ||
+		strings.HasSuffix(lower, ".nkt") ||
+		strings.ContainsAny(p, `/\`)
+}
+
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "Usage: nektar verify <receipt.json | nektarr1.* | file.nkt> [flags]\n\nFlags:\n")
+		fs.PrintDefaults()
+	}
 	token := fs.String("token", "", "Receipt token (nektarr1...., nektarx1...., nektardr2...., or nektarrep2....)")
 	bundlePath := fs.String("bundle", "", "Verify a standalone offline §16 AuditBundle JSON file (zero SQLite required)")
 	exportBundle := fs.String("export-bundle", "", "Export a self-contained §16 AuditBundle JSON file for -token")
@@ -504,7 +519,15 @@ func cmdVerify(args []string) error {
 		return exportAuditBundleFileCLI(target, outPath, *dataDir)
 	}
 
-	// 0. Standalone .receipt.json / AuditBundle JSON file on disk (zero daemon / zero SQLite required!)
+	// 0. Fail closed if the target looks like a local file path (.json, .nkt, or path separator) that does not exist on disk.
+	if looksLikeLocalArtifactPath(target) {
+		cleanPath := filepath.Clean(target)
+		if _, statErr := os.Stat(cleanPath); statErr != nil { //nolint:gosec // CLI argument path intentionally inspected by operator
+			return fmt.Errorf("file not found: %s", target)
+		}
+	}
+
+	// 0b. Standalone .receipt.json / AuditBundle JSON file on disk (zero daemon / zero SQLite required!)
 	if isAuditBundleFileOnDisk(target) {
 		return verifyAuditBundleFileCLI(target, *netName, *offlineStructural, *trustedDAGRoot, *asJSON)
 	}

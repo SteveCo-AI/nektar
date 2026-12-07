@@ -902,15 +902,24 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       const resp = await fetch('/v1/verify/bundle', { method: 'POST', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: text });
       const data = await resp.json();
       const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
-      const lbl = v === 'green' ? 'Verified · Anchored on BSV' : (v === 'amber' ? 'Verified · Broadcast / Signed' : 'Invalid Receipt Bundle');
+      const isMemoryNet = String(data.network || '').toLowerCase() === 'memory';
+      const badgeCls = (v === 'green' && isMemoryNet) ? 'amber' : v;
+      const lbl = (v === 'green' && isMemoryNet)
+        ? 'Verified · Local Memory Chain (Not Anchored on BSV)'
+        : (v === 'green' ? 'Verified · Anchored on BSV' : (v === 'amber' ? 'Verified · Broadcast / Signed' : 'Invalid Receipt Bundle'));
       const cites = Array.isArray(data.citations) ? data.citations : [];
       let citesHtml = '';
       for (const c of cites) {
         const txInfo = c.anchorTxId ? (' · tx ' + esc(c.anchorTxId.slice(0, 16)) + '…' + (c.blockHeight > 0 ? ' · block #' + esc(c.blockHeight) : ' · broadcast')) : ' · signed draft';
         citesHtml += '<pre>' + esc(c.shard + '#' + c.seq) + txInfo + '\n"' + esc(c.preview || '') + '"</pre>';
       }
-      out.innerHTML = '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
-        (data.answer ? '<p class="ans">' + esc(data.answer) + '</p>' : '') +
+      const ansHtml = data.answer
+        ? (v === 'red'
+          ? '<p class="meta" style="color:var(--red);font-weight:600">UNVERIFIED / TAMPERED CLAIM: <span style="text-decoration:line-through">' + esc(data.answer) + '</span></p>'
+          : '<p class="ans">' + esc(data.answer) + '</p>')
+        : '';
+      out.innerHTML = '<span class="st ' + badgeCls + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+        ansHtml +
         citesHtml +
         '<p class="meta">' + esc(cites.length) + ' citation(s) · ' + (data.network ? 'network: ' + esc(data.network) + ' · ' : '') + esc(data.reason || data.error || '') + '</p>' +
         '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';

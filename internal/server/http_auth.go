@@ -270,7 +270,7 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "unauthorized",
-				"hint":  "Authenticate via BRC-104 (POST /.well-known/auth), pass Authorization: Bearer <token> (see ~/.nektar/http-token), or run 'nektar up --open' for a browser session.",
+				"hint":  "Authenticate via BRC-104 (POST /.well-known/auth), pass Authorization: Bearer <token> (see <data-dir>/http-token), or run 'nektar up --open' for a browser session.",
 			})
 			return
 		}

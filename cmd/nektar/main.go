@@ -375,6 +375,28 @@ type runtimeBundle struct {
 	closeFn func()
 }
 
+// resolveEffectiveNetworkForDir resolves the target network without leaking the user's global
+// ~/.nektar/active-profile.json into an explicitly isolated data directory (NEKTAR_DATA_DIR or -data-dir).
+func resolveEffectiveNetworkForDir(flagNet, dataDirOverride string) string {
+	if n := core.NormalizeNetwork(flagNet); n != "" {
+		return n
+	}
+	if n := core.NormalizeNetwork(os.Getenv("NEKTAR_NETWORK")); n != "" {
+		return n
+	}
+	explicitDir := strings.TrimSpace(dataDirOverride)
+	if explicitDir == "" {
+		explicitDir = strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR"))
+	}
+	if explicitDir != "" {
+		if sentNet, ok, err := core.ReadDataDirSentinel(explicitDir); err == nil && ok && sentNet != "" {
+			return sentNet
+		}
+		return "testnet"
+	}
+	return core.ResolveEffectiveNetwork("", "")
+}
+
 func buildChainConfigForRuntime(net, dir string) chain.Config {
 	spec := core.SpecForNetwork(net)
 	maxFee := envUint64("NEKTAR_MAX_FEE_PER_TX", 0)
@@ -390,7 +412,7 @@ func buildChainConfigForRuntime(net, dir string) chain.Config {
 	}
 	minIntervalMs := envUint64("NEKTAR_MIN_BROADCAST_INTERVAL_MS", 0)
 	mainnetConfirm := strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-	if mainnetConfirm == "" && net == "main" {
+	if mainnetConfirm == "" && net == "main" && strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")) == "" && filepath.Clean(dir) == filepath.Clean(defaultDataDirForNetwork("main")) {
 		if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
 			mainnetConfirm = "I_UNDERSTAND"
 		}
@@ -445,7 +467,7 @@ func resolveVerifyBaseURL(net, listenPort, rawPublicURL string) string {
 }
 
 func openRuntime(ctx context.Context, networkOverride, dataDirOverride string, listenPort string) (*runtimeBundle, error) {
-	net := core.ResolveEffectiveNetwork(networkOverride, "")
+	net := resolveEffectiveNetworkForDir(networkOverride, dataDirOverride)
 	dir := dataDirOverride
 	isEphemeral := os.Getenv("NEKTAR_EPHEMERAL") == "1"
 	if dir == "" {

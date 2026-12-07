@@ -76,6 +76,12 @@ func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method
 		if info.Version != "" && info.Version != buildinfo.CleanVersion() {
 			skewHint = fmt.Sprintf(" (running daemon is v%s while CLI is v%s — run `nektar down && nektar up`)", info.Version, buildinfo.CleanVersion())
 		}
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errBody) == nil && strings.TrimSpace(errBody.Error) != "" {
+			return nil, fmt.Errorf("%s%s", strings.TrimSpace(errBody.Error), skewHint)
+		}
 		return nil, fmt.Errorf("daemon HTTP %d%s: %s", resp.StatusCode, skewHint, strings.TrimSpace(string(raw)))
 	}
 	var out any

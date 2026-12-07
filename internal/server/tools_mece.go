@@ -486,10 +486,13 @@ func (tb *Toolbox) anchorRefsForProve(ctx context.Context, refs []reasoning.Frag
 				addr, _ = ch.FundAddress()
 				netName = ch.Network()
 			}
-			if ch != nil && ch.BalanceSats() == 0 { //nolint:contextcheck // BalanceSats has no ctx
-				return fmt.Errorf("prove: cannot anchor %q on %s (0 spendable sats — fund %s via `nektar wallet fund`, or pass --allow-unanchored for a signed local draft): %w", sh, netName, addr, aErr)
+			if netName == "memory" {
+				return fmt.Errorf("cannot anchor %q on ephemeral memory chain across separate CLI processes (run `nektar serve -network memory` to keep the local chain alive, or pass --allow-unanchored): %w", sh, aErr)
 			}
-			return fmt.Errorf("prove: anchor %q failed: %w", sh, aErr)
+			if ch != nil && ch.BalanceSats() == 0 { //nolint:contextcheck // BalanceSats has no ctx
+				return fmt.Errorf("cannot anchor %q on %s (0 spendable sats — fund %s via `nektar wallet fund`, or pass --allow-unanchored for a signed local draft): %w", sh, netName, addr, aErr)
+			}
+			return fmt.Errorf("anchor %q failed: %w", sh, aErr)
 		}
 	}
 	return nil

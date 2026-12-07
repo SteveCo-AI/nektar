@@ -61,7 +61,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 		return serveOptions{}, err
 	}
 	netOverride := getNet()
-	effectiveNet := core.ResolveEffectiveNetwork(netOverride, "")
+	effectiveNet := resolveEffectiveNetworkForDir(netOverride, *dataDir)
 	spec := core.SpecForNetwork(effectiveNet)
 
 	resolvedAddr := strings.TrimSpace(*addr)
@@ -178,11 +178,26 @@ func runColdStartWalletSyncAndFuel(bgCtx context.Context, rt *runtimeBundle) {
 	}
 	fuelCtx, fuelCancel := context.WithTimeout(bgCtx, 8*time.Second)
 	defer fuelCancel()
-	if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(fuelCtx); fErr == nil && sats > 0 {
+	txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(fuelCtx)
+	if fErr == nil && sats > 0 {
 		log.Printf("auto-fueled testnet wallet on cold start: +%d sats (tx %s)", sats, txid)
 		if bus := rt.mem.EventBus(); bus != nil {
 			bus.Publish("wallet:funded", "wallet_funded", sats)
 		}
+		return
+	}
+	if fErr != nil && !isSponsorExplicitlyDisabled() {
+		addr, _ := ch.FundAddress()
+		log.Printf("testnet starter fuel unavailable (%v) — memories stay signed locally; fund %s or pass --allow-unanchored to prove drafts", fErr, addr)
+	}
+}
+
+func isSponsorExplicitlyDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_SPONSOR_URL"))) {
+	case "off", "none", "disabled":
+		return true
+	default:
+		return false
 	}
 }
 

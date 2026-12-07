@@ -98,6 +98,7 @@ type ExportAuditOptions struct {
 type AuditBundleVerification struct {
 	OK                  bool   `json:"ok"`
 	Verdict             string `json:"verdict"` // green | amber | red
+	Network             string `json:"network,omitempty"`
 	Reason              string `json:"reason"`
 	BundleHash          string `json:"bundleHash"`
 	ReceiptHash         string `json:"receiptHash"`
@@ -537,15 +538,16 @@ func VerifyAuditBundle(ctx context.Context, bundle *AuditBundle, opts AuditVerif
 	if err := reasoning.VerifyReceiptSignature(bundle.Receipt); err != nil {
 		return fail(err.Error())
 	}
-	bundleNet := bundle.Receipt.Network
+	bundleNet := strings.TrimSpace(bundle.Receipt.Network)
 	if bundleNet == "" {
-		bundleNet = bundle.Network
+		bundleNet = strings.TrimSpace(bundle.Network)
 	}
+	out.Network = bundleNet
 	if opts.ExpectedNetwork != "" && bundleNet != "" {
 		wantNet := core.NormalizeNetwork(opts.ExpectedNetwork)
 		gotNet := core.NormalizeNetwork(bundleNet)
-		if wantNet != "" && wantNet != "memory" && gotNet != "" && gotNet != "memory" && wantNet != gotNet {
-			return fail(fmt.Sprintf("%s: receipt network %q mismatches %q", core.ErrCrossNetworkArtifact.Error(), gotNet, wantNet))
+		if wantNet != "" && gotNet != "" && wantNet != gotNet {
+			return fail(fmt.Sprintf("%s: receipt network %q does not match verifier network %q", core.ErrCrossNetworkArtifact.Error(), gotNet, wantNet))
 		}
 	}
 	if okRot, reason := verifyAuditRotationAndRevocation(bundle, opts, out); !okRot {

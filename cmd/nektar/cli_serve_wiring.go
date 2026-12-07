@@ -300,6 +300,8 @@ func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBun
 		if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(hCtx); fErr == nil && sats > 0 {
 			log.Printf("auto-fueled testnet wallet with %d starter sats (tx %s)", sats, txid)
 			st.loggedNoFunds = false
+		} else if fErr != nil && !isSponsorExplicitlyDisabled() && !st.loggedNoFunds {
+			log.Printf("testnet starter fuel unavailable (%v)", fErr)
 		}
 	}
 	if ch != nil && ch.Network() != "memory" && ch.BalanceSats() == 0 {

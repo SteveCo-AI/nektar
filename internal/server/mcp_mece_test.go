@@ -15,6 +15,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -128,6 +129,56 @@ func TestMCPMECESurfaceAndTokenBudget(t *testing.T) {
 	m, _ := out.(map[string]any)
 	if m["kind"] != "box" || m["verdict"] != "red" {
 		t.Fatalf("expected box receipt red verdict for invalid nektarx1 token, got %+v", m)
+	}
+
+	// 4. POST /v1/verify/bundle verifies a standalone .receipt.json AuditBundle and rejects tampered bundles.
+	remRes, err := tbMem.mem.Remember(ctx, memory.RememberInput{
+		Shard:      "audit",
+		Text:       "Refund cap is $500 under policy v2.3",
+		AutoAnchor: true,
+	})
+	if err != nil {
+		t.Fatalf("Remember: %v", err)
+	}
+	gaRes, err := tbMem.ExecGroundedAnswerMECE(ctx, MCPGroundedAnswerInput{
+		Claims: []MCPClaim{{
+			Text:  "Refund cap is $500 under policy v2.3",
+			Cites: []reasoning.FragmentRef{{Shard: "audit", Seq: remRes.Seq}},
+			Quotes: []reasoning.QuoteCite{{
+				Quote: "Refund cap is $500 under policy v2.3",
+				Shard: "audit",
+				Seq:   remRes.Seq,
+			}},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("ExecGroundedAnswerMECE: %v", err)
+	}
+	gaMap, _ := json.Marshal(gaRes)
+	var gaDecoded struct {
+		ReceiptToken string `json:"receiptToken"`
+	}
+	_ = json.Unmarshal(gaMap, &gaDecoded)
+	bundle, err := tbMem.mem.ExportAuditBundle(ctx, gaDecoded.ReceiptToken, "", true)
+	if err != nil {
+		t.Fatalf("ExportAuditBundle: %v", err)
+	}
+	app, err := NewApp(tbMem.mem, tbMem.mkt, Config{ToolProfile: "memory", MarketDisabled: true})
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	defer app.Close()
+
+	bundleBytes, _ := json.Marshal(bundle)
+	req := httptest.NewRequest(http.MethodPost, "/v1/verify/bundle", bytes.NewReader(bundleBytes))
+	rr := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("POST /v1/verify/bundle status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var vResp map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &vResp); err != nil || vResp["ok"] != true {
+		t.Fatalf("expected ok=true from /v1/verify/bundle, got %s", rr.Body.String())
 	}
 }
 

@@ -289,6 +289,8 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/lineage/{shard}/{seq}", a.withAuth(http.HandlerFunc(a.handleLineage)))
 	mux.Handle("GET /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
 	mux.Handle("POST /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
+	mux.HandleFunc("POST /v1/verify/bundle", a.handleVerifyAuditBundle)
+	mux.HandleFunc("OPTIONS /v1/verify/bundle", a.handleVerifyAuditBundle)
 	mux.Handle("GET /v1/verify/{token}", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
 	mux.HandleFunc("OPTIONS /v1/verify/{token}", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/widgets/provenance.js", a.handleProvenanceEmbedJS)

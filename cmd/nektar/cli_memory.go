@@ -30,7 +30,116 @@ import (
 )
 
 func cmdRemember(args []string) error {
-	return cmdCommit(args)
+	for _, a := range args {
+		if a == "-text" || a == "--text" || strings.HasPrefix(a, "-text=") || strings.HasPrefix(a, "--text=") ||
+			a == "-file" || a == "--file" || strings.HasPrefix(a, "-file=") || strings.HasPrefix(a, "--file=") {
+			return cmdCommit(args)
+		}
+	}
+	fs := flag.NewFlagSet("remember", flag.ContinueOnError)
+	memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
+	shardAlias := fs.String("shard", "", "Alias for -memory")
+	repoAlias := fs.String("repo", "", "Alias for -memory")
+	branch := fs.String("branch", "", "Optional target branch (defaults to active HEAD branch)")
+	msg := fs.String("m", "", "Commit message")
+	treePath := fs.String("path", "", "Optional path inside memory tree (e.g. notes/spec.md)")
+	group := fs.String("group", "", "Optional Borg group ID for BRC-369 encryption")
+	publicFlag := fs.Bool("public", false, "Opt out of private-by-default CLKA encryption")
+	anchor := fs.Bool("anchor", false, "Anchor immediately on BSV")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON output")
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	bodyText := strings.TrimSpace(strings.Join(pos, " "))
+	if bodyText == "" {
+		return errors.New("usage: nektar remember \"<fact or decision>\" [-memory <name>] [-public] [-anchor] [--json]")
+	}
+	dir := resolveMemoryDataDir(*dataDir, *netName)
+	targetMem := resolveActiveMemory(dir, firstNonEmptyCLI(*memFlag, *shardAlias, *repoAlias))
+	targetBr := resolveActiveBranch(dir, *branch)
+
+	if info, ok := detectDaemon(*dataDir, *netName); ok {
+		out, cErr := callLiveTool(info, "remember", map[string]any{
+			"memory":        targetMem,
+			"shard":         targetMem,
+			"branch":        targetBr,
+			"path":          strings.TrimSpace(*treePath),
+			"text":          bodyText,
+			"commitMessage": strings.TrimSpace(*msg),
+			"borgGroup":     *group,
+			"public":        *publicFlag,
+			"autoAnchor":    *anchor,
+		})
+		if cErr != nil {
+			return cErr
+		}
+		if *asJSON {
+			return printJSON(out)
+		}
+		return printRememberHumanSummary(out, targetMem)
+	}
+
+	ctx := context.Background()
+	rt, err := openRuntime(ctx, *netName, dir, DefaultLocalPort)
+	if err != nil {
+		return err
+	}
+	defer rt.closeFn()
+	res, err := rt.mem.Remember(ctx, memory.RememberInput{
+		Shard:         targetMem,
+		Branch:        targetBr,
+		Path:          strings.TrimSpace(*treePath),
+		Text:          bodyText,
+		CommitMessage: strings.TrimSpace(*msg),
+		BorgGroup:     *group,
+		Public:        *publicFlag,
+		AutoAnchor:    *anchor,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	raw, _ := json.Marshal(res)
+	var m map[string]any
+	_ = json.Unmarshal(raw, &m)
+	return printRememberHumanSummary(m, targetMem)
+}
+
+func printRememberHumanSummary(out any, fallbackMem string) error {
+	m, ok := out.(map[string]any)
+	if !ok {
+		return printJSON(out)
+	}
+	memName, _ := m["shard"].(string)
+	if memName == "" {
+		memName = fallbackMem
+	}
+	var seq int64
+	if f, ok := m["seq"].(float64); ok {
+		seq = int64(f)
+	}
+	commitHash, _ := m["commitHash"].(string)
+	shortCommit := commitHash
+	if len(shortCommit) > 12 {
+		shortCommit = shortCommit[:12]
+	}
+	vis := "private"
+	if enc, ok := m["encrypted"].(bool); ok && !enc {
+		vis = "public"
+	}
+	anchorNote := "signed · queued for BSV batch anchor"
+	if anc, ok := m["anchor"].(map[string]any); ok {
+		if txid, _ := anc["txId"].(string); txid != "" {
+			anchorNote = "anchored on BSV tx " + txid
+		}
+	}
+	fmt.Printf("✓ Remembered %s#%d (commit %s, %s, %s)\n", memName, seq, shortCommit, vis, anchorNote)
+	return nil
 }
 
 func cmdProve(args []string) error {
@@ -317,13 +426,14 @@ func cmdVerify(args []string) error {
 	netName := fs.String("network", "", "Network for SPV verification (testnet|main|memory)")
 	offlineStructural := fs.Bool("offline-structural", false, "Skip witnessed PoW header verification on .nkt capsules / bundles")
 	dataDir := fs.String("data-dir", "", "Data directory override")
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON output")
 	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
 	}
 
 	if bp := strings.TrimSpace(*bundlePath); bp != "" {
-		return verifyAuditBundleFileCLI(bp, *netName, *offlineStructural, *trustedDAGRoot)
+		return verifyAuditBundleFileCLI(bp, *netName, *offlineStructural, *trustedDAGRoot, *asJSON)
 	}
 
 	target := strings.TrimSpace(*token)
@@ -333,6 +443,11 @@ func cmdVerify(args []string) error {
 
 	if outPath := strings.TrimSpace(*exportBundle); outPath != "" {
 		return exportAuditBundleFileCLI(target, outPath, *dataDir)
+	}
+
+	// 0. Standalone .receipt.json / AuditBundle JSON file on disk (zero daemon / zero SQLite required!)
+	if isAuditBundleFileOnDisk(target) {
+		return verifyAuditBundleFileCLI(target, *netName, *offlineStructural, *trustedDAGRoot, *asJSON)
 	}
 
 	// 1. Box execution receipt token (nektarx1.*)
@@ -575,18 +690,56 @@ func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) erro
 	return nil
 }
 
-func verifyAuditBundleFileCLI(filePath, netFlag string, offlineStructural bool, trustedDAGRoot string) error {
-	netName := strings.TrimSpace(netFlag)
-	if netName == "" {
-		netName = envOr("NEKTAR_NETWORK", "testnet")
+func isAuditBundleFileOnDisk(p string) bool {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return false
 	}
+	st, err := os.Stat(p)
+	if err != nil || st.IsDir() || st.Size() == 0 || st.Size() > 16<<20 {
+		return false
+	}
+	lower := strings.ToLower(p)
+	if !strings.HasSuffix(lower, ".json") {
+		return false
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return false
+	}
+	var probe struct {
+		ReceiptToken string          `json:"receiptToken"`
+		BundleHash   string          `json:"bundleHash"`
+		Receipt      json.RawMessage `json:"receipt"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return false
+	}
+	return probe.ReceiptToken != "" || probe.BundleHash != "" || len(probe.Receipt) > 2
+}
+
+func verifyAuditBundleFileCLI(filePath, netFlag string, offlineStructural bool, trustedDAGRoot string, asJSON bool) error {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
 		return err
 	}
 	var bundle memory.AuditBundle
 	if err := json.Unmarshal(raw, &bundle); err != nil {
-		return fmt.Errorf("parse AuditBundle JSON: %w", err)
+		return fmt.Errorf("parse receipt JSON (%s): %w", filePath, err)
+	}
+	explicitNet := strings.TrimSpace(netFlag)
+	netName := explicitNet
+	if netName == "" {
+		netName = strings.TrimSpace(os.Getenv("NEKTAR_NETWORK"))
+	}
+	if netName == "" {
+		netName = strings.TrimSpace(bundle.Receipt.Network)
+	}
+	if netName == "" {
+		netName = strings.TrimSpace(bundle.Network)
+	}
+	if netName == "" {
+		netName = "testnet"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -597,18 +750,76 @@ func verifyAuditBundleFileCLI(filePath, netFlag string, offlineStructural bool, 
 	ver, err := memory.VerifyAuditBundle(ctx, &bundle, memory.AuditVerifyOptions{
 		Tracker:              tracker,
 		OfflineStructural:    memoryMode,
+		AllowUnanchored:      offlineStructural || strings.EqualFold(netName, "memory"),
+		ExpectedNetwork:      explicitNet,
 		TrustedPolicyDAGRoot: strings.TrimSpace(trustedDAGRoot),
 	})
 	if err != nil {
 		return err
 	}
-	if err := printJSON(ver); err != nil {
-		return err
+	if asJSON {
+		if err := printJSON(ver); err != nil {
+			return err
+		}
+	} else {
+		printAuditBundleHumanVerdict(filePath, &bundle, ver)
 	}
 	if !ver.OK {
-		return fmt.Errorf("AuditBundle verification failed: %s", ver.Reason)
+		return fmt.Errorf("receipt verification failed: %s", ver.Reason)
 	}
 	return nil
+}
+
+func printAuditBundleHumanVerdict(filePath string, bundle *memory.AuditBundle, ver *memory.AuditBundleVerification) {
+	if !ver.OK {
+		fmt.Printf("✗ INVALID RECEIPT — %s\n", filePath)
+		fmt.Printf("  Reason:  %s\n", ver.Reason)
+		return
+	}
+	effNet := strings.TrimSpace(bundle.Receipt.Network)
+	if effNet == "" {
+		effNet = strings.TrimSpace(bundle.Network)
+	}
+	badge := "VERIFIED (MINED BSV SPV)"
+	switch {
+	case ver.CitationsDraft > 0:
+		badge = "VERIFIED (SIGNED DRAFT — UNANCHORED)"
+	case ver.CitationsBroadcast > 0:
+		badge = "VERIFIED (BROADCAST — SPV INPUT ANCESTRY CONFIRMED)"
+	case strings.EqualFold(effNet, "memory"):
+		badge = "VERIFIED (LOCAL MEMORY CHAIN)"
+	}
+	fmt.Printf("✓ %s — %s\n", badge, filePath)
+	if effNet != "" {
+		fmt.Printf("  Network:    %s\n", effNet)
+	}
+	if bundle.Receipt.IssuerPub != "" {
+		fmt.Printf("  Issuer:     %s\n", bundle.Receipt.IssuerPub)
+	}
+	if strings.TrimSpace(bundle.Receipt.Answer) != "" {
+		fmt.Printf("  Answer:     %s\n", strings.TrimSpace(bundle.Receipt.Answer))
+	}
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
+		ev, ok := bundle.Citations[key]
+		if !ok {
+			continue
+		}
+		anchorDesc := "unanchored signed draft"
+		if ev.Proof != nil && ev.Proof.Anchor.TxID != "" {
+			if bh := memory.ExtractBlockHeightFromBEEF(ev.Proof.AnchorBEEF); bh > 0 {
+				anchorDesc = fmt.Sprintf("tx %s · block #%d", ev.Proof.Anchor.TxID, bh)
+			} else {
+				anchorDesc = fmt.Sprintf("tx %s · broadcast", ev.Proof.Anchor.TxID)
+			}
+		}
+		quote := strings.TrimSpace(string(ev.Data))
+		if len(quote) > 120 {
+			quote = quote[:120] + "…"
+		}
+		fmt.Printf("  Citation:   %s (%s)\n              %q\n", key, anchorDesc, quote)
+	}
+	fmt.Printf("  TruthNote:  %s\n", ver.TruthNote)
 }
 
 func exportAuditBundleFileCLI(tok, outPath, dataDir string) error {

@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+
 	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
@@ -453,4 +455,126 @@ func (a *App) handleA2A(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": result})
 	})
 	a.withPaywall(toolName, exec).ServeHTTP(w, r)
+}
+
+func (a *App) handleVerifyAuditBundle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Accept, Content-Type")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if !a.allowVerifyIP(r) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+		return
+	}
+	releaseVerify, ok := a.acquireVerifySlot(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "verification capacity busy; retry shortly"})
+		return
+	}
+	defer releaseVerify()
+	a.verifyViews.Add(1)
+
+	var bundle memory.AuditBundle
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&bundle); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "verdict": "red", "error": "invalid .receipt.json payload: " + err.Error()})
+		return
+	}
+	netName := ""
+	memoryMode := false
+	var tracker chaintracker.ChainTracker
+	if a.mem != nil && a.mem.Chain() != nil {
+		netName = a.mem.Chain().Network()
+		memoryMode = netName == "memory"
+		tracker = a.mem.Chain().Tracker()
+	}
+	ver, err := memory.VerifyAuditBundle(r.Context(), &bundle, memory.AuditVerifyOptions{
+		Tracker:           tracker,
+		OfflineStructural: memoryMode,
+		AllowUnanchored:   memoryMode,
+		ExpectedNetwork:   netName,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "verdict": "red", "error": err.Error()})
+		return
+	}
+	if a.denyList != nil && ver != nil {
+		if reason, blocked := a.denyList.Check(policy.DenyKindSHA256, ver.ReceiptHash); blocked {
+			a.denyList.WriteHTTP451(w, reason)
+			return
+		}
+		if bundle.Receipt.IssuerPub != "" {
+			if reason, blocked := a.denyList.Check(policy.DenyKindPubKey, bundle.Receipt.IssuerPub); blocked {
+				a.denyList.WriteHTTP451(w, reason)
+				return
+			}
+		}
+		for _, ev := range bundle.Citations {
+			anchorTxID := ""
+			if ev.Proof != nil {
+				anchorTxID = ev.Proof.Anchor.TxID
+			}
+			for _, pair := range [][2]string{
+				{policy.DenyKindTxID, anchorTxID},
+				{policy.DenyKindSHA256, ev.Leaf},
+				{policy.DenyKindSHA256, ev.CommitHash},
+			} {
+				if pair[1] != "" {
+					if reason, blocked := a.denyList.Check(pair[0], pair[1]); blocked {
+						a.denyList.WriteHTTP451(w, reason)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	citations := make([]map[string]any, 0, len(bundle.Receipt.FragmentRefs))
+	for _, ref := range bundle.Receipt.FragmentRefs {
+		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
+		ev, exists := bundle.Citations[key]
+		if !exists {
+			continue
+		}
+		txid := ""
+		var height int64
+		if ev.Proof != nil {
+			txid = ev.Proof.Anchor.TxID
+			height = memory.ExtractBlockHeightFromBEEF(ev.Proof.AnchorBEEF)
+		}
+		preview := strings.TrimSpace(string(ev.Data))
+		if len(preview) > 240 {
+			preview = preview[:240] + "…"
+		}
+		citations = append(citations, map[string]any{
+			"shard":           ev.Shard,
+			"seq":             ev.Seq,
+			"anchorTxId":      txid,
+			"blockHeight":     height,
+			"commitHash":      ev.CommitHash,
+			"unanchoredDraft": ev.UnanchoredDraft,
+			"preview":         preview,
+		})
+	}
+	effNet := bundle.Receipt.Network
+	if effNet == "" {
+		effNet = bundle.Network
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           ver.OK,
+		"verdict":      ver.Verdict,
+		"reason":       ver.Reason,
+		"bundleHash":   ver.BundleHash,
+		"receiptHash":  ver.ReceiptHash,
+		"receiptToken": bundle.ReceiptToken,
+		"network":      effNet,
+		"issuerPub":    bundle.Receipt.IssuerPub,
+		"answer":       bundle.Receipt.Answer,
+		"claims":       bundle.Receipt.GroundedClaims,
+		"citations":    citations,
+		"verification": ver,
+		"truthNote":    ver.TruthNote,
+	})
 }

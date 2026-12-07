@@ -40,12 +40,13 @@ type ApplyResult struct {
 
 // Options configures a dock Apply or Uninstall run.
 type Options struct {
-	Home      string
-	ExePath   string
-	LiveURL   string
-	Token     string
-	Dry       bool
-	Uninstall bool
+	Home         string
+	ExePath      string
+	LiveURL      string
+	Token        string
+	EnableMarket bool
+	Dry          bool
+	Uninstall    bool
 }
 
 type jsonTarget struct {
@@ -219,12 +220,17 @@ func DetectAll(home string) []ClientStatus {
 	return out
 }
 
-func entryPayload(t jsonTarget, exePath, mcpURL, tok string) any {
+func entryPayload(t jsonTarget, exePath, mcpURL, tok string, enableMarket bool) any {
+	mcpArgs := []string{"mcp"}
+	if enableMarket {
+		mcpArgs = append(mcpArgs, "--enable-market")
+	}
 	switch t.Mode {
 	case "vscode":
-		return map[string]any{"type": "stdio", "command": exePath, "args": []string{"mcp"}}
+		return map[string]any{"type": "stdio", "command": exePath, "args": mcpArgs}
 	case "opencode":
-		return map[string]any{"type": "local", "command": []string{exePath, "mcp"}, "enabled": true}
+		cmd := append([]string{exePath}, mcpArgs...)
+		return map[string]any{"type": "local", "command": cmd, "enabled": true}
 	case "http":
 		e := map[string]any{"type": "http", "url": mcpURL}
 		if tok != "" {
@@ -238,7 +244,7 @@ func entryPayload(t jsonTarget, exePath, mcpURL, tok string) any {
 		}
 		return e
 	default:
-		return map[string]any{"command": exePath, "args": []string{"mcp"}}
+		return map[string]any{"command": exePath, "args": mcpArgs}
 	}
 }
 
@@ -355,7 +361,7 @@ func Apply(opts Options, targets []string) []ApplyResult {
 
 func applyJSONTarget(home, exePath, mcpURL string, t jsonTarget, opts Options) (ApplyResult, bool) {
 	res := ApplyResult{Client: t.ID, Label: t.Label, Level: t.Tier, Files: []string{t.Path}}
-	entry := entryPayload(t, exePath, mcpURL, opts.Token)
+	entry := entryPayload(t, exePath, mcpURL, opts.Token, opts.EnableMarket)
 	changed, mErr := MergeOrRemoveJSONEntry(t.Path, t.RootKey, "nektar", entry, opts.Dry, opts.Uninstall)
 	if mErr != nil {
 		res.Error = mErr.Error()

@@ -129,13 +129,16 @@ func (a *App) registerDiscoveryAndToolRoutes(mux *http.ServeMux) {
 			"minSupportedVersion": buildinfo.MinSupportedAPIVersion,
 			"wireVersion":         buildinfo.MarketWireVersion,
 			"network":             a.mem.Chain().Network(),
+			"marketEnabled":       a.MarketEnabled(),
 		})
 	}
 	mux.HandleFunc("GET /v1/health", healthHandler)
 	mux.HandleFunc("GET /healthz", healthHandler)
 	mux.HandleFunc("GET /readyz", a.handleReadyz)
 	mux.Handle("GET /v1/status", a.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, BuildStatus(r.Context(), a.mem, a.mkt))
+		st := BuildStatus(r.Context(), a.mem, a.mkt)
+		st["marketEnabled"] = a.MarketEnabled()
+		writeJSON(w, http.StatusOK, st)
 	})))
 	mux.HandleFunc("GET /.well-known/nektar", a.handleWellKnownNektar)
 	mux.HandleFunc("POST /.well-known/auth", a.handleBRC104Handshake)

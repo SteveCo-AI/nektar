@@ -20,6 +20,7 @@ func cmdMCP(args []string) error {
 	netName := fs.String("network", "", "Network override")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	direct := fs.Bool("direct", false, "Force in-process stdio MCP instead of bridging to a running daemon")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental market/box/network MCP tools (10-tool agent profile)")
 	_ = fs.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -56,10 +57,11 @@ func cmdMCP(args []string) error {
 		// Auto-spawn a shared background daemon on demand so IDE/agent windows never collide on instance.lock!
 		if effNet != "memory" && os.Getenv("NEKTAR_MCP_NO_AUTOSTART") != "1" && os.Getenv("NEKTAR_EPHEMERAL") != "1" {
 			if info, err := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
-				Network: effNet,
-				Confirm: effConfirm,
-				DataDir: effDir,
-				Quiet:   true,
+				Network:      effNet,
+				Confirm:      effConfirm,
+				DataDir:      effDir,
+				EnableMarket: *enableMarket,
+				Quiet:        true,
 			}); err == nil && info != nil {
 				return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, pinNet, os.Stdin, os.Stdout)
 			}
@@ -94,7 +96,7 @@ func cmdMCP(args []string) error {
 	broker := market.NewBroker(rt.mem, rt.mkt, rt.disc, market.BrokerConfig{
 		Matcher: buildJevMatcherFromEnv(rt.mem.Chain().Network()),
 	})
-	tb := server.NewToolbox(rt.mem, rt.mkt, broker, rt.disc, nil, envOr("NEKTAR_TOOL_PROFILE", "agent"))
+	tb := server.NewToolbox(rt.mem, rt.mkt, broker, rt.disc, nil, resolveDefaultToolProfile(*enableMarket))
 	srv := server.NewMCPServerWithToolbox(tb)
 	return srv.Run(ctx, &mcp.StdioTransport{})
 }

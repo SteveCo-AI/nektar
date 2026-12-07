@@ -73,8 +73,9 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	}
 
 	out := map[string]any{
-		"network":   a.mem.Chain().Network(),
-		"model":     "nektar/v0.1-go",
+		"network":       a.mem.Chain().Network(),
+		"marketEnabled": a.MarketEnabled(),
+		"model":         "nektar/v0.1-go",
 		"pub":       shortStr(a.mem.Chain().IdentityPubHex(), 20),
 		"uptimeSec": int64(time.Since(a.startedAt).Seconds()),
 		"hub":       a.buildDashboardHubState(cutoff24h), //nolint:contextcheck // hub.Store has no context parameter

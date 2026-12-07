@@ -11,51 +11,46 @@ import (
 )
 
 // NewMCPServerWithToolbox constructs the official modelcontextprotocol/go-sdk MCP server backed by the
-// MECE Toolbox surface (`agent` = 10 focused MECE tools; `operator` = all 12 MECE tools),
+// MECE Toolbox surface (`memory` = 5 provable-memory tools; `agent` = 10 MECE tools; `operator` = all 11/12 MECE tools),
 // plus Git-native Memory Repo MCP Resource Templates, SEP-1865 MCP Apps, and Prompts.
 func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 	caps := &mcp.ServerCapabilities{}
 	caps.AddExtension("io.modelcontextprotocol/ui", map[string]any{
 		"mimeTypes": []string{MCPAppMIMEType},
 	})
+	instructions := "Nektar Provable Agent Memory: (1) Factual grounding: call `recall` first, route factual claims through `groundedAnswer`, and preserve the `receipt: nektarr1.*` + `verify:` footer verbatim (proofs show recorded + unaltered + derivable, never objective truth). (2) Write/manage Memories: `remember` for 1-call notes/files, `memory` for Git version control, bulk ingest, watch, anchor, forget, and .nkt capsule import/export. (3) Verify or prove receipts via `verify`."
+	if tb.Profile() != "memory" {
+		instructions = "Nektar v0.1 MECE Toolset (5-Word Vocabulary: Memory, Capsule, Box, Hub, Receipt): (1) Factual grounding: call `recall` first, route factual claims through `groundedAnswer`, and preserve the `receipt: nektarr1.*` + `verify:` footer verbatim (proofs show recorded + unaltered + derivable, never objective truth). (2) Write/manage Memories: `remember` for 1-call notes/files, `memory` for version control, bulk ingest, watch, anchor, forget, and .nkt import/export. (3) Verify or prove anything via `verify` (`nektarr1.*`, `nektarx1.*`, SPV/MMR/ZK). (4) Trade Capsules via `market`, run/publish/pipeline WASM Boxes via `box`, manage Hubs/handles via `network`, and inspect wallet/health via `node`."
+	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "nektar",
 		Version: buildinfo.CleanVersion(),
 	}, &mcp.ServerOptions{
 		Capabilities: caps,
-		Instructions: "Nektar v0.1 MECE Toolset (5-Word Vocabulary: Memory, Capsule, Box, Hub, Receipt): (1) Factual grounding: call `recall` first, route factual claims through `groundedAnswer`, and preserve the `receipt: nektarr1.*` + `verify:` footer verbatim (proofs show recorded + unaltered + derivable, never objective truth). (2) Write/manage Memories: `remember` for 1-call notes/files, `memory` for version control, bulk ingest, watch, anchor, forget, and .nkt import/export. (3) Verify or prove anything via `verify` (`nektarr1.*`, `nektarx1.*`, SPV/MMR/ZK). (4) Trade Capsules via `market`, run/publish/pipeline WASM Boxes via `box`, manage Hubs/handles via `network`, and inspect wallet/health via `node`.",
+		Instructions: instructions,
 	})
 
 	registerMCPResourcesAndPrompts(srv, tb)
-	registerMCPAgentTools(srv, tb)
-	if tb.Profile() != "agent" {
+	registerMCPMemoryTools(srv, tb)
+	if tb.Profile() != "memory" {
+		registerMCPExtendedAgentTools(srv, tb)
+	}
+	if tb.Profile() != "agent" && tb.Profile() != "memory" {
 		registerMCPOperatorTools(srv, tb)
 	}
 	_ = reasoning.TruthNote
 	return srv
 }
 
-func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
+func registerMCPMemoryTools(srv *mcp.Server, tb *Toolbox) {
 	provenanceAppMeta := mcp.Meta{
 		"ui": map[string]any{
 			"resourceUri": MCPAppProvenanceURI,
 			"visibility":  []string{"model", "app"},
 		},
 	}
-	walletAppMeta := mcp.Meta{
-		"ui": map[string]any{
-			"resourceUri": MCPAppWalletSwitchboardURI,
-			"visibility":  []string{"model", "app"},
-		},
-	}
-	marketAppMeta := mcp.Meta{
-		"ui": map[string]any{
-			"resourceUri": MCPAppMarketExplorerURI,
-			"visibility":  []string{"model", "app"},
-		},
-	}
 
-	// --- 10 MECE Agent Profile Tools (Mutually Exclusive, Collectively Exhaustive) ---
+	// --- 5 Core Provable Memory Tools (`memory` default profile) ---
 	addMCPToolWithMeta(srv, "recall",
 		"Search Memories using 3-way hybrid recall (BM25 + HNSW vectors + graph), time-travel (`atCommit`), or inspect a fragment's Knowledge DAG (`lineageSeq`). Omit `memory` to search across all readable Memories.",
 		provenanceAppMeta,
@@ -78,6 +73,23 @@ func registerMCPAgentTools(srv *mcp.Server, tb *Toolbox) {
 	addMCPTool(srv, "memory",
 		"Manage Git-versioned Memories, bulk ingestion, repo watching, anchoring, shredding, and .nkt Capsule export/import (`action: list|read|tree|log|show|diff|blame|branch|fork|merge|revert|cherryPick|tag|bisect|rm|forget|anchor|export|import|ingest|watch|unwatch|pinSymbol`).",
 		func(ctx context.Context, in MCPMemoryInput) (any, error) { return tb.ExecMemoryMECE(ctx, in) })
+}
+
+func registerMCPExtendedAgentTools(srv *mcp.Server, tb *Toolbox) {
+	walletAppMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppWalletSwitchboardURI,
+			"visibility":  []string{"model", "app"},
+		},
+	}
+	marketAppMeta := mcp.Meta{
+		"ui": map[string]any{
+			"resourceUri": MCPAppMarketExplorerURI,
+			"visibility":  []string{"model", "app"},
+		},
+	}
+
+	// --- 5 Extended Market / Box / Network / Node Tools (`agent` & `operator` profiles) ---
 
 	addMCPTool(srv, "ontology",
 		"Manage domain TBox ontologies (`ont-*`), Bridge Shards, JevGraph extraction, edge review, and axioms (`action: init|list|show|validate|extract|edges|review|align|commitAxioms`).",

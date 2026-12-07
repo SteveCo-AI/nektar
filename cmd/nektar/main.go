@@ -41,30 +41,45 @@ func syncBuildVersion() {
 	Version = buildinfo.CleanVersion()
 }
 
-// canonicalCLICommands defines the exact 13 MECE top-level commands shown in `nektar --help`.
+// defaultCLICommands defines the 10 core Provable Agent Memory commands shown in `nektar --help`.
+var defaultCLICommands = []string{
+	"serve", "up", "down", "dock",
+	"remember", "recall", "prove", "verify",
+	"status", "wallet",
+}
+
+// extendedCLICommands defines advanced Git VCS, diagnostics, and experimental market/hub commands
+// shown in `nektar help --all` (all remain callable at all times).
+var extendedCLICommands = []string{
+	"mem", "doctor", "market", "box", "hub", "handle", "ops",
+}
+
+// canonicalCLICommands registers all user-callable top-level CLI commands (core + extended).
 var canonicalCLICommands = map[string]func([]string) error{
-	"up":     cmdUp,
-	"down":   cmdStop,
-	"status": cmdStatus,
-	"doctor": cmdDoctor,
-	"mem":    cmdMem,
-	"market": cmdMarket,
-	"box":    cmdSkill,
-	"hub":    cmdHub,
-	"verify": cmdVerify,
-	"wallet": cmdWallet,
-	"handle": cmdHandle,
-	"dock":   cmdDock,
-	"ops":    cmdOps,
+	"serve":    cmdServe,
+	"up":       cmdUp,
+	"down":     cmdStop,
+	"dock":     cmdDock,
+	"remember": cmdRemember,
+	"recall":   cmdRecall,
+	"prove":    cmdProve,
+	"verify":   cmdVerify,
+	"status":   cmdStatus,
+	"wallet":   cmdWallet,
+	"mem":      cmdMem,
+	"doctor":   cmdDoctor,
+	"market":   cmdMarket,
+	"box":      cmdSkill,
+	"hub":      cmdHub,
+	"handle":   cmdHandle,
+	"ops":      cmdOps,
 }
 
 // runtimeEntrypoints preserves machine-invoked protocol/infra entrypoints
-// (IDE stdio `nektar mcp`, IDE `nektar hook`, systemd/Docker `nektar serve` / `nektar service`, CI `nektar version`)
-// without polluting the 13-command user-facing `nektar --help`.
+// (IDE stdio `nektar mcp`, IDE `nektar hook`, systemd/Docker `nektar service`, CI `nektar version`).
 var runtimeEntrypoints = map[string]func([]string) error{
 	"mcp":     cmdMCP,
 	"hook":    cmdHook,
-	"serve":   cmdServe,
 	"service": cmdService,
 	"version": cmdVersion,
 }
@@ -88,8 +103,16 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
-	if cmd == "-h" || cmd == "--help" || cmd == "help" {
+	if cmd == "-h" || cmd == "--help" || cmd == "--help-all" || cmd == "help" {
+		if cmd == "--help-all" {
+			printUsageAll()
+			os.Exit(0)
+		}
 		if len(args) > 0 {
+			if args[0] == "-a" || args[0] == "--all" || args[0] == "all" {
+				printUsageAll()
+				os.Exit(0)
+			}
 			if subFn, subOK := resolveCLICommand(args[0]); subOK {
 				helpArgs := append([]string(nil), args[1:]...)
 				helpArgs = append(helpArgs, "--help")
@@ -100,7 +123,11 @@ func main() {
 				os.Exit(0)
 			}
 		}
-		printUsage()
+		if envMarketEnabled() {
+			printUsageAll()
+		} else {
+			printUsage()
+		}
 		os.Exit(0)
 	}
 	if cmd == "-v" || cmd == "--version" {
@@ -125,30 +152,55 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Println(`nektar v0.1 — Versioned Memories, tradable Capsules, pay-per-call WASM Boxes & verifiable Receipts
+	fmt.Println(`nektar v0.1 — Provable memory & offline-verifiable receipts for AI agents
 
-Usage: nektar <command> [subcommand] [flags]
+Usage: nektar <command> [flags]
 
-Lifecycle & Diagnostics:
-  up          Start Nektar daemon & auto-dock AI apps (--mainnet --confirm I_UNDERSTAND | --wallet client | --offline | --foreground | --open)
-  down        Stop running Nektar daemon (--uninstall-service)
-  status      Show live node identity, network, wallet balance, Memories & SpendGuard
+Server & AI Integration:
+  serve       Run Nektar MCP & HTTP server in foreground (127.0.0.1:18430 testnet | :18420 mainnet)
+  up          Start background Nektar daemon & auto-dock AI apps (--mainnet --confirm I_UNDERSTAND | --offline)
+  down        Stop running background Nektar daemon (--uninstall-service)
+  dock        Connect AI apps & MCP clients (Claude, Cursor, Codex, VS Code, OpenAI…)
+
+Provable Memory Loop (remember -> anchor -> prove -> verify):
+  remember    Store a signed memory fact or file (auto-batched to BSV)
+  recall      Search memories with hybrid BM25 + semantic + time-travel recall
+  prove       Generate a standalone third-party receipt file (.receipt.json) for a query or token
+  verify      Verify a .receipt.json file, nektarr1.* token, or .nkt capsule offline
+
+Node & Funding:
+  status      Show live node identity, network, wallet balance & anchored Memories
+  wallet      BRC-100 wallet & network profile: status | address | fund | sync | sweep | network
+
+Run 'nektar <command> --help' for options, or 'nektar help --all' for Git VCS (mem) & experimental market/hub commands.`)
+}
+
+func printUsageAll() {
+	printUsage()
+	fmt.Println(`
+Advanced VCS, Diagnostics & Experimental Infrastructure (--enable-market):
+  mem         Git-style Memory VCS, branches, merge, diff, ingest, watch & embeddings (` + "`nektar mem --help`" + `)
   doctor      Run health & pre-flight checks (--mainnet | --hub | --strict)
+  market      Experimental Capsule market: search | buy | sell | standing | ticker | policy (` + "`nektar market --help`" + `)
+  box         Experimental pay-per-call WASM Boxes: list | publish | call | run | pack | pipeline (` + "`nektar box --help`" + `)
+  hub         Experimental Discovery Hubs & overlay infra: list | join | leave | up | down | status
+  handle      Experimental human identity (<name>@nektar.run): claim | show | resolve | rotate
+  ops         Maintenance: backup | service | zk | seed | version | upgrade`)
+}
 
-Knowledge, Market & Execution:
-  mem         Memories, Git-style VCS, recall, ingest, code-watch, embeddings & ontology (` + "`nektar mem --help`" + `)
-  market      Capsule market: search | buy | sell | standing | ticker | policy (` + "`nektar market --help`" + `)
-  box         Pay-per-call WASM Boxes & pipelines: list | publish | call | run | pack | pipeline (` + "`nektar box --help`" + `)
-  verify      Verify a Memory Receipt (nektarr1.*), Box Receipt (nektarx1.*), .nkt Capsule, or chain
+func envMarketEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_ENABLE_MARKET")))
+	return v == "1" || v == "true" || v == "yes"
+}
 
-Network, Identity & Integrations:
-  hub         Discovery Hubs & infra: list | join | leave | up | down | status | logs | run | canary | moderate | bstore-provider | payee
-  wallet      BRC-100 wallet, network switch & covenants: status | address | sync | fund | send | sweep | network | vault | bond
-  handle      Human identity (<name>@nektar.run): claim | show | resolve | rotate | retire | kill | domain-docs
-  dock        Auto-wire AI apps (Claude, Cursor, Codex, VS Code, Hermes…) + hook | mcp
-  ops         Maintenance: backup | service | zk | seed | version | upgrade
-
-Run 'nektar <command> --help' for subcommands and options.`)
+func resolveDefaultToolProfile(enableMarket bool) string {
+	if p := strings.TrimSpace(os.Getenv("NEKTAR_TOOL_PROFILE")); p != "" {
+		return p
+	}
+	if enableMarket {
+		return "agent"
+	}
+	return "memory"
 }
 
 func envOr(key, fallback string) string {

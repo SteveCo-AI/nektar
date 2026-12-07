@@ -32,20 +32,22 @@ func cmdServe(args []string) error {
 }
 
 type serveOptions struct {
-	addr      string
-	withHub   bool
-	hubListen string
-	netName   string
-	dataDir   string
-	ephemeral bool
-	publicURL string
-	hosts     string
+	addr         string
+	withHub      bool
+	enableMarket bool
+	hubListen    string
+	netName      string
+	dataDir      string
+	ephemeral    bool
+	publicURL    string
+	hosts        string
 }
 
 func parseServeFlags(args []string) (serveOptions, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420 main | 127.0.0.1:18430 testnet)")
 	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Also start co-process bare-origin LightBSV Overlay Host")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile")
 	hubListen := fs.String("hub-listen", "", "Bare-origin listen address for co-process LightBSV Overlay Host")
 	getNet := registerNetworkFlags(fs, "")
 	confirmFlag := fs.String("confirm", "", "Mainnet acknowledgement (pass I_UNDERSTAND with --network main)")
@@ -106,15 +108,17 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	if *ephemeral {
 		_ = os.Setenv("NEKTAR_EPHEMERAL", "1")
 	}
+	marketOn := *enableMarket || *withHub
 	return serveOptions{
-		addr:      resolvedAddr,
-		withHub:   *withHub,
-		hubListen: resolvedHubListen,
-		netName:   netOverride,
-		dataDir:   *dataDir,
-		ephemeral: *ephemeral,
-		publicURL: *publicURLFlag,
-		hosts:     *hostsFlag,
+		addr:         resolvedAddr,
+		withHub:      *withHub,
+		enableMarket: marketOn,
+		hubListen:    resolvedHubListen,
+		netName:      netOverride,
+		dataDir:      *dataDir,
+		ephemeral:    *ephemeral,
+		publicURL:    *publicURLFlag,
+		hosts:        *hostsFlag,
 	}, nil
 }
 
@@ -138,22 +142,24 @@ func buildTxSettledChecker(ctx context.Context, rt *runtimeBundle) func(string) 
 	}
 }
 
-func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSettled func(string) bool, wg *sync.WaitGroup) {
-	if rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() == "memory" {
-		if obRep, oErr := market.ReconcileObligations(ctx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
-			log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
-				obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
-		}
-	} else {
-		wg.Go(func() {
-			if obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
+func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSettled func(string) bool, enableMarket bool, wg *sync.WaitGroup) {
+	if enableMarket {
+		if rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() == "memory" {
+			if obRep, oErr := market.ReconcileObligations(ctx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
 				log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
 					obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
-				if bus := rt.mem.EventBus(); bus != nil {
-					bus.Publish("system:reconcile", "reconciled", obRep.Checked)
-				}
 			}
-		})
+		} else {
+			wg.Go(func() {
+				if obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
+					log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
+						obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
+					if bus := rt.mem.EventBus(); bus != nil {
+						bus.Publish("system:reconcile", "reconciled", obRep.Checked)
+					}
+				}
+			})
+		}
 	}
 	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 {
 		wg.Go(func() {
@@ -399,7 +405,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		OperatorToken:       st.opTok,
 		OperatorPubKey:      strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")),
 		AllowedAgentPubKeys: parseCSVEnv("NEKTAR_ALLOWED_AGENT_PUBKEYS"),
-		ToolProfile:         envOr("NEKTAR_TOOL_PROFILE", "agent"),
+		ToolProfile:         resolveDefaultToolProfile(st.opts.enableMarket),
 		ToolPrices:        parseToolPricesEnv(os.Getenv("NEKTAR_TOOL_PRICES")),
 		OpenAIUpstream:    os.Getenv("NEKTAR_OPENAI_UPSTREAM"),
 		AnthropicUpstream: os.Getenv("NEKTAR_ANTHROPIC_UPSTREAM"),
@@ -412,6 +418,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		WorkflowClient:    st.wfClient,
 		WorkflowAdminURL:  "embedded://workflows.sqlite",
 		ExposeWalletWire:  os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
+		MarketDisabled:    !st.opts.enableMarket,
 	})
 	if err != nil {
 		return err
@@ -419,7 +426,11 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 	st.appRef.Store(app)
 	defer app.Close()
 
-	defer attachWorkflowClient(ctx, st.rt, broker, app, st.wfClient, st.wfClient.IsRunning)()
+	var wfAliveFn func() bool
+	if st.wfClient != nil {
+		wfAliveFn = st.wfClient.IsRunning
+	}
+	defer attachWorkflowClient(ctx, st.rt, broker, app, st.wfClient, wfAliveFn)()
 	wireChainCallbacks(ctx, st.rt, broker, st.hubNode)
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", st.opts.addr)
@@ -440,12 +451,16 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 			log.Printf("overlay host self-join warning (%s): %v", overlayOrigin, jErr)
 		}
 	}
-	broker.Start(ctx)
+	if st.opts.enableMarket {
+		broker.Start(ctx)
+	}
 	defer registerServeDaemonInfo(st.rt, actualPort, actualURL, st.apiTok)()
 
-	st.postBootWG.Go(func() {
-		runPostBootDiscovery(st.bgCtx, st.rt, broker)
-	})
+	if st.opts.enableMarket {
+		st.postBootWG.Go(func() {
+			runPostBootDiscovery(st.bgCtx, st.rt, broker)
+		})
+	}
 
 	printServeBanner(st.rt, app, bannerArgs{
 		actualURL: actualURL,
@@ -519,7 +534,7 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 			}
 		})
 	}
-	schedulePostBootSync(ctx, bgCtx, rt, isTxSettled, &postBootWG)
+	schedulePostBootSync(ctx, bgCtx, rt, isTxSettled, opts.enableMarket, &postBootWG)
 	defer startAnchorProofRefresher(ctx, rt.mem)()
 
 	var hubNode *hub.Node
@@ -543,15 +558,18 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	if tokErr != nil {
 		return tokErr
 	}
-	wfDataDir := rt.dataDir
-	if opts.ephemeral {
-		wfDataDir = ""
+	var wfClient *market.WorkflowClient
+	if opts.enableMarket {
+		wfDataDir := rt.dataDir
+		if opts.ephemeral {
+			wfDataDir = ""
+		}
+		wfClient, err = rt.mkt.StartWorkflows(ctx, wfDataDir)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rt.mkt.CloseWorkflows() }()
 	}
-	wfClient, err := rt.mkt.StartWorkflows(ctx, wfDataDir)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = rt.mkt.CloseWorkflows() }()
 
 	return runServeServer(ctx, serveRunState{
 		opts:        opts,

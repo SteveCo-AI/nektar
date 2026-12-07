@@ -33,8 +33,31 @@ func cmdRemember(args []string) error {
 	return cmdCommit(args)
 }
 
+func cmdProve(args []string) error {
+	fs := flag.NewFlagSet("prove", flag.ContinueOnError)
+	outPath := fs.String("o", "", "Write standalone .receipt.json bundle to file path")
+	memFlag := fs.String("memory", "", "Restrict query resolution to a specific memory")
+	seqFlag := fs.Int64("seq", 0, "Specific fragment sequence number within -memory")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	allowUnanchored := fs.Bool("allow-unanchored", false, "Allow exporting a signed unanchored draft bundle")
+	asJSON := fs.Bool("json", false, "Emit JSON metadata summary to stdout")
+	pos, err := parseMemoryArgs(fs, args)
+	if err != nil {
+		return err
+	}
+	_, _, _, _, _, _ = memFlag, seqFlag, netName, allowUnanchored, asJSON, pos
+	if len(pos) == 0 {
+		return errors.New("usage: nektar prove <query-or-nektarr1-token> [-memory <name>] [-seq <n>] [-o receipt.json]")
+	}
+	if strings.HasPrefix(strings.TrimSpace(pos[0]), "nektarr1.") && strings.TrimSpace(*outPath) != "" {
+		return exportAuditBundleFileCLI(strings.TrimSpace(pos[0]), strings.TrimSpace(*outPath), *dataDir)
+	}
+	return errors.New("nektar prove query resolution arrives in Phase 4; pass a nektarr1.* token with -o receipt.json")
+}
+
 func cmdCommit(args []string) error {
-	fs := flag.NewFlagSet("commit", flag.ExitOnError)
+	fs := flag.NewFlagSet("commit", flag.ContinueOnError)
 	memFlag := fs.String("memory", "", "Target memory name (defaults to active HEAD memory)")
 	shardAlias := fs.String("shard", "", "Alias for -memory")
 	repoAlias := fs.String("repo", "", "Alias for -memory")
@@ -150,7 +173,7 @@ func firstNonEmptyCLI(vals ...string) string {
 }
 
 func cmdRecall(args []string) error {
-	fs := flag.NewFlagSet("recall", flag.ExitOnError)
+	fs := flag.NewFlagSet("recall", flag.ContinueOnError)
 	memFlag := fs.String("memory", "", "Optional memory name (omit to search across all memories)")
 	shard := fs.String("shard", "", "Alias for -memory")
 	branch := fs.String("branch", "", "Optional branch name (defaults to main)")

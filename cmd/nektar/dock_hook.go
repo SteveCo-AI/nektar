@@ -41,6 +41,7 @@ func cmdDock(args []string) error {
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Pass --enable-market to docked MCP entries to expose experimental market/box tools")
 	posArgs, err := parseInterspersedFlags(fs, args)
 	if err != nil {
 		return err
@@ -82,12 +83,13 @@ func cmdDock(args []string) error {
 
 	dryMode := *dry || *dryRun
 	results := dock.Apply(dock.Options{
-		Home:      home,
-		ExePath:   exePath,
-		LiveURL:   liveURL,
-		Token:     tok,
-		Dry:       dryMode,
-		Uninstall: *uninstall,
+		Home:         home,
+		ExePath:      exePath,
+		LiveURL:      liveURL,
+		Token:        tok,
+		EnableMarket: *enableMarket,
+		Dry:          dryMode,
+		Uninstall:    *uninstall,
 	}, targets)
 
 	showProxy := false

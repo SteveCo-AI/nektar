@@ -42,6 +42,40 @@ func newMECETestToolbox(t *testing.T, profile string) *Toolbox {
 func TestMCPMECESurfaceAndTokenBudget(t *testing.T) {
 	ctx := context.Background()
 
+	// 0. Default `memory` profile MUST expose strictly the 5 core Provable Memory tools (no market/box/network/ontology/node/security).
+	tbMem := newMECETestToolbox(t, "memory")
+	srvMem := NewMCPServerWithToolbox(tbMem)
+	tm1, tm2 := mcp.NewInMemoryTransports()
+	if _, err := srvMem.Connect(ctx, tm1, nil); err != nil {
+		t.Fatalf("memory server connect: %v", err)
+	}
+	cliMem := mcp.NewClient(&mcp.Implementation{Name: "mem-profile-test", Version: "1.0"}, nil)
+	sessMem, err := cliMem.Connect(ctx, tm2, nil)
+	if err != nil {
+		t.Fatalf("memory client connect: %v", err)
+	}
+	defer func() { _ = sessMem.Close() }()
+	memToolsRes, err := sessMem.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("memory ListTools: %v", err)
+	}
+	wantMemTools := []string{"groundedAnswer", "memory", "recall", "remember", "verify"}
+	if len(memToolsRes.Tools) != len(wantMemTools) {
+		gotNames := make([]string, 0, len(memToolsRes.Tools))
+		for _, tl := range memToolsRes.Tools {
+			gotNames = append(gotNames, tl.Name)
+		}
+		t.Fatalf("expected exactly %d memory-profile MCP tools (%v), got %d (%v)", len(wantMemTools), wantMemTools, len(memToolsRes.Tools), gotNames)
+	}
+	for i, want := range wantMemTools {
+		if memToolsRes.Tools[i].Name != want {
+			t.Fatalf("memory profile tool[%d] = %q, want %q", i, memToolsRes.Tools[i].Name, want)
+		}
+	}
+	if tbMem.IsAllowedTool("security") || tbMem.IsAllowedTool("borgGroup") {
+		t.Fatal("memory profile must block operator-only security/borgGroup tools")
+	}
+
 	// 1. Agent profile MUST expose exactly 10 MECE tools, zero _app_* leakage, and compact schema JSON.
 	tbAgent := newMECETestToolbox(t, "agent")
 	srvAgent := NewMCPServerWithToolbox(tbAgent)

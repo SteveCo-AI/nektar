@@ -23,7 +23,7 @@ import (
 // ToolSpec describes one unified tool exposed across MCP, POST /v1/tools/{name}, GET /v1/tools, and A2A.
 type ToolSpec struct {
 	Name        string `json:"name"`
-	Profile     string `json:"profile"` // agent | operator
+	Profile     string `json:"profile"` // memory | agent | operator
 	Description string `json:"description"`
 }
 
@@ -37,7 +37,7 @@ type Toolbox struct {
 	watchdog        *autonomy.Watchdog
 	backupMgr       *backup.Manager
 	xray            *XRayTracker
-	profile         string // "agent" (10 MECE tools default) | "operator" (all 12 MECE tools)
+	profile         string // "memory" (5 core tools default) | "agent" (10 MECE tools) | "operator" (all 11/12 MECE tools)
 	httpClient      *http.Client
 	dataDir         string
 	sessionAudit    *bstack.SessionAuditWriter
@@ -130,15 +130,16 @@ func (tb *Toolbox) isWorkflowAlive() bool {
 }
 
 // ListTools returns the canonical MECE catalog visible to the active MCP tool profile
-// (`agent` = 10 tools; `operator` = 12 tools).
+// (`memory` = 5 provable-memory tools; `agent` = 10 tools; `operator` = 11/12 tools).
 func (tb *Toolbox) ListTools() []ToolSpec {
 	all := []ToolSpec{
-		// Core 10-tool MECE agent profile:
-		{Name: "recall", Profile: "agent", Description: "Search Memories using 3-way hybrid recall (BM25 + HNSW + graph), time-travel, or Knowledge DAG lineage."},
-		{Name: "remember", Profile: "agent", Description: "Save, update, supersede, or contradict a single provenance-signed fact or file in a Memory."},
-		{Name: "groundedAnswer", Profile: "agent", Description: "Verify claims against recalled fragments (quote + Google Mangle Datalog), strip hallucinations, and emit a nektarr1.* receipt."},
-		{Name: "verify", Profile: "agent", Description: "Verify any Memory Receipt (nektarr1.*) or Box Receipt (nektarx1.*), or generate SPV / MMR / selective-disclosure / ZK proofs."},
-		{Name: "memory", Profile: "agent", Description: "Manage Git-versioned Memories, bulk ingest, workspace watching, anchoring, shredding, and .nkt Capsule export/import."},
+		// Core 5-tool Provable Memory profile:
+		{Name: "recall", Profile: "memory", Description: "Search Memories using 3-way hybrid recall (BM25 + HNSW + graph), time-travel, or Knowledge DAG lineage."},
+		{Name: "remember", Profile: "memory", Description: "Save, update, supersede, or contradict a single provenance-signed fact or file in a Memory."},
+		{Name: "groundedAnswer", Profile: "memory", Description: "Verify claims against recalled fragments (quote + Google Mangle Datalog), strip hallucinations, and emit a nektarr1.* receipt."},
+		{Name: "verify", Profile: "memory", Description: "Verify any Memory Receipt (nektarr1.*) or Box Receipt (nektarx1.*), or generate SPV / MMR / selective-disclosure / ZK proofs."},
+		{Name: "memory", Profile: "memory", Description: "Manage Git-versioned Memories, bulk ingest, workspace watching, anchoring, shredding, and .nkt Capsule export/import."},
+		// Extended 5-tool Market / Box / Network / Node agent profile (--enable-market):
 		{Name: "ontology", Profile: "agent", Description: "Manage domain TBox ontologies (ont-*), Bridge Shards, JevGraph extraction, edge review, and axioms."},
 		{Name: "market", Profile: "agent", Description: "Search Hubs, buy/sell scrubbed Capsules, manage Standing Orders, inspect deals, and read the NMU-1 ticker."},
 		{Name: "box", Profile: "agent", Description: "List, call (auto local/remote), publish, or pipeline deterministic WASM Boxes returning signed nektarx1.* Box Receipts."},
@@ -147,16 +148,26 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		// 1 MECE operator-only tool:
 		{Name: "security", Profile: "operator", Description: "Manage BRC-369 Borg encryption groups, CLKA clearances, lattice epoch rotation, and Cedar policy authorization."},
 	}
-	if tb.profile == "agent" {
-		out := make([]ToolSpec, 0, 10)
+	switch tb.profile {
+	case "memory":
+		out := make([]ToolSpec, 0, 5)
 		for _, t := range all {
-			if t.Profile == "agent" {
+			if t.Profile == "memory" {
 				out = append(out, t)
 			}
 		}
 		return out
+	case "agent":
+		out := make([]ToolSpec, 0, 10)
+		for _, t := range all {
+			if t.Profile == "memory" || t.Profile == "agent" {
+				out = append(out, t)
+			}
+		}
+		return out
+	default:
+		return all
 	}
-	return all
 }
 
 // legacyRestToolProfile maps backward-compatible REST /v1/tools/{name} shims (used by OpenClaw, A2A, and CLI)
@@ -200,7 +211,10 @@ var legacyRestToolProfile = map[string]string{
 	"consistencyProof":  "operator",
 }
 
-// IsAllowedTool reports whether tool name is permitted under the active tool profile.
+// IsAllowedTool reports whether tool name is permitted on REST /v1/tools/{name} under the active tool profile.
+// Note: MCP tools/list is strictly gated by NewMCPServerWithToolbox + ListTools(); on authenticated REST,
+// non-operator profiles ("memory" and "agent") permit "agent"-tier CLI shims (node, wallet, market, etc.)
+// so all CLI commands remain callable while blocking "operator"-only tools (security, borgGroup, authorize).
 func (tb *Toolbox) IsAllowedTool(name string) bool {
 	if strings.HasPrefix(name, "_app_") {
 		return true
@@ -210,8 +224,14 @@ func (tb *Toolbox) IsAllowedTool(name string) bool {
 			return true
 		}
 	}
+	if tb.profile == "memory" {
+		switch name {
+		case "ontology", "market", "box", "network", "node":
+			return true
+		}
+	}
 	if prof, ok := legacyRestToolProfile[name]; ok {
-		return tb.profile != "agent" || prof == "agent"
+		return (tb.profile != "agent" && tb.profile != "memory") || prof == "agent"
 	}
 	return false
 }

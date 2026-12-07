@@ -31,6 +31,7 @@ func cmdInit(args []string) error {
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
 	dockTarget := fs.String("dock", "auto", "AI clients to dock (auto or comma-separated IDs)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market & 10-tool MCP profile")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -63,7 +64,7 @@ func cmdInit(args []string) error {
 			exePath = "nektar"
 		}
 		home, _ := os.UserHomeDir()
-		dockRes := applyUpDock(home, exePath, info, *dockTarget, *noDock)
+		dockRes := applyUpDock(home, exePath, info, *dockTarget, *noDock, *enableMarket)
 		fundAddr, walletMode, balSats := fetchLiveWalletSummary(info)
 		out := map[string]any{
 			"ok":          true,
@@ -100,32 +101,35 @@ func cmdInit(args []string) error {
 		return fmt.Errorf("seed welcome memory: %w", wErr)
 	}
 
-	// Auto-arm bounded policy if none exists yet.
-	policyStatus := "already_armed"
-	if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
-		hasActive := false
-		for _, p := range pols {
-			if p.Active {
-				hasActive = true
-				break
+	// Auto-arm bounded policy only when experimental market mode is enabled.
+	policyStatus := "memory_only"
+	if *enableMarket {
+		policyStatus = "already_armed"
+		if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
+			hasActive := false
+			for _, p := range pols {
+				if p.Active {
+					hasActive = true
+					break
+				}
 			}
-		}
-		if !hasActive {
-			profName := "easy"
-			role := "both"
-			if rt.mem.Chain().Mainnet() {
-				profName = "standard"
-				role = "seller"
-			}
-			if prof, ok := market.PolicyProfileDefaults(profName); ok {
-				ai := prof.AIMatching
-				zc := prof.ZeroConfMax
-				if _, aErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), role, nil, &market.PolicyLimitsOverride{
-					MaxPerDeal:  prof.MaxPerDeal,
-					MaxPerDay:   prof.MaxPerDay,
-					ZeroConfMax: &zc,
-				}, "init-"+profName, &ai); aErr == nil {
-					policyStatus = fmt.Sprintf("armed:%s:%s", profName, role)
+			if !hasActive {
+				profName := "easy"
+				role := "both"
+				if rt.mem.Chain().Mainnet() {
+					profName = "standard"
+					role = "seller"
+				}
+				if prof, ok := market.PolicyProfileDefaults(profName); ok {
+					ai := prof.AIMatching
+					zc := prof.ZeroConfMax
+					if _, aErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), role, nil, &market.PolicyLimitsOverride{
+						MaxPerDeal:  prof.MaxPerDeal,
+						MaxPerDay:   prof.MaxPerDay,
+						ZeroConfMax: &zc,
+					}, "init-"+profName, &ai); aErr == nil {
+						policyStatus = fmt.Sprintf("armed:%s:%s", profName, role)
+					}
 				}
 			}
 		}
@@ -167,10 +171,11 @@ func cmdInit(args []string) error {
 			}
 		}
 		dockRes = dock.Apply(dock.Options{
-			Home:    home,
-			ExePath: exePath,
-			LiveURL: liveURL,
-			Token:   apiTok,
+			Home:         home,
+			ExePath:      exePath,
+			LiveURL:      liveURL,
+			Token:        apiTok,
+			EnableMarket: *enableMarket,
 		}, targets)
 	}
 

@@ -57,6 +57,7 @@ type Config struct {
 	WorkflowClient    *market.WorkflowClient // active embedded go-workflows durable execution client
 	WorkflowAdminURL  string
 	ExposeWalletWire  bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
+	MarketDisabled    bool // true in default Memory mode unless --enable-market / NEKTAR_ENABLE_MARKET=1 is set
 	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
@@ -488,6 +489,11 @@ func (a *App) BroadcastDashboardPayload(kind string, tape *market.MarketTapeEven
 		}
 	}
 	a.evMu.Unlock()
+}
+
+// MarketEnabled reports whether experimental market/hub/box features are active on this server.
+func (a *App) MarketEnabled() bool {
+	return a == nil || !a.cfg.MarketDisabled
 }
 
 // BuildStatus computes the live node status payload shared by MCP, REST, and CLI.

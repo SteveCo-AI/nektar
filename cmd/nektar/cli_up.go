@@ -27,6 +27,7 @@ type backgroundDaemonOpts struct {
 	Listen        string
 	DataDir       string
 	WithHub       bool
+	EnableMarket  bool
 	Quiet         bool
 }
 
@@ -52,6 +53,9 @@ func buildServeArgs(opts backgroundDaemonOpts) []string {
 	}
 	if opts.WithHub {
 		args = append(args, "--hub")
+	}
+	if opts.EnableMarket {
+		args = append(args, "--enable-market")
 	}
 	return args
 }
@@ -220,6 +224,7 @@ func parseUpFlags(args []string) (upFlags, error) {
 	listenAddr := fs.String("listen", "", "HTTP listen address override (default 127.0.0.1:18420)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile")
 	handleFlag := fs.String("handle", "", "Optional LightBSV handle to claim (e.g. alice -> alice@nektar.run)")
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
@@ -244,6 +249,7 @@ func parseUpFlags(args []string) (upFlags, error) {
 			Listen:        *listenAddr,
 			DataDir:       *dataDir,
 			WithHub:       *withHub,
+			EnableMarket:  *enableMarket || *withHub,
 			Quiet:         *asJSON,
 		},
 		handle:     strings.TrimSpace(*handleFlag),
@@ -392,7 +398,7 @@ func cmdUp(args []string) error {
 	}
 
 	home, _ := os.UserHomeDir()
-	dockResults := applyUpDock(home, exePath, info, cfg.dockTarget, cfg.noDock)
+	dockResults := applyUpDock(home, exePath, info, cfg.dockTarget, cfg.noDock, cfg.opts.EnableMarket)
 
 	var probe map[string]any
 	if out, pErr := callLiveAPI(info, http.MethodPost, "/v1/dock/probe", map[string]any{}); pErr == nil {
@@ -400,7 +406,10 @@ func cmdUp(args []string) error {
 	}
 
 	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
-	tradingPosture := ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
+	tradingPosture := "memory_only"
+	if cfg.opts.EnableMarket {
+		tradingPosture = ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
+	}
 	if cfg.handle != "" {
 		maybeClaimHandleOnUp(cfg.handle, cfg.opts.DataDir, info.Network)
 	}
@@ -513,7 +522,7 @@ func installUpAutostartService(exePath, targetDir string, opts backgroundDaemonO
 	return nil, p, ""
 }
 
-func applyUpDock(home, exePath string, info *server.DaemonInfo, dockTarget string, noDock bool) []dock.ApplyResult {
+func applyUpDock(home, exePath string, info *server.DaemonInfo, dockTarget string, noDock, enableMarket bool) []dock.ApplyResult {
 	if noDock {
 		return nil
 	}
@@ -524,10 +533,11 @@ func applyUpDock(home, exePath string, info *server.DaemonInfo, dockTarget strin
 		}
 	}
 	return dock.Apply(dock.Options{
-		Home:    home,
-		ExePath: exePath,
-		LiveURL: info.URL,
-		Token:   info.AuthToken,
+		Home:         home,
+		ExePath:      exePath,
+		LiveURL:      info.URL,
+		Token:        info.AuthToken,
+		EnableMarket: enableMarket,
 	}, targets)
 }
 

@@ -263,10 +263,11 @@ jobs:
               systemctl restart nektar-testnet.service
               (check_port_health 18420 /readyz && check_port_health 18421 /v1/health) || rollback_binary nektar-testnet.service
               echo "Hetzner Testnet Hub+Faucet (:18420 + :18421) OK (sha=$DEPLOY_SHA, messagebox=$(curl -sf -m 5 http://127.0.0.1:18420/manifest.json | jq -r '.metanet.handles.messagebox // empty' 2>/dev/null || true))"
+              sleep 6
               tn_tok="$(cat /var/lib/nektar/testnet/operator-token 2>/dev/null || cat /var/lib/nektar/testnet/http-token 2>/dev/null || true)"
-              curl -sf -m 20 -X POST -H "Content-Type: application/json" ${tn_tok:+-H "Authorization: Bearer $tn_tok"} -d '{}' http://127.0.0.1:18421/v1/wallet/sync || true
+              curl -sS -m 25 -X POST -H "Content-Type: application/json" ${tn_tok:+-H "Authorization: Bearer $tn_tok"} -d '{}' http://127.0.0.1:18421/v1/wallet/sync || true
               echo ""
-              journalctl -u nektar-testnet.service -n 50 --no-pager | grep -E 'Fee Key|faucet|synced' | tail -n 5 || true
+              journalctl -u nektar-testnet.service -n 25 --no-pager || true
             fi
 
             # 5. Restart & verify Mainnet Spine (:18430 agent API + :18432 overlay.nektar.run)

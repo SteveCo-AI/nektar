@@ -14,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/discovery"
 )
 
 const (
@@ -253,6 +255,10 @@ func (a *App) scrapeHubMetricsConcurrent(ctx context.Context, urls []string, tok
 		return nil
 	}
 	client := core.SafeHTTPClientForNetwork(a.currentNetworkName(), hubMetricsScrapeTimeout)
+	var port *chain.Port
+	if a.mem != nil {
+		port = a.mem.Chain()
+	}
 	out := make([]hubMetricsSnapshot, len(urls))
 	var wg sync.WaitGroup
 	for i, u := range urls {
@@ -263,14 +269,14 @@ func (a *App) scrapeHubMetricsConcurrent(ctx context.Context, urls []string, tok
 			if tok == "" {
 				tok = tokens["*"]
 			}
-			out[idx] = scrapeSingleHub(ctx, client, base, tok)
+			out[idx] = scrapeSingleHub(ctx, port, client, base, tok)
 		}(i, u)
 	}
 	wg.Wait()
 	return out
 }
 
-func scrapeSingleHub(ctx context.Context, client *http.Client, baseURL, token string) hubMetricsSnapshot {
+func scrapeSingleHub(ctx context.Context, port *chain.Port, client *http.Client, baseURL, token string) hubMetricsSnapshot {
 	snap := hubMetricsSnapshot{
 		URL:             baseURL,
 		Status:          "offline",
@@ -278,10 +284,16 @@ func scrapeSingleHub(ctx context.Context, client *http.Client, baseURL, token st
 		MetricsStatus:   "no_token",
 	}
 	fetchHubReadyz(ctx, client, baseURL, &snap)
-	if token == "" || !snap.Reachable {
+	if !snap.Reachable {
 		return snap
 	}
-	fetchHubPromMetrics(ctx, client, baseURL, token, &snap)
+	if token != "" {
+		fetchHubPromMetrics(ctx, client, baseURL, token, &snap)
+		return snap
+	}
+	if port != nil && port.WalletInterface() != nil {
+		fetchHubPromMetricsBRC104(ctx, port, client, baseURL, &snap)
+	}
 	return snap
 }
 
@@ -353,7 +365,34 @@ func fetchHubPromMetrics(ctx context.Context, client *http.Client, baseURL, toke
 		snap.MetricsError = "HTTP " + strconv.Itoa(resp.StatusCode)
 		return
 	}
-	text := string(raw)
+	applyPromSamplesToSnapshot(string(raw), snap)
+}
+
+func fetchHubPromMetricsBRC104(ctx context.Context, port *chain.Port, client *http.Client, baseURL string, snap *hubMetricsSnapshot) {
+	resp, _, err := discovery.FetchWithBRC104And105Detailed(
+		ctx,
+		port,
+		client,
+		nil,
+		nil,
+		"hub_metrics",
+		http.MethodGet,
+		baseURL+"/metrics",
+		nil,
+		nil,
+	)
+	if err != nil || resp == nil {
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxHubMetricsBodyBytes))
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	applyPromSamplesToSnapshot(string(raw), snap)
+}
+
+func applyPromSamplesToSnapshot(text string, snap *hubMetricsSnapshot) {
 	samples := parsePromTextSamples(text)
 	snap.MetricsStatus = "live"
 	snap.UptimeSeconds = firstPromMetric(samples, "nektar_uptime_seconds")

@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/chain"
 	"github.com/kryptokrates/nektar/internal/core"
+	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/policy"
 )
 
@@ -62,7 +64,7 @@ func cmdModerateBlockOrTombstone(tombstone bool, args []string) error {
 	netName := fs.String("network", "", "Network (testnet|main)")
 	reason := fs.String("reason", "unavailable for legal or operator policy reasons", "Takedown reason")
 	blind := fs.Bool("blind", false, "Store blinded h:<sha256> entry instead of plaintext identifier")
-	hubAdminURL := fs.String("hub-url", "http://127.0.0.1:18421", "Local loopback Hub URL for live tombstone purge")
+	hubAdminURL := fs.String("hub-url", "http://127.0.0.1:18421", "Hub URL for live tombstone purge (loopback or BRC-104 remote Hub)")
 	asJSON := fs.Bool("json", false, "Emit JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -79,20 +81,52 @@ func cmdModerateBlockOrTombstone(tombstone bool, args []string) error {
 	}
 
 	purgedLive := false
-	if tombstone && core.IsLoopbackEndpointURL(*hubAdminURL) {
+	if tombstone && strings.TrimSpace(*hubAdminURL) != "" {
 		payload, _ := json.Marshal(map[string]any{
 			"entry":  entry,
 			"reason": *reason,
 			"blind":  *blind,
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(*hubAdminURL, "/")+"/admin/tombstone", bytes.NewReader(payload))
-		if rErr == nil {
-			req.Header.Set("Content-Type", "application/json")
-			if resp, dErr := (&http.Client{Timeout: 5 * time.Second}).Do(req); dErr == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
-				_ = resp.Body.Close()
-				purgedLive = resp.StatusCode == http.StatusOK
+		targetURL := strings.TrimRight(strings.TrimSpace(*hubAdminURL), "/") + "/admin/tombstone"
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if core.IsLoopbackEndpointURL(*hubAdminURL) {
+			req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
+			if rErr == nil {
+				req.Header.Set("Content-Type", "application/json")
+				if resp, dErr := (&http.Client{Timeout: 5 * time.Second}).Do(req); dErr == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					purgedLive = resp.StatusCode == http.StatusOK
+				}
+			}
+		} else {
+			effNet := strings.TrimSpace(*netName)
+			if effNet == "" {
+				effNet = envOr("NEKTAR_NETWORK", "testnet")
+			}
+			effDir := strings.TrimSpace(*dataDir)
+			if effDir == "" {
+				effDir = defaultDataDirForNetwork(effNet)
+			}
+			if port, pErr := chain.Open(ctx, chain.Config{Network: effNet, DataDir: effDir}); pErr == nil {
+				hc := core.SafeHTTPClientForNetwork(port.Network(), 8*time.Second)
+				if resp, _, dErr := discovery.FetchWithBRC104And105Detailed(
+					ctx,
+					port,
+					hc,
+					nil,
+					nil,
+					"hub_admin_tombstone",
+					http.MethodPost,
+					targetURL,
+					map[string]string{"Content-Type": "application/json"},
+					payload,
+				); dErr == nil && resp != nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					purgedLive = resp.StatusCode == http.StatusOK
+				}
+				_ = port.Close()
 			}
 		}
 		cancel()

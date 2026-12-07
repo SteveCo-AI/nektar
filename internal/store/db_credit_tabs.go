@@ -229,6 +229,53 @@ func (d *DB) GetCreditTab(tabID string) (CreditTabRecord, error) {
 	return rec, err
 }
 
+// ListCreditTabs returns all credit_tabs rows matching role ("seller" | "buyer", or "" for all) ordered newest first.
+func (d *DB) ListCreditTabs(role string) ([]CreditTabRecord, error) {
+	if err := d.CheckOpen(); err != nil {
+		return nil, err
+	}
+	rdb, release := d.rdb()
+	defer release()
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if normRole := strings.ToLower(strings.TrimSpace(role)); normRole != "" {
+		rows, err = rdb.QueryContext(context.Background(),
+			`SELECT `+creditTabSelectCols+` FROM credit_tabs WHERE role = ? ORDER BY created_at DESC`, normRole)
+	} else {
+		rows, err = rdb.QueryContext(context.Background(),
+			`SELECT `+creditTabSelectCols+` FROM credit_tabs ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CreditTabRecord
+	for rows.Next() {
+		rec, sErr := scanCreditTabRow(rows)
+		if sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+// UpdateCreditTabSellerURL updates seller_url on a persisted buyer credit tab when a peer rotates endpoint origin.
+func (d *DB) UpdateCreditTabSellerURL(tabID, sellerURL string) error {
+	if err := d.CheckOpen(); err != nil {
+		return err
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.sql.ExecContext(context.Background(),
+		`UPDATE credit_tabs SET seller_url = ?, updated_at = ? WHERE tab_id = ?`,
+		strings.TrimRight(strings.TrimSpace(sellerURL), "/"), time.Now().Unix(), strings.TrimSpace(tabID),
+	)
+	return err
+}
+
 // ReserveBuyerCreditTabDraw atomically reserves amountSats on an active buyer-role credit tab for
 // (net, sellerPub/sellerURL) so concurrent buyer goroutines never over-allocate a local tab.
 func (d *DB) ReserveBuyerCreditTabDraw(net, sellerPub, sellerURL string, amountSats uint64, nowUnix int64) (CreditTabRecord, bool, error) {

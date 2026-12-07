@@ -2,7 +2,7 @@
 
 Reviewed: **2026-12-07**. Scope: the pure-Go Nektar v0.1 packages (`internal/*`, `cmd/nektar`, `contracts/src/*.runar.go`), MCP/HTTP/A2A interfaces, autonomous memory trades, LightBSV Hubs, deal workflows, object storage, and BSV chain integrations. STRIDE per component; §5/§13 adversaries from `arXiv:2506.13246` remain primary: malicious writers, provers, verifiers, network intermediaries, and key thieves.
 
-This document describes implementation boundaries and residual risks. Test references identify relevant Go regression coverage, not an external audit. The [README](../README.md) describes the product; [PROOFS.md](PROOFS.md) and [PAPER-COMPLIANCE.md](PAPER-COMPLIANCE.md) describe proof semantics; [OPERATIONS.md](OPERATIONS.md) describes operating conditions.
+This document describes implementation boundaries and residual risks. Test references identify relevant Go regression coverage, not an external audit. The [README](../README.md) describes the product; [PROOFS.md](PROOFS.md) describes proof semantics; [OPERATIONS.md](OPERATIONS.md) describes operating conditions.
 
 ## Security claim
 
@@ -164,4 +164,4 @@ These files are evidence to inspect and rerun for relevant implementation change
 | CHIRP object integrity & non-destructive redaction   | `internal/memory/memory_forget.go`, `internal/memrepo/capsule_verify.go`                                    |
 | Purchased skills & WASM sandbox isolation            | `internal/sandbox/` (`wazero` pure-Go WebAssembly sandbox, zero host exec fallback)                         |
 
-For execution prerequisites and distinctions between `memory`, `testnet`, and `main`, use [OPERATIONS.md](OPERATIONS.md) and [PAPER-COMPLIANCE.md](PAPER-COMPLIANCE.md). The wider market vision does not extend any of these guarantees to an unrelated service merely because it accepts BSV.
+For execution prerequisites and distinctions between `memory`, `testnet`, and `main`, use [OPERATIONS.md](OPERATIONS.md) and [PROOFS.md](PROOFS.md). The wider market vision does not extend any of these guarantees to an unrelated service merely because it accepts BSV.

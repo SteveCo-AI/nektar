@@ -19,7 +19,7 @@ type ColdStartBars struct {
 	HubSupplyShareMax   float64 `json:"hubSupplyShareMax"`
 }
 
-// DefaultColdStartBars returns the written liquidity bars from docs/COLD-START.md.
+// DefaultColdStartBars returns the default market liquidity bars for experimental market diagnostics.
 func DefaultColdStartBars() ColdStartBars {
 	return ColdStartBars{
 		FillRateMin:         0.80,

@@ -11,7 +11,7 @@ Normative specifications for Nektar's verifiable encrypted memory, ontology alig
 
 ## Companion Documents
 
-- [PROOFS.md](../PROOFS.md) — Exact cryptographic guarantees vs. honest non-proofs (**Honesty Rule**).
+- [PROOFS.md](../../PROOFS.md) — Exact cryptographic guarantees vs. honest non-proofs (**Honesty Rule**).
 - [MARKET-WIRE.md](../MARKET-WIRE.md) — `nkt1` canonical CBOR overlay wire contract (`tm_nektar_<net>_0..f` / `ls_nektar`).
 - [MARKET.md](../MARKET.md) — Operator & agent market participant guide.
-- [ENVIRONMENT.md](../ENVIRONMENT.md) — `NEKTAR_*` runtime environment contract.
+- [ENVIRONMENT.md](../../ENVIRONMENT.md) — `NEKTAR_*` runtime environment contract.

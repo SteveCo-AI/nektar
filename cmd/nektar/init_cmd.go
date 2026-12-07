@@ -104,35 +104,7 @@ func cmdInit(args []string) error {
 	// Auto-arm bounded policy only when experimental market mode is enabled.
 	policyStatus := "memory_only"
 	if *enableMarket {
-		policyStatus = "already_armed"
-		if pols, pErr := rt.mem.DB().ListOperatorPolicies(); pErr == nil {
-			hasActive := false
-			for _, p := range pols {
-				if p.Active {
-					hasActive = true
-					break
-				}
-			}
-			if !hasActive {
-				profName := "easy"
-				role := "both"
-				if rt.mem.Chain().Mainnet() {
-					profName = "standard"
-					role = "seller"
-				}
-				if prof, ok := market.PolicyProfileDefaults(profName); ok {
-					ai := prof.AIMatching
-					zc := prof.ZeroConfMax
-					if _, aErr := market.ApprovePolicyCustom(rt.mem.DB(), rt.mkt.Policy(), role, nil, &market.PolicyLimitsOverride{
-						MaxPerDeal:  prof.MaxPerDeal,
-						MaxPerDay:   prof.MaxPerDay,
-						ZeroConfMax: &zc,
-					}, "init-"+profName, &ai); aErr == nil {
-						policyStatus = fmt.Sprintf("armed:%s:%s", profName, role)
-					}
-				}
-			}
-		}
+		policyStatus = maybeArmDefaultMarketPolicy(rt)
 	}
 
 	// Offline local nektarr1.* receipt self-verification (<10ms).

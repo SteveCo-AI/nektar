@@ -48,12 +48,6 @@ var defaultCLICommands = []string{
 	"status", "wallet",
 }
 
-// extendedCLICommands defines advanced Git VCS, diagnostics, and experimental market/hub commands
-// shown in `nektar help --all` (all remain callable at all times).
-var extendedCLICommands = []string{
-	"mem", "doctor", "market", "box", "hub", "handle", "ops",
-}
-
 // canonicalCLICommands registers all user-callable top-level CLI commands (core + extended).
 var canonicalCLICommands = map[string]func([]string) error{
 	"serve":    cmdServe,
@@ -94,6 +88,34 @@ func resolveCLICommand(name string) (func([]string) error, bool) {
 	return nil, false
 }
 
+func runHelpCommand(cmd string, args []string) int {
+	if cmd == "--help-all" {
+		printUsageAll()
+		return 0
+	}
+	if len(args) > 0 && (args[0] == "-a" || args[0] == "--all" || args[0] == "all") {
+		printUsageAll()
+		return 0
+	}
+	if len(args) > 0 {
+		if subFn, subOK := resolveCLICommand(args[0]); subOK {
+			helpArgs := append([]string(nil), args[1:]...)
+			helpArgs = append(helpArgs, "--help")
+			if err := subFn(helpArgs); err != nil && !errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintf(os.Stderr, "nektar %s: %v\n", args[0], err)
+				return 1
+			}
+			return 0
+		}
+	}
+	if envMarketEnabled() {
+		printUsageAll()
+	} else {
+		printUsage()
+	}
+	return 0
+}
+
 func main() {
 	syncBuildVersion()
 	secpverify.Install()
@@ -104,31 +126,7 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	if cmd == "-h" || cmd == "--help" || cmd == "--help-all" || cmd == "help" {
-		if cmd == "--help-all" {
-			printUsageAll()
-			os.Exit(0)
-		}
-		if len(args) > 0 {
-			if args[0] == "-a" || args[0] == "--all" || args[0] == "all" {
-				printUsageAll()
-				os.Exit(0)
-			}
-			if subFn, subOK := resolveCLICommand(args[0]); subOK {
-				helpArgs := append([]string(nil), args[1:]...)
-				helpArgs = append(helpArgs, "--help")
-				if err := subFn(helpArgs); err != nil && !errors.Is(err, flag.ErrHelp) {
-					fmt.Fprintf(os.Stderr, "nektar %s: %v\n", args[0], err)
-					os.Exit(1)
-				}
-				os.Exit(0)
-			}
-		}
-		if envMarketEnabled() {
-			printUsageAll()
-		} else {
-			printUsage()
-		}
-		os.Exit(0)
+		os.Exit(runHelpCommand(cmd, args))
 	}
 	if cmd == "-v" || cmd == "--version" {
 		if err := cmdVersion(args); err != nil {

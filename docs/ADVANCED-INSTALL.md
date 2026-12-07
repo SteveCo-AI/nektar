@@ -27,7 +27,7 @@ Or run the container directly:
 
 ```sh
 docker run -d --name nektar --restart unless-stopped \
-  -p 127.0.0.1:18420:18420 -v nektar-data:/data \
+  -p 127.0.0.1:18430:18430 -v nektar-data:/data \
   ghcr.io/kryptokrates/nektar:latest serve
 ```
 
@@ -54,7 +54,7 @@ Pass `"mcp"` explicitly so the container speaks MCP over stdio instead of starti
 claude mcp add nektar -- docker run -i --rm -v nektar-data:/data ghcr.io/kryptokrates/nektar:latest mcp
 ```
 
-> Note: do not run a long-lived `nektar serve` daemon on the same `nektar-data` volume simultaneously with a direct stdio container, or `instance.lock` will reject the second writer. For multiple clients sharing one brain, run `nektar serve` (or `nektar up`) and dock via `nektar dock` (Streamable HTTP MCP on `:18420`).
+> Note: do not run a long-lived `nektar serve` daemon on the same `nektar-data` volume simultaneously with a direct stdio container, or `instance.lock` will reject the second writer. For multiple clients sharing one brain, run `nektar serve` (or `nektar up`) and dock via `nektar dock` (Streamable HTTP MCP on `:18430` Testnet / `:18420` Mainnet).
 
 ---
 

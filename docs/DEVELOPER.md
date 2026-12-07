@@ -8,14 +8,14 @@ Pure-Go 1.27 single-binary (`CGO_ENABLED=0`) developer reference for Nektar v0.1
 2. **Short timeouts.** Keep unit tests fast and deterministic; use in-memory SQLite and `memory` chain network for unit/integration suites.
 3. **Errors are never swallowed in tests.** Negative tests assert specific error reasons.
 4. **Production and tests use the same code path.** No mock-only bypasses of SPV, Cedar, Mangle, or SpendGuard invariants.
-5. **Every new cryptographic structure** needs negative tests and an entry in [PROOFS.md](PROOFS.md) and [CLAIMS.md](CLAIMS.md).
+5. **Every new cryptographic structure** needs negative tests and an entry in [PROOFS.md](PROOFS.md) and [experimental/CLAIMS.md](experimental/CLAIMS.md).
 6. **Keep Go dependencies tidy.** Run `go mod tidy -diff`, `go vet ./...`, `golangci-lint run ./...`, and `go test -race ./...`.
 
 ## Package map
 
 | Package | Responsibility |
 | --- | --- |
-| `cmd/nektar` | Single static zero-CGO CLI (`up`, `stop`, `serve`, `mcp`, `hub`, `wallet`, `repo`, `remember`, `recall`, `anchor`, `verify`, `zk`, `buy`, `sell`, `import`, `want`, `peers`, `backup`, `doctor`, `status`, `dock`) |
+| `cmd/nektar` | Single static zero-CGO CLI: 10 default commands (`serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet`) + advanced/experimental commands (`mem`, `doctor`, `market`, `box`, `hub`, `handle`, `ops` via `nektar help --all` or `--enable-market`) |
 | `internal/core` | Canonical hashing (`DSHA256`, `Hash160`), double-SHA-256 Merkle trees, fragment/provenance binary framing, canonical JSON, SSRF-safe HTTP clients, `SpendGuard` |
 | `internal/store` | Pure-Go SQLite (`modernc.org/sqlite`, split writer/reader WAL pools) for fragments + FTS5, anchors, receipts, deals, obligations, ZK nullifiers, KV state |
 | `internal/wallet` | Embedded BRC-100 SQLite wallet engine, BRC-43/BRC-29 key derivation, UTXO basket/pool management, Desktop bridge (`:3321`), raw key custody boundary |

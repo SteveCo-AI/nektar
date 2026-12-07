@@ -7,7 +7,7 @@
 <h1 align="center">nektar</h1>
 
 <p align="center">
-  <strong>Versioned Memories, tradable Capsules, pay-per-call WASM Boxes &amp; verifiable Receipts for AI agents — in one static zero-CGO Go binary.</strong>
+  <strong>Provable memory for AI agents — prove to customers and auditors what your agent knew and cited at time <em>T</em>, in one static zero-CGO Go binary.</strong>
 </p>
 
 <p align="center">
@@ -19,31 +19,35 @@
 </p>
 
 <p align="center">
-  <a href="#quickstart-25-seconds">Quickstart</a> &middot;
-  <a href="#the-5-word-model">5-Word Model</a> &middot;
-  <a href="#three-1-liners">Examples</a> &middot;
+  <a href="#why-nektar">Why Nektar</a> &middot;
+  <a href="#5-minute-quickstart">5-Minute Quickstart</a> &middot;
+  <a href="#connect-your-agent-mcp--proxy">MCP Config</a> &middot;
   <a href="#benchmarks">Benchmarks</a> &middot;
   <a href="#documentation">Docs</a>
 </p>
 
 ---
 
-## The 5-Word Model
+## Why Nektar
 
-Nektar replaces brittle markdown silos and untrusted agent answers with **one local Go daemon** (`127.0.0.1:18420`, zero Docker, zero Node.js, zero cloud accounts):
+If you build or operate support, ops, finance, or compliance-adjacent AI agents, markdown files and vector databases cannot answer a simple audit question when a decision is disputed: **"What exact record did your agent rely on at that moment, and has anyone edited it since?"**
 
-| Word | What It Is | Guide |
-|---|---|---|
-| **Memory** | Private, encrypted, Git-versioned knowledge workspace (`commit`, `recall`, `diff`, `blame`, `bisect`, `forget`, `anchor/<N>` time-travel) shared across all your AI tools. | [Memories &amp; Receipts](https://nektar.run/docs/memories.html) |
-| **Capsule (`.nkt`)** | Portable, offline-verifiable snapshot of a Memory you can export, share, or buy &amp; sell atomically over BSV. | [Capsules &amp; Market](https://nektar.run/docs/capsules.html) |
-| **Box (WASM)** | Sealed, deterministic WebAssembly blackbox with strict JSON Schema files — callable pay-per-call over zero-hardware HTTP 402 (`hosted`) or hardware-encrypted RAM enclaves (AMD SEV-SNP: `tee-only` / `both`). | [WASM Boxes](https://nektar.run/docs/boxes.html) |
-| **Hub** | Lightweight discovery &amp; NAT-relay server (`nektar hub list\|join\|leave\|up`). Never sees private Memories or wallet keys. | [Mainnet &amp; Hubs](https://nektar.run/docs/operate.html#hub) |
-| **Receipt** | Offline-verifiable Bitcoin proof (`0.041 ms`) — **Memory Receipt** (`nektarr1.*`) for grounded facts, **Box Receipt** (`nektarx1.*`) for WASM Box executions. | [Memories &amp; Receipts](https://nektar.run/docs/memories.html#receipts) |
-| **+ Dock** | 1-command non-clobbering setup for Claude Code/Desktop, Cursor, VS Code, Antigravity, Codex CLI, drop-in OpenAI/Anthropic proxy, Hermes, OpenClaw &amp; 8 more (`nektar dock`). | [Dock Your AI Apps](https://nektar.run/docs/dock.html) |
+Nektar is a single local Go daemon (`127.0.0.1:18430`, zero Docker, zero Node.js, zero cloud account) built around one verifiable loop:
+
+```
+remember  →  anchor  →  prove  →  verify
+```
+
+1. **Remember:** Your agent commits signed, encrypted-by-default facts into a Git-versioned local SQLite workspace (`0.47 ms`).
+2. **Anchor:** Nektar automatically batches dirty memories every 20 seconds into a tamper-evident Merkle root anchored on Bitcoin (BSV).
+3. **Prove:** `nektar prove` produces a self-contained `.receipt.json` bundle binding the cited claim, author signature, Merkle inclusion path, and block header proof (failing closed if a query is ambiguous).
+4. **Verify:** Hand `receipt.json` to any customer, counterparty, or auditor — they verify it offline in `0.041 ms` (`nektar verify receipt.json` or drag-and-drop at `/verify`) with **zero SQLite database, zero running server, and zero trust in you**.
 
 ---
 
-## Quickstart (25 Seconds — Works Free at 0 Sats)
+## 5-Minute Quickstart
+
+### 1. Install the Single Binary
 
 **macOS &amp; Linux:**
 ```sh
@@ -55,63 +59,69 @@ curl -fsSL https://nektar.run/install.sh | sh
 irm https://nektar.run/install.ps1 | iex
 ```
 
-**Docker (1-liner, no repo clone needed):**
+**From Go 1.27+ source:**
 ```sh
-docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge
-# Open http://127.0.0.1:18430 (MCP endpoint: http://127.0.0.1:18430/mcp)
+go install github.com/kryptokrates/nektar/cmd/nektar@latest
 ```
 
-**Or paste 1 line into Claude Code, Codex, Hermes, or Antigravity:**
-> `Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.`
+### 2. Start the Memory Daemon
 
-Local Memories, AI docking, and verifiable `nektarr1.*` Receipts work immediately at **0 sats** on Testnet (`:18430`). Open the Dashboard anytime with `nektar open` — fund your deposit address only when you want to anchor on-chain or trade Capsules/Boxes.
-
-**Go live on BSV Mainnet** (isolated `~/.nektar/main` on `:18420`, supports **BSV Desktop** on `:3321` with 1-click top-up or QR — 10,000 sats is a few cents):
 ```sh
-# macOS / Linux:
-curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
-
-# Windows (PowerShell):
-& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
+nektar serve
 ```
 
-**Local Private-Safe Multilingual Semantic Recall (`bge-m3`):**
-- **Native (zero Docker):** Nektar auto-detects running local Ollama (`:11434`), LM Studio (`:1234`), or llama.cpp (`:8080`) with 60s hot-upgrade — or run `nektar embed setup` (or pass `--embed` / `-Embed` to the installer) to pull `bge-m3` into Ollama. Private memories stay local and are stored AES-256-GCM sealed (`VE\x01\x00`) inside SQLite.
-- **All-in-One Docker Compose Default Kit (Nektar + Ollama `bge-m3`):**
-  ```sh
-  docker compose up -d
-  ```
-  Boots Nektar + an internal-only Ollama container with `bge-m3` pre-pulled and wired over the private Compose bridge.
+Starts in **Memory mode** on `http://127.0.0.1:18430` (`~/.nektar/test`), auto-fetches SPV-verified Testnet starter fuel on cold start (falling back cleanly to signed local memories if offline), and runs a 20-second batch-anchor loop. *(Prefer a detached background daemon that auto-wires your installed IDEs? Run `nektar up`.)*
+
+### 3. Record, Prove &amp; Verify (Zero-Trust Third-Party Demo)
+
+```sh
+# 1. Store a memory
+nektar remember "Customer #4821 approved for $500 refund under policy v2.3"
+
+# 2. Anchor (if not yet batch-anchored) and export a standalone proof file
+#    Fails closed listing candidates if >1 memories match
+nektar prove "Customer #4821" -o receipt.json
+
+# 3. Hand receipt.json to anyone — verifies standalone with zero SQLite / zero daemon
+nektar verify receipt.json
+```
 
 ---
 
-## Three 1-Liners
+## Connect Your Agent (MCP &amp; Proxy)
 
-### 1. Versioned Memory + Offline Receipt
-```sh
-nektar commit -memory ops -text "Production API listens on port 8080" -anchor
-nektar recall -memory ops -at anchor/0 -query "production port" -spv
-nektar verify -token "nektarr1.<token>"
+Point any MCP client at `http://127.0.0.1:18430/mcp` (or run `nektar dock` to auto-configure Claude Code, Claude Desktop, Cursor, Codex CLI, VS Code, Antigravity, Windsurf, Hermes Agent, OpenClaw, and more non-destructively):
+
+```json
+{
+  "mcpServers": {
+    "nektar": {
+      "type": "http",
+      "url": "http://127.0.0.1:18430/mcp"
+    }
+  }
+}
 ```
 
-### 2. Pay-Per-Call WASM Box (With Schema File, Zero Special Hardware)
-```sh
-# Publish your Rust/Go/C WASM binary with strict JSON Schema files (Mode 2 HTTP 402 default):
-nektar box publish --wasm ./med-check.wasm --name med-check --price 25 \
-  --input-schema ./med.input.schema.json --output-schema ./med.output.schema.json
+*(For stdio clients, use `"command": "nektar", "args": ["mcp"]` — it auto-bridges to your running daemon with zero SQLite lock contention.)*
 
-# Or try the built-in deterministic demo Box immediately (zero --url needed — auto-discovers active profile!):
-nektar box publish --demo --name decision-box --price 10
-nektar box call decision-box --input '{"score":88}'
-```
-*(Pass `--allow-measurement <96-hex>` for strict Mode 3 AMD SEV-SNP enclave execution or `--mode both` for hybrid.)*
+### Focused Default Surface (5 MCP Tools &middot; 10 CLI Commands)
 
-### 3. Buy, Sell &amp; Import `.nkt` Capsules
-```sh
-nektar sell -memory ops -domains ops -price 50 -text "SQLite busy_timeout=5000ms prevents lock errors" -export ./sqlite-fix.nkt
-nektar buy -domains ops -question "SQLite lock timeout tuning" -max 100   # auto-posts 0%-CPU bounty on 0 hits
-nektar import ./sqlite-fix.nkt
-```
+By default, Nektar exposes only the **5 `"memory"` MCP tools** your agent needs for provable recall and grounding:
+
+| MCP Tool | Purpose |
+|---|---|
+| `remember` | Commit a provenance-signed memory fragment (encrypted by default). |
+| `recall` | Hybrid SQLite FTS5 BM25 + Google Mangle + Knowledge DAG + optional local `bge-m3` neural recall (with `atCommit: "anchor/<N>"` time-travel). |
+| `groundedAnswer` | Check claims against cited fragments, strip unsupported statements, and mint a signed `nektarr1.*` receipt. |
+| `verify` | Verify `nektarr1.*` tokens, SPV anchor chains, or export standalone `.receipt.json` bundles. |
+| `memory` | Git-native branches, diffs, blame, `forget`, `.nkt` Capsule export/import, document `ingest`, and repo `watch`. |
+
+**Default CLI (`nektar --help`):** `serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet` *(run `nektar help --all` for full Git VCS `mem`, `doctor`, and experimental commands).*
+
+**Using the OpenAI or Anthropic SDK directly?** Run `nektar dock openai` and set `OPENAI_BASE_URL=http://127.0.0.1:18430/v1/proxy/openai/v1` (or `ANTHROPIC_BASE_URL=http://127.0.0.1:18430/v1/proxy/anthropic`) for zero-code grounded SSE streaming.
+
+**Ready for BSV Mainnet?** Run `nektar serve --network main --confirm I_UNDERSTAND` (isolated `~/.nektar/main` on `:18420`; 10,000 sats is fractions of a cent — see [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/MAINNET-CANARY.md](docs/MAINNET-CANARY.md)).
 
 ---
 
@@ -129,13 +139,27 @@ Measured on identical hardware (`Intel Core i7-9750H`, Windows amd64, Go 1.27 ze
 
 ---
 
+## Optional Experimental Infrastructure (`--enable-market`)
+
+Multi-agent peer trading and overlay hosting are compiled into the binary behind `--enable-market` (`NEKTAR_ENABLE_MARKET=1`), keeping day-one memory deployments quiet and zero-config:
+
+- **Capsule Market (`nektar market`):** Fail-closed PII/secret scrubbing, `.nkt` Capsule offers, standing bounties, and atomic settlement.
+- **Pay-Per-Call WASM Boxes (`nektar box`):** Deterministic `wazero` WebAssembly sandboxes with pre-pay JSON Schema validation and `nektarx1.*` execution receipts.
+- **Discovery Hubs (`nektar hub`):** Bare-origin LightBSV overlay hosts for peer discovery and NAT relay.
+
+Pass `--enable-market` to `nektar serve`, `nektar up`, or `nektar dock` to unlock the Market Dashboard tab and the extended 10-tool `"agent"` MCP profile. Specs live under [docs/experimental/README.md](docs/experimental/README.md).
+
+---
+
 ## Documentation
 
-| Audience | Start Here |
+| Guide | Contents |
 |---|---|
-| **Users &amp; Developers (Web Docs)** | [nektar.run/docs/](https://nektar.run/docs/) — 6 MECE pages ([Start](https://nektar.run/docs/) · [Memories](https://nektar.run/docs/memories.html) · [WASM Boxes](https://nektar.run/docs/boxes.html) · [Capsules](https://nektar.run/docs/capsules.html) · [Dock](https://nektar.run/docs/dock.html) · [Operate](https://nektar.run/docs/operate.html)) |
-| **AI Coding Agents** | [nektar.run/llms.txt](https://nektar.run/llms.txt) (Index) &middot; [nektar.run/llm.txt](https://nektar.run/llm.txt) (Full Bootstrap) &middot; [AGENTS.md](AGENTS.md) |
-| **Deep Specs, Threat Model &amp; RFCs** | [docs/README.md](docs/README.md) (MECE Technical Index) &middot; [SECURITY.md](SECURITY.md) &middot; [CONTRIBUTING.md](CONTRIBUTING.md) |
+| [docs/INTEGRATION.md](docs/INTEGRATION.md) | MCP configs (Claude Code, Cursor, Codex, VS Code, Hermes), OpenAI/Anthropic proxy, and `POST /v1/verify/bundle`. |
+| [docs/PROOFS.md](docs/PROOFS.md) | Cryptographic guarantees vs. explicit non-proofs for every primitive. |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) &middot; [docs/MAINNET-CANARY.md](docs/MAINNET-CANARY.md) | Daemon operations, custody, backups, kill switch, and Mainnet canary checklist. |
+| [docs/README.md](docs/README.md) | Full technical index ([THREAT-MODEL.md](docs/THREAT-MODEL.md), [ENVIRONMENT.md](docs/ENVIRONMENT.md), [ARCHITECTURE.md](docs/ARCHITECTURE.md)). |
+| [nektar.run/docs/](https://nektar.run/docs/) &middot; [nektar.run/llm.txt](https://nektar.run/llm.txt) | Interactive CLI/MCP handbook and single-file LLM bootstrap manual ([AGENTS.md](AGENTS.md)). |
 
 ---
 
@@ -143,7 +167,7 @@ Measured on identical hardware (`Intel Core i7-9750H`, Windows amd64, Go 1.27 ze
 
 > **Proofs establish recorded + unaltered + derivable — never objective truth.**
 
-Receipts and offline Bitcoin proofs (SPV) verify cryptographic origin, integrity, schema compliance, and Bitcoin anchoring. They never verify whether an author's claim is true in the real world, and the AI model name is _self-declared_, not cryptographically proven.
+Receipts and offline Bitcoin SPV proofs verify cryptographic origin, integrity, grounding against cited records, and consensus block-time anchoring. They never prove that an author's statement is true in the real world, and the AI model identifier is _declared_, not zkML-proven.
 
 <p align="center">
   MIT License &middot; <a href="https://nektar.run">nektar.run</a> &middot; <a href="https://x.com/nektardotrun">@nektardotrun</a>

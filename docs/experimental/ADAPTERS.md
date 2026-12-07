@@ -125,7 +125,7 @@ mcp_servers:
 ```
 
 Or run `nektar dock hermes` to install the plugin, `SKILL.md`, and `mcp_servers`
-stanza in one command. See [integrations/hermes/README.md](../integrations/hermes/README.md).
+stanza in one command. See [integrations/hermes/README.md](../../integrations/hermes/README.md).
 
 ### OpenClaw (Native `plugins.slots.memory` + MCP)
 
@@ -135,7 +135,7 @@ nektar dock openclaw                           # or: openclaw plugins install ./
 
 Binds `nektar-memory` into OpenClaw's exclusive `plugins.slots.memory` slot with
 `before_prompt_build` prefetch and `agent_end` receipt checks. See
-[integrations/openclaw/README.md](../integrations/openclaw/README.md).
+[integrations/openclaw/README.md](../../integrations/openclaw/README.md).
 
 ### Claude Code (Plugin bundle or local project)
 
@@ -149,7 +149,7 @@ claude mcp add --transport http nektar https://<you>/mcp \
 ```
 
 Repo root also ships `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json`
-plus the `agentskills.io` skill at [skills/nektar-memory/SKILL.md](../skills/nektar-memory/SKILL.md).
+plus the `agentskills.io` skill at [skills/nektar-memory/SKILL.md](../../skills/nektar-memory/SKILL.md).
 
 ### Codex — `~/.codex/config.toml`
 

@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
-    <title>nektar · Provable memory for every AI</title>
-    <meta name="description" content="One static Go binary for AI tools and node operators: shared Git-versioned Memories, verifiable Receipts, tradable Capsules, and pay-per-call WASM Boxes." />
+    <title>nektar · Provable memory for AI agents</title>
+    <meta name="description" content="Prove to customers and auditors what your AI agent knew and cited: Git-versioned Memories, automatic Bitcoin batch anchors, and standalone .receipt.json proofs in one static Go binary." />
     <meta name="theme-color" content="#161312" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="nektar" />
     <meta property="og:url" content="https://nektar.run/" />
-    <meta property="og:title" content="nektar · Provable memory for every AI" />
-    <meta property="og:description" content="Shared versioned memory, verifiable receipts, and tradable capsules in one static binary." />
+    <meta property="og:title" content="nektar · Provable memory for AI agents" />
+    <meta property="og:description" content="Prove what your AI agent knew and cited at time T — standalone .receipt.json proofs in one static Go binary." />
     <meta property="og:image" content="https://nektar.run/og-card.jpg?v=3" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
@@ -37,7 +37,7 @@
         "operatingSystem": "macOS, Linux, Windows",
         "url": "https://nektar.run/",
         "image": "https://nektar.run/og-card.jpg?v=3",
-        "description": "Single static Go binary giving AI tools shared Git-versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes.",
+        "description": "Single static Go binary for provable AI agent memory: Git-versioned Memories, automatic Bitcoin batch anchors, and standalone .receipt.json proofs verifiable offline.",
         "offers": {
           "@type": "Offer",
           "price": "0",
@@ -83,8 +83,8 @@
           </svg>
         </div>
 
-        <h1 class="hero-h1"><span class="accent">Provable</span> memory for every AI.</h1>
-        <p class="hero-sub">Shared Git-versioned Memories, clickable Receipts, and tradable Capsules in one static binary — 13 CLI commands, 10 MCP tools.</p>
+        <h1 class="hero-h1"><span class="accent">Provable</span> memory for AI agents.</h1>
+        <p class="hero-sub">Prove to customers and auditors what your agent knew and cited — Git-versioned Memories, automatic 20s on-chain batch anchors, and standalone <code>.receipt.json</code> proofs in one static Go binary.</p>
 
         <!-- 2 First-Principles Choices -->
         <div class="role-grid" role="tablist" aria-label="Choose how you use Nektar">
@@ -96,7 +96,7 @@
               </svg>
             </span>
             <h2>Connect AI agents</h2>
-            <p>Wire Claude, Cursor, Codex, Hermes, or OpenAI into 10 MCP tools, shared Memories, and clickable Receipts in 25 seconds.</p>
+            <p>Wire Claude, Cursor, Codex, VS Code, Hermes, or OpenAI into 5 focused Memory MCP tools and grounded Receipts in 25 seconds.</p>
           </button>
 
           <button type="button" class="role-card" id="role-op" role="tab" aria-selected="false">
@@ -106,8 +106,8 @@
                 <path d="M7 10l3 2.5L7 15M12 15h5" />
               </svg>
             </span>
-            <h2>Operate &amp; earn</h2>
-            <p>Run a node, sell scrubbed Capsules and pay-per-call WASM Boxes, and control spending guardrails from a clean 4-tab Dashboard.</p>
+            <h2>Prove &amp; audit</h2>
+            <p>Export self-contained <code>.receipt.json</code> proofs with <code>nektar prove</code> that third parties verify offline with zero database or trust in you.</p>
           </button>
         </div>
 
@@ -132,17 +132,17 @@
           </div>
 
           <p class="inst-note" id="inst-note">
-            Installs the single binary, auto-docks 19 AI apps, and verifies your first Receipt — works free at 0 sats.
+            Installs the single binary, starts Memory mode on :18430, auto-docks your AI tools, and verifies your first Receipt.
           </p>
         </div>
 
         <!-- Quiet Single-Line Next Steps -->
         <nav class="home-links" aria-label="Next steps">
-          <a href="./docs/index.html">All 13 commands &amp; 10 MCP tools →</a>
+          <a href="./docs/index.html">10 core commands &amp; 5 MCP tools →</a>
           <span aria-hidden="true">·</span>
-          <a href="/verify">Verify a receipt →</a>
+          <a href="/verify">Verify a .receipt.json →</a>
           <span aria-hidden="true">·</span>
-          <a href="./docs/index.html#infra">Run a Hub (optional) →</a>
+          <a href="./docs/index.html#market">Experimental market &amp; Boxes (--enable-market) →</a>
         </nav>
       </div>
     </main>
@@ -205,14 +205,14 @@
         };
 
         const NOTES = {
-          ai: 'Installs the single binary, auto-docks 19 AI apps, and verifies your first Receipt — works free at 0 sats.',
-          aiDocker: 'Starts Nektar on http://127.0.0.1:18430 (MCP endpoint: /mcp) — local Memories & Receipts work free at 0 sats.',
-          aiMain: 'Installs on BSV Mainnet (:18420 in ~/.nektar/main), auto-docks 19 AI apps, and verifies your first Receipt — fund QR or BSV Desktop (:3321) when ready to anchor or trade.',
-          aiMainDocker: 'Starts BSV Mainnet on http://127.0.0.1:18420 (MCP endpoint: /mcp) with isolated volume nektar_main.',
-          opTest: 'Starts your Testnet daemon (:18430 in ~/.nektar/test). Local Memories work free; fund your deposit address when ready to anchor or trade.',
-          opTestDocker: 'Starts Testnet on http://127.0.0.1:18430. Open the Dashboard to copy your deposit address or MCP URL.',
-          opMain: 'Isolated under ~/.nektar/main on BSV Mainnet (:18420). Fund via QR or top up from BSV Desktop (:3321).',
-          opMainDocker: 'Starts Mainnet on http://127.0.0.1:18420 with isolated volume nektar_main. Open the Dashboard to fund your wallet.'
+          ai: 'Installs the single binary, starts Memory mode (:18430), auto-docks your AI tools, and verifies your first Receipt.',
+          aiDocker: 'Starts Nektar Memory mode on http://127.0.0.1:18430 (5-tool MCP endpoint: /mcp).',
+          aiMain: 'Installs on BSV Mainnet (:18420 in ~/.nektar/main) and auto-docks your AI tools — fund QR or BSV Desktop (:3321) to anchor on-chain.',
+          aiMainDocker: 'Starts BSV Mainnet Memory mode on http://127.0.0.1:18420 (MCP endpoint: /mcp) with isolated volume nektar_main.',
+          opTest: 'Then run: nektar remember "..." && nektar prove "..." -o receipt.json && nektar verify receipt.json',
+          opTestDocker: 'Starts Testnet on http://127.0.0.1:18430. Drop any .receipt.json file onto /verify for offline SPV verification.',
+          opMain: 'Isolated under ~/.nektar/main on BSV Mainnet (:18420). Export standalone .receipt.json proofs anchored to Mainnet blocks.',
+          opMainDocker: 'Starts Mainnet on http://127.0.0.1:18420 with isolated volume nektar_main. Fund your deposit address to anchor on-chain.'
         };
 
         let role = 'ai';

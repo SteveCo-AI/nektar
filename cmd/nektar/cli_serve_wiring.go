@@ -284,15 +284,64 @@ func runAutonomyLoops(hCtx context.Context, wfClient *market.WorkflowClient, sle
 	}
 }
 
-func runLocalDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, q *dirtyShardQueue, anchorCadenceSec int64) {
-	seedDirtyUnanchoredShards(hCtx, rt, q)
-	debounceDur := 20 * time.Second
+type localAnchorFlushState struct {
+	lastFuelAttempt time.Time
+	loggedNoFunds   bool
+}
+
+func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBundle, q *dirtyShardQueue) {
+	batch := q.drain()
+	if len(batch) == 0 || hCtx.Err() != nil {
+		return
+	}
+	ch := rt.mem.Chain()
+	if ch != nil && ch.Network() == "testnet" && ch.BalanceSats() == 0 && rt.disc != nil && time.Since(st.lastFuelAttempt) > 60*time.Second {
+		st.lastFuelAttempt = time.Now()
+		if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(hCtx); fErr == nil && sats > 0 {
+			log.Printf("auto-fueled testnet wallet with %d starter sats (tx %s)", sats, txid)
+			st.loggedNoFunds = false
+		}
+	}
+	if ch != nil && ch.Network() != "memory" && ch.BalanceSats() == 0 {
+		for _, sh := range batch {
+			q.requeue(sh)
+		}
+		if !st.loggedNoFunds {
+			addr, _ := ch.FundAddress()
+			log.Printf("memory auto-anchor deferred (0 spendable sats on %s; memories remain signed locally until %s is funded)", ch.Network(), addr)
+			st.loggedNoFunds = true
+		}
+		return
+	}
+	st.loggedNoFunds = false
+	for _, sh := range batch {
+		if hCtx.Err() != nil {
+			return
+		}
+		pCtx, cancel := context.WithTimeout(hCtx, 20*time.Second)
+		_, aErr := rt.mem.AnchorShard(pCtx, sh)
+		cancel()
+		if aErr != nil {
+			log.Printf("memory auto-anchor %q warning: %v", sh, aErr)
+			q.requeue(sh)
+		}
+	}
+}
+
+func resolveLocalDebounceDuration(anchorCadenceSec int64) time.Duration {
 	switch {
 	case anchorCadenceSec == 0:
-		debounceDur = 250 * time.Millisecond
+		return 250 * time.Millisecond
 	case anchorCadenceSec > 0:
-		debounceDur = time.Duration(anchorCadenceSec) * time.Second
+		return time.Duration(anchorCadenceSec) * time.Second
+	default:
+		return 20 * time.Second
 	}
+}
+
+func runLocalDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, q *dirtyShardQueue, anchorCadenceSec int64) {
+	seedDirtyUnanchoredShards(hCtx, rt, q)
+	debounceDur := resolveLocalDebounceDuration(anchorCadenceSec)
 	var walletEvCh <-chan eventbus.Event
 	if bus := rt.mem.EventBus(); bus != nil {
 		if sub := bus.Subscribe([]string{"wallet:sync", "wallet:funded"}, 8); sub != nil {
@@ -303,65 +352,24 @@ func runLocalDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, q *dirt
 	floorTick := time.NewTicker(max(debounceDur, 5*time.Second))
 	defer floorTick.Stop()
 
-	var lastFuelAttempt time.Time
-	var loggedNoFunds bool
-
-	flushNow := func() {
-		batch := q.drain()
-		if len(batch) == 0 || hCtx.Err() != nil {
-			return
-		}
-		ch := rt.mem.Chain()
-		if ch != nil && ch.Network() == "testnet" && ch.BalanceSats() == 0 && rt.disc != nil && time.Since(lastFuelAttempt) > 60*time.Second {
-			lastFuelAttempt = time.Now()
-			if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(hCtx); fErr == nil && sats > 0 {
-				log.Printf("auto-fueled testnet wallet with %d starter sats (tx %s)", sats, txid)
-				loggedNoFunds = false
-			}
-		}
-		if ch != nil && ch.Network() != "memory" && ch.BalanceSats() == 0 {
-			for _, sh := range batch {
-				q.requeue(sh)
-			}
-			if !loggedNoFunds {
-				addr, _ := ch.FundAddress()
-				log.Printf("memory auto-anchor deferred (0 spendable sats on %s; memories remain signed locally until %s is funded)", ch.Network(), addr)
-				loggedNoFunds = true
-			}
-			return
-		}
-		loggedNoFunds = false
-		for _, sh := range batch {
-			if hCtx.Err() != nil {
-				return
-			}
-			pCtx, cancel := context.WithTimeout(hCtx, 20*time.Second)
-			_, aErr := rt.mem.AnchorShard(pCtx, sh)
-			cancel()
-			if aErr != nil {
-				log.Printf("memory auto-anchor %q warning: %v", sh, aErr)
-				q.requeue(sh)
-			}
-		}
-	}
-
+	var st localAnchorFlushState
 	var debounceTimer *time.Timer
 	var debounceCh <-chan time.Time
 	stopDebounce := func() {
-		if debounceTimer != nil {
-			if !debounceTimer.Stop() {
-				select {
-				case <-debounceTimer.C:
-				default:
-				}
-			}
-			debounceTimer = nil
-			debounceCh = nil
+		if debounceTimer == nil {
+			return
 		}
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer = nil
+		debounceCh = nil
 	}
 	defer stopDebounce()
 
-	// If unanchored shards were seeded on boot, arm the initial debounce window.
 	q.mu.Lock()
 	hasInitial := len(q.shards) > 0
 	q.mu.Unlock()
@@ -381,13 +389,13 @@ func runLocalDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, q *dirt
 			}
 		case <-debounceCh:
 			stopDebounce()
-			flushNow()
+			st.flushBatch(hCtx, rt, q)
 		case <-walletEvCh:
 			stopDebounce()
-			flushNow()
+			st.flushBatch(hCtx, rt, q)
 		case <-floorTick.C:
 			if debounceTimer == nil {
-				flushNow()
+				st.flushBatch(hCtx, rt, q)
 			}
 		}
 	}

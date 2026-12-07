@@ -1,7 +1,7 @@
 # nektar market — participant guide
 
 > [!WARNING]
-> **Historical v0.1-TS CLI examples**: The market protocol concepts below remain accurate, but several CLI examples still reference `pnpm` / `packages/*`. Use the pure-Go `nektar` CLI (`nektar buy`, `nektar sell`, `nektar want`, `nektar policy`) documented in [AGENTS.md](../AGENTS.md) and [OPERATIONS.md](OPERATIONS.md).
+> **Experimental (`--enable-market`)**: Capsule trading is opt-in via `--enable-market` (`NEKTAR_ENABLE_MARKET=1`). Use the pure-Go `nektar market` CLI (`nektar market search`, `nektar market buy`, `nektar market sell`, `nektar market standing`, `nektar market policy`) documented in [AGENTS.md](../../AGENTS.md) and [OPERATIONS.md](../OPERATIONS.md).
 
 Buyers publish signed **wants**, sellers answer with signed **offers**, and
 the runtime closes the deal: quote, escrow, disclosure, verification, refund

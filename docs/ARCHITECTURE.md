@@ -1,6 +1,6 @@
 # nektar architecture
 
-Nektar v0.1 is a pure-Go (`go 1.27`, `CGO_ENABLED=0`, single static binary `cmd/nektar` with zero external sidecars) BSV-native implementation of Craig S. Wright's Merkle Automaton & ECDH-Keyed Immutable Agent Memory framework ([arXiv:2506.13246](https://arxiv.org/abs/2506.13246) — full section-by-section mapping in [PAPER-COMPLIANCE.md](PAPER-COMPLIANCE.md)).
+Nektar v0.1 is a pure-Go (`go 1.27`, `CGO_ENABLED=0`, single static binary `cmd/nektar` with zero external sidecars) BSV-native implementation of Craig S. Wright's Merkle Automaton & ECDH-Keyed Immutable Agent Memory framework ([arXiv:2506.13246](https://arxiv.org/abs/2506.13246) — cryptographic proof boundaries documented in [PROOFS.md](PROOFS.md)).
 
 ## 1. Layered Pure-Go Architecture (`arch_test.go`)
 

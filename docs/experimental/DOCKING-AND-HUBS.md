@@ -95,7 +95,7 @@ flowchart TB
 ### Launch (Zero-Docker Pure-IaC or Native CLI)
 
 1. **Production Pure-IaC (OpenTofu / Terraform + hardened `systemd` + Caddy TLS 1.3):**
-   See [`deploy/iac/README.md`](../deploy/iac/README.md) — provisions Hetzner EU (`deploy/iac/hetzner/main.tf`) or GCP (`deploy/iac/gcp/main.tf`) with detached persistent SSD volumes and zero Docker.
+   See [`deploy/iac/README.md`](../../deploy/iac/README.md) — provisions Hetzner EU (`deploy/iac/hetzner/main.tf`) or GCP (`deploy/iac/gcp/main.tf`) with detached persistent SSD volumes and zero Docker.
 2. **Single-host Native CLI (`systemd` bare-origin `nektar hub run`):**
    ```sh
    nektar hub up --native --domain overlay.example.com --network main --confirm I_UNDERSTAND

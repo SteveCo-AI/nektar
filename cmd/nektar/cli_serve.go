@@ -142,45 +142,57 @@ func buildTxSettledChecker(ctx context.Context, rt *runtimeBundle) func(string) 
 	}
 }
 
+func reconcileMarketObligationsOnBoot(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSettled func(string) bool, wg *sync.WaitGroup) {
+	if rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() == "memory" {
+		if obRep, oErr := market.ReconcileObligations(ctx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
+			log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
+				obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
+		}
+		return
+	}
+	wg.Go(func() {
+		obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix())
+		if oErr != nil || obRep.Checked == 0 {
+			return
+		}
+		log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
+			obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("system:reconcile", "reconciled", obRep.Checked)
+		}
+	})
+}
+
+func runColdStartWalletSyncAndFuel(bgCtx context.Context, rt *runtimeBundle) {
+	ch := rt.mem.Chain()
+	syncCtx, syncCancel := context.WithTimeout(bgCtx, 8*time.Second)
+	if rep, sErr := ch.SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
+		log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", ch.Network(), rep.AddedOutputs, rep.ProvedTxs, ch.BalanceSats())
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("wallet:sync", "wallet_sync", rep.AddedOutputs)
+		}
+	}
+	syncCancel()
+	if ch.Network() != "testnet" || ch.BalanceSats() != 0 || rt.disc == nil {
+		return
+	}
+	fuelCtx, fuelCancel := context.WithTimeout(bgCtx, 8*time.Second)
+	defer fuelCancel()
+	if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(fuelCtx); fErr == nil && sats > 0 {
+		log.Printf("auto-fueled testnet wallet on cold start: +%d sats (tx %s)", sats, txid)
+		if bus := rt.mem.EventBus(); bus != nil {
+			bus.Publish("wallet:funded", "wallet_funded", sats)
+		}
+	}
+}
+
 func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSettled func(string) bool, enableMarket bool, wg *sync.WaitGroup) {
 	if enableMarket {
-		if rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().Network() == "memory" {
-			if obRep, oErr := market.ReconcileObligations(ctx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
-				log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
-					obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
-			}
-		} else {
-			wg.Go(func() {
-				if obRep, oErr := market.ReconcileObligations(bgCtx, rt.mem.DB(), isTxSettled, time.Now().Unix()); oErr == nil && obRep.Checked > 0 {
-					log.Printf("reconciled %d surviving commercial obligation(s): fulfilled=%d overdue=%d refundClaimable=%d open=%d",
-						obRep.Checked, obRep.Fulfilled, obRep.MarkedOverdue, obRep.RefundClaimable, obRep.StillOpen)
-					if bus := rt.mem.EventBus(); bus != nil {
-						bus.Publish("system:reconcile", "reconciled", obRep.Checked)
-					}
-				}
-			})
-		}
+		reconcileMarketObligationsOnBoot(ctx, bgCtx, rt, isTxSettled, wg)
 	}
 	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 {
 		wg.Go(func() {
-			syncCtx, syncCancel := context.WithTimeout(bgCtx, 8*time.Second)
-			if rep, sErr := rt.mem.Chain().SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
-				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats())
-				if bus := rt.mem.EventBus(); bus != nil {
-					bus.Publish("wallet:sync", "wallet_sync", rep.AddedOutputs)
-				}
-			}
-			syncCancel()
-			if rt.mem.Chain().Network() == "testnet" && rt.mem.Chain().BalanceSats() == 0 && rt.disc != nil {
-				fuelCtx, fuelCancel := context.WithTimeout(bgCtx, 8*time.Second)
-				defer fuelCancel()
-				if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(fuelCtx); fErr == nil && sats > 0 {
-					log.Printf("auto-fueled testnet wallet on cold start: +%d sats (tx %s)", sats, txid)
-					if bus := rt.mem.EventBus(); bus != nil {
-						bus.Publish("wallet:funded", "wallet_funded", sats)
-					}
-				}
-			}
+			runColdStartWalletSyncAndFuel(bgCtx, rt)
 		})
 	}
 }

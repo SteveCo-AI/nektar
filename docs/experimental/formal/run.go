@@ -1,7 +1,7 @@
 //go:build ignore
 
-// Run with: go run ./docs/formal/run.go
-// Model-checks docs/formal/AORG.tla with TLC inside Docker (no local Java or Node.js needed).
+// Run with: go run ./docs/experimental/formal/run.go
+// Model-checks docs/experimental/formal/AORG.tla with TLC inside Docker (no local Java or Node.js needed).
 // Pass: AORG.cfg finds no error AND AORG_mutant.cfg violates AppendOnly.
 package main
 

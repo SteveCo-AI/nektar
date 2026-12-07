@@ -65,6 +65,35 @@ func (p *Port) HeightCached(ctx context.Context) (uint32, error) {
 	return p.Height(ctx)
 }
 
+// ProofLocal returns a verified MerklePath + height ONLY if already present in testChain, the
+// in-RAM proofCache, or the local embedded wallet SQLite store — performing ZERO upstream
+// ARC/WoC HTTP calls so hot-path carrier minting never blocks on WAN pacers.
+func (p *Port) ProofLocal(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
+	if p == nil || txid == "" {
+		return nil, 0, false
+	}
+	if p.testChain != nil {
+		p.tcMu.Lock()
+		mp, h, ok := p.testChain.Proof(txid)
+		p.tcMu.Unlock()
+		if ok || p.broadcaster == nil {
+			return mp, h, ok
+		}
+	}
+	if p.tracker == nil {
+		return nil, 0, false
+	}
+	txHash, err := chainhash.NewHashFromHex(txid)
+	if err != nil {
+		return nil, 0, false
+	}
+	mp, h, ok, lErr := p.proofFromLocal(ctx, txid, txHash)
+	if lErr != nil || !ok {
+		return nil, 0, false
+	}
+	return mp, h, true
+}
+
 // ProofChecked returns the witnessed-header-verified MerklePath + height if txid is mined,
 // returning explicit errors on tracker/upstream outages instead of collapsing outages to false.
 func (p *Port) ProofChecked(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool, error) {

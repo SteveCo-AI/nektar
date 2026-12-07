@@ -86,6 +86,12 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 			}
 			return m.port.Proof(ctx, txid)
 		},
+		LookupProofLocal: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
+			if m.port == nil {
+				return nil, 0, false
+			}
+			return m.port.ProofLocal(ctx, txid)
+		},
 		VerifyRoot: func(ctx context.Context, root *chainhash.Hash, height uint32) bool {
 			if m.port == nil || m.port.Tracker() == nil {
 				return true
@@ -107,6 +113,7 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 			}
 			return db.SetJSON(carrierTreeKVKey, st)
 		},
+		SaveFlushInterval: 100 * time.Millisecond,
 	})
 	if m.port != nil {
 		m.port.OnTxMined(func(txid string, height uint32, mp *transaction.MerklePath) {
@@ -327,6 +334,15 @@ func countMatchingLock(tx *transaction.Transaction, lock []byte) int {
 
 func (m *CarrierTreeManager) holdWarmTree(rec funding.Tree) error {
 	return m.postage.HoldTree(rec)
+}
+
+// AdvancePastOutpoint advances the active carrier slot cursor past a Hub-reported consumed outpoint
+// ("<txid>.<vout>") and flushes state synchronously (post-SIGKILL 100ms group-commit self-healing).
+func (m *CarrierTreeManager) AdvancePastOutpoint(fundingOutpoint string) bool {
+	if m == nil || m.postage == nil {
+		return false
+	}
+	return m.postage.AdvancePastOutpoint(fundingOutpoint)
 }
 
 // CarrierTree returns (lazily initializing) the Service's persistent CarrierTreeManager.

@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -241,6 +242,25 @@ type discoveredBoxCand struct {
 	exp    int64
 }
 
+type cachedBoxCandidates struct {
+	cands     []discoveredBoxCand
+	expiresAt int64
+}
+
+const boxDiscoveryCacheTTLSeconds = 15
+
+func (b *Broker) invalidateDiscoveredBoxCache(skillName string) {
+	if b == nil || b.boxCandCache == nil {
+		return
+	}
+	prefix := strings.ToLower(strings.TrimSpace(skillName)) + "\x00"
+	for _, k := range b.boxCandCache.Keys() {
+		if strings.HasPrefix(k, prefix) {
+			b.boxCandCache.Remove(k)
+		}
+	}
+}
+
 func (b *Broker) lookupDiscoveredBox(
 	ctx context.Context,
 	hc *http.Client,
@@ -251,25 +271,61 @@ func (b *Broker) lookupDiscoveredBox(
 	if len(hosts) == 0 {
 		return nil, fmt.Errorf("market: no active Overlay Hubs configured to discover box %q", req.Skill)
 	}
-	q := bstack.MarketQuery{
-		Kind:    bstack.KindBox,
-		BoxName: strings.TrimSpace(req.Skill),
-		Pub:     strings.ToLower(strings.TrimSpace(filterPub)),
-		Limit:   25,
-	}
-	reqBody, err := json.Marshal(map[string]any{
-		"service": bstack.LookupService,
-		"query":   q,
-	})
-	if err != nil {
-		return nil, err
-	}
+	cacheKey := strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(req.Skill)),
+		strings.ToLower(strings.TrimSpace(req.Version)),
+		strings.ToLower(strings.TrimSpace(req.CommitHash)),
+		strings.ToLower(strings.TrimSpace(filterPub)),
+		strings.Join(hosts, ","),
+	}, "\x00")
+
+	nowSec := time.Now().Unix()
 	var allCands []discoveredBoxCand
-	for _, hubURL := range hosts {
-		allCands = append(allCands, b.queryHubBoxesAll(ctx, hc, hubURL, reqBody, req)...)
+	if b.boxCandCache != nil {
+		if hit, ok := b.boxCandCache.Get(cacheKey); ok && nowSec < hit.expiresAt && len(hit.cands) > 0 {
+			allCands = hit.cands
+		}
 	}
 	if len(allCands) == 0 {
-		return nil, fmt.Errorf("market: box %q not discovered on active Overlay Hubs", req.Skill)
+		q := bstack.MarketQuery{
+			Kind:    bstack.KindBox,
+			BoxName: strings.TrimSpace(req.Skill),
+			Pub:     strings.ToLower(strings.TrimSpace(filterPub)),
+			Limit:   25,
+		}
+		reqBody, err := json.Marshal(map[string]any{
+			"service": bstack.LookupService,
+			"query":   q,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(hosts) == 1 {
+			allCands = b.queryHubBoxesAll(ctx, hc, hosts[0], reqBody, req)
+		} else {
+			perHost := make([][]discoveredBoxCand, len(hosts))
+			var wg sync.WaitGroup
+			for idx, hubURL := range hosts {
+				wg.Add(1)
+				go func(i int, hURL string) {
+					defer wg.Done()
+					perHost[i] = b.queryHubBoxesAll(ctx, hc, hURL, reqBody, req)
+				}(idx, hubURL)
+			}
+			wg.Wait()
+			for _, part := range perHost {
+				allCands = append(allCands, part...)
+			}
+		}
+		if len(allCands) == 0 {
+			return nil, fmt.Errorf("market: box %q not discovered on active Overlay Hubs", req.Skill)
+		}
+		if b.boxCandCache != nil {
+			b.boxCandCache.Add(cacheKey, cachedBoxCandidates{
+				cands:     allCands,
+				expiresAt: nowSec + boxDiscoveryCacheTTLSeconds,
+			})
+		}
 	}
 	sellerPubs := make([]string, 0, len(allCands))
 	for _, c := range allCands {

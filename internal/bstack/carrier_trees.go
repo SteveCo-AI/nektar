@@ -10,8 +10,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/script"
@@ -25,7 +28,10 @@ import (
 	"github.com/lightwebinc/bcommon/publish"
 )
 
-const maxCarrierTreeHistory = 16
+const (
+	maxCarrierTreeHistory      = 16
+	carrierProofRefreshBackoff = 15 * time.Second
+)
 
 // PersistedCarrierTrees is the durable JSON state persisted for a CarrierPostage instance,
 // directly storing LightBSV's canonical funding.Tree records.
@@ -39,20 +45,34 @@ type PersistedCarrierTrees struct {
 type CarrierFundFunc func(ctx context.Context, fundLock *script.Script, count int) (tx *transaction.Transaction, mp *transaction.MerklePath, height uint32, err error)
 
 // CarrierPostageConfig configures a LightBSV producer.Trees + funding.Tree postage allocator.
+//
+// Crash-Safety / SIGKILL Semantics when SaveFlushInterval > 0:
+//   - Newly funded trees (`Adopt`), BUMP proofs (`OnTxMined`), and collision self-heals
+//     (`AdvancePastOutpoint`) ALWAYS flush synchronously via `SaveState`, so a funded tree's
+//     RawHex/BeefHex and wallet UTXO accounting can NEVER be lost on `SIGKILL` (and `SpendGuard`
+//     remains 100% synchronous before broadcast).
+//   - Only monotonic `cur.Next` 1-sat unmineable carrier slot increments coalesce across
+//     `SaveFlushInterval` (e.g. 100ms) and flush synchronously on `Close()`. If `SIGKILL` hits
+//     inside that 100ms window, at most the last in-flight `cur.Next` index rolls back to an
+//     already-used slot `k`; when a Hub responds with `funding outpoint <txid>.<k> already ...`,
+//     `AdvancePastOutpoint` advances `cur.Next` past `k` and persists synchronously, self-healing
+//     in 1 retry with zero money or UTXO corruption.
 type CarrierPostageConfig struct {
-	IdentityPubHex string
-	Params         carrier.Params
-	Topic          string
-	Width          int
-	OutputSats     uint64
-	Ahead          uint32
-	Fund        CarrierFundFunc
-	LookupProof func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
-	VerifyRoot  func(ctx context.Context, root *chainhash.Hash, height uint32) bool
-	LoadState      func() (PersistedCarrierTrees, bool)
-	SaveState      func(PersistedCarrierTrees) error
-	PublishTree    func(ctx context.Context, topic string, treeBEEF []byte)
-	AllocSweepFee  func(ctx context.Context) (feeTx *transaction.Transaction, feeVout uint32, feeUnlocker transaction.UnlockingScriptTemplate, changeLock *script.Script, fees mint.Fees, err error)
+	IdentityPubHex    string
+	Params            carrier.Params
+	Topic             string
+	Width             int
+	OutputSats        uint64
+	Ahead             uint32
+	Fund              CarrierFundFunc
+	LookupProof       func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
+	LookupProofLocal  func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool)
+	VerifyRoot        func(ctx context.Context, root *chainhash.Hash, height uint32) bool
+	LoadState         func() (PersistedCarrierTrees, bool)
+	SaveState         func(PersistedCarrierTrees) error
+	SaveFlushInterval time.Duration
+	PublishTree       func(ctx context.Context, topic string, treeBEEF []byte)
+	AllocSweepFee     func(ctx context.Context) (feeTx *transaction.Transaction, feeVout uint32, feeUnlocker transaction.UnlockingScriptTemplate, changeLock *script.Script, fees mint.Fees, err error)
 }
 
 type postageTreeState struct {
@@ -157,6 +177,20 @@ type CarrierPostage struct {
 	trees          *producer.Trees
 	cachedFundLock *script.Script
 	closed         bool
+
+	// Monotonic generation-guarded persistence so SQLite SaveState can run outside p.mu
+	// (when SaveFlushInterval > 0) without stale overwrites.
+	saveMu         sync.Mutex
+	appliedSaveGen uint64
+	nextSaveGen    uint64
+	saveDirty      bool
+	saveTimer      *time.Timer
+
+	// Bounded single-worker async Merkle-proof refresh (max 1 goroutine, 15s cooldown, drained on Close).
+	proofInFlight   atomic.Bool
+	lastProofPollNs atomic.Int64
+	stopCh          chan struct{}
+	bgWG            sync.WaitGroup
 }
 
 // NewCarrierPostage opens a CarrierPostage allocator backed by bcommon/producer.Trees.
@@ -168,8 +202,9 @@ func NewCarrierPostage(cfg CarrierPostageConfig) *CarrierPostage {
 		cfg.Topic = "tm_nektar"
 	}
 	p := &CarrierPostage{
-		cfg:   cfg,
-		state: &postageTreeState{},
+		cfg:    cfg,
+		state:  &postageTreeState{},
+		stopCh: make(chan struct{}),
 	}
 	p.state.save = p.persistLocked
 	p.kept = &producer.Kept{
@@ -239,20 +274,173 @@ func (p *CarrierPostage) loadTreeTxLocked(txid string) (*transaction.Transaction
 	return nil, fmt.Errorf("bstack: funding tree %s not found in postage state", txid)
 }
 
-func (p *CarrierPostage) persistLocked() {
-	if p.cfg.SaveState == nil {
-		return
+func (p *CarrierPostage) snapshotStateLocked(includeHeld bool) (PersistedCarrierTrees, uint64) {
+	p.nextSaveGen++
+	var held []funding.Tree
+	if includeHeld && p.trees != nil {
+		held = p.trees.Held()
 	}
 	snap := PersistedCarrierTrees{
+		Held:    held,
 		History: append([]funding.Tree(nil), p.state.history...),
 	}
 	if p.state.cur != nil {
 		cp := *p.state.cur
 		snap.Current = &cp
 	}
+	return snap, p.nextSaveGen
+}
+
+func (p *CarrierPostage) writeSnapshot(snap PersistedCarrierTrees, gen uint64) {
+	if p.cfg.SaveState == nil {
+		return
+	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	if gen < p.appliedSaveGen {
+		return
+	}
 	if err := p.cfg.SaveState(snap); err != nil {
 		log.Printf("bstack: persist carrier trees: %v", err)
+		return
 	}
+	p.appliedSaveGen = gen
+}
+
+func (p *CarrierPostage) stopSaveTimerLocked() {
+	if p.saveTimer != nil {
+		if p.saveTimer.Stop() {
+			p.bgWG.Done()
+		}
+		p.saveTimer = nil
+	}
+}
+
+func (p *CarrierPostage) persistLocked() {
+	if p.cfg.SaveState == nil {
+		return
+	}
+	p.stopSaveTimerLocked()
+	p.saveDirty = false
+	// Do NOT call p.trees.Held() here: persistLocked() is invoked from postageTreeState.Adopt()
+	// while producer.Trees already holds its internal lock.
+	snap, gen := p.snapshotStateLocked(false)
+	p.writeSnapshot(snap, gen)
+}
+
+func (p *CarrierPostage) scheduleCursorSaveLocked() {
+	if p.cfg.SaveState == nil {
+		return
+	}
+	if p.cfg.SaveFlushInterval <= 0 || p.closed {
+		p.persistLocked()
+		return
+	}
+	p.saveDirty = true
+	if p.saveTimer != nil {
+		return
+	}
+	p.bgWG.Add(1)
+	p.saveTimer = time.AfterFunc(p.cfg.SaveFlushInterval, func() {
+		defer p.bgWG.Done()
+		p.flushDirtySave()
+	})
+}
+
+func (p *CarrierPostage) flushDirtySave() {
+	p.mu.Lock()
+	p.saveTimer = nil
+	if !p.saveDirty || p.cfg.SaveState == nil {
+		p.mu.Unlock()
+		return
+	}
+	p.saveDirty = false
+	snap, gen := p.snapshotStateLocked(true)
+	p.mu.Unlock()
+	p.writeSnapshot(snap, gen)
+}
+
+func (p *CarrierPostage) triggerAsyncProofRefresh(txid string) {
+	if p == nil || txid == "" || p.cfg.LookupProof == nil {
+		return
+	}
+	nowNs := time.Now().UnixNano()
+	lastNs := p.lastProofPollNs.Load()
+	if lastNs > 0 && time.Duration(nowNs-lastNs) < carrierProofRefreshBackoff {
+		return
+	}
+	if !p.proofInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.proofInFlight.Store(false)
+		return
+	}
+	p.bgWG.Add(1)
+	p.mu.Unlock()
+
+	p.lastProofPollNs.Store(nowNs)
+	go func() {
+		defer p.bgWG.Done()
+		defer p.proofInFlight.Store(false)
+
+		rCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stopDone := make(chan struct{})
+		go func() {
+			select {
+			case <-p.stopCh:
+				cancel()
+			case <-stopDone:
+			}
+		}()
+		mp, h, ok := p.cfg.LookupProof(rCtx, txid)
+		close(stopDone)
+		cancel()
+		if ok && mp != nil {
+			p.OnTxMined(txid, h, mp)
+		}
+	}()
+}
+
+// AdvancePastOutpoint self-heals `cur.Next` after an ungraceful `SIGKILL` if a Hub reports that
+// `fundingOutpoint` ("<txid>.<vout>") was already consumed before the 100ms cursor group-commit flushed.
+func (p *CarrierPostage) AdvancePastOutpoint(fundingOutpoint string) bool {
+	if p == nil {
+		return false
+	}
+	txid, voutStr, ok := strings.Cut(strings.TrimSpace(fundingOutpoint), ".")
+	if !ok || txid == "" {
+		return false
+	}
+	vout64, err := strconv.ParseUint(voutStr, 10, 32)
+	if err != nil {
+		return false
+	}
+	wantNext := uint32(vout64) + 1
+
+	p.mu.Lock()
+	if p.closed || p.state.cur == nil || !strings.EqualFold(p.state.cur.Txid, txid) {
+		p.mu.Unlock()
+		return false
+	}
+	if wantNext <= p.state.cur.Next {
+		p.mu.Unlock()
+		return false
+	}
+	if wantNext > p.state.cur.Count {
+		wantNext = p.state.cur.Count
+	}
+	p.state.cur.Next = wantNext
+	p.state.history = producer.Index(p.state.history, p.state.cur)
+	p.stopSaveTimerLocked()
+	p.saveDirty = false
+	snap, gen := p.snapshotStateLocked(true)
+	p.mu.Unlock()
+
+	p.writeSnapshot(snap, gen)
+	return true
 }
 
 // SpendSlot allocates one 1-sat funding output from the active funding.Tree (minting or switching
@@ -266,13 +454,26 @@ func (p *CarrierPostage) SpendSlot(ctx context.Context, protoWallet sdkwallet.In
 	if err != nil {
 		return nil, 0, err
 	}
-	if treeTx != nil && treeTx.MerklePath == nil && p.cfg.LookupProof != nil {
+	if treeTx != nil && treeTx.MerklePath == nil {
 		txid := treeTx.TxID().String()
-		if mp, h, ok := p.cfg.LookupProof(ctx, txid); ok && mp != nil {
-			p.OnTxMined(txid, h, mp)
-			cp := *treeTx
-			cp.MerklePath = mp
-			treeTx = &cp
+		if p.cfg.LookupProofLocal != nil {
+			if mp, h, ok := p.cfg.LookupProofLocal(ctx, txid); ok && mp != nil {
+				p.OnTxMined(txid, h, mp)
+				cp := *treeTx
+				cp.MerklePath = mp
+				treeTx = &cp
+			}
+		} else if p.cfg.LookupProof != nil && p.cfg.SaveFlushInterval <= 0 {
+			// Unit-test synchronous mode (no local/async split configured).
+			if mp, h, ok := p.cfg.LookupProof(ctx, txid); ok && mp != nil {
+				p.OnTxMined(txid, h, mp)
+				cp := *treeTx
+				cp.MerklePath = mp
+				treeTx = &cp
+			}
+		}
+		if treeTx.MerklePath == nil {
+			p.triggerAsyncProofRefresh(txid)
 		}
 	}
 	return stripMinedFundAncestors(treeTx), vout, nil
@@ -322,19 +523,7 @@ func (p *CarrierPostage) spendSlotLocked(ctx context.Context, protoWallet sdkwal
 		}
 		p.state.history = producer.Index(p.state.history, cur)
 	}
-	snap := PersistedCarrierTrees{
-		Held:    p.trees.Held(),
-		History: append([]funding.Tree(nil), p.state.history...),
-	}
-	if p.state.cur != nil {
-		cp := *p.state.cur
-		snap.Current = &cp
-	}
-	if p.cfg.SaveState != nil {
-		if err := p.cfg.SaveState(snap); err != nil {
-			log.Printf("bstack: persist carrier trees: %v", err)
-		}
-	}
+	p.scheduleCursorSaveLocked()
 	return treeTx, vout, nil
 }
 
@@ -397,16 +586,6 @@ func (p *CarrierPostage) MintCarrier(ctx context.Context, protoWallet sdkwallet.
 	if err != nil {
 		return nil, "", "", err
 	}
-	if fundTx.MerklePath == nil && p.cfg.LookupProof != nil {
-		txid := fundTx.TxID().String()
-		if mp, h, ok := p.cfg.LookupProof(ctx, txid); ok && mp != nil {
-			p.OnTxMined(txid, h, mp)
-			cp := *fundTx
-			cp.MerklePath = mp
-			fundTx = &cp
-		}
-	}
-	fundTx = stripMinedFundAncestors(fundTx)
 	carrierTx, err := carrier.Mint(ctx, protoWallet, Originator, p.cfg.Params, payload, fundTx, vout)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("bstack: carrier.Mint: %w", err)
@@ -695,7 +874,7 @@ func (p *CarrierPostage) HasProvenSlot(ctx context.Context) bool {
 	return proven
 }
 
-// Close drains any background Ahead mints cleanly.
+// Close drains any background Ahead mints, proof refreshes, and pending group-commit state flushes cleanly.
 func (p *CarrierPostage) Close(ctx context.Context) {
 	if p == nil {
 		return
@@ -706,8 +885,22 @@ func (p *CarrierPostage) Close(ctx context.Context) {
 		return
 	}
 	p.closed = true
+	close(p.stopCh)
+	p.stopSaveTimerLocked()
+	dirty := p.saveDirty
+	p.saveDirty = false
+	var snap PersistedCarrierTrees
+	var gen uint64
+	if dirty && p.cfg.SaveState != nil {
+		snap, gen = p.snapshotStateLocked(true)
+	}
 	trees := p.trees
 	p.mu.Unlock()
+
+	if dirty && p.cfg.SaveState != nil {
+		p.writeSnapshot(snap, gen)
+	}
+	p.bgWG.Wait()
 	if trees != nil {
 		_ = trees.Wait(ctx)
 	}

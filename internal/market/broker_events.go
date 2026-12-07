@@ -136,11 +136,17 @@ func (b *Broker) electedPlaneTopics() []string {
 		}
 	}
 
+	nowSec := time.Now().Unix()
 	b.mu.RLock()
 	office := b.cfg.BboxOffice
-	wantDoms := make([]string, 0, len(b.wantDomains))
+	wantDoms := make([]string, 0, len(b.wantDomains)+len(b.wantDomainStickyUntil))
 	for d, n := range b.wantDomains {
 		if n > 0 {
+			wantDoms = append(wantDoms, d)
+		}
+	}
+	for d, exp := range b.wantDomainStickyUntil {
+		if exp > nowSec && b.wantDomains[d] <= 0 {
 			wantDoms = append(wantDoms, d)
 		}
 	}
@@ -189,6 +195,49 @@ func (b *Broker) electedPlaneTopics() []string {
 		addDomain(d)
 	}
 	return out
+}
+
+// allWantLanesCoveredLive reports whether at least one live SSE stream (or active BRC-223 fabric
+// subscriber) already subscribes to every static shard lane needed for `domains`, avoiding redundant
+// `electedPlaneTopics()` SQLite queries and SSE teardown/reconnects on repeat HFT buys.
+func (b *Broker) allWantLanesCoveredLive(netName string, domains []string) bool {
+	if b == nil || len(domains) == 0 {
+		return false
+	}
+	if netName == "" && b.mem != nil && b.mem.Chain() != nil {
+		netName = b.mem.Chain().Network()
+	}
+	lanes := make([]string, 0, len(domains))
+	for _, d := range domains {
+		if l := bstack.LaneOf(netName, d); l != "" {
+			lanes = append(lanes, l)
+		}
+	}
+	if len(lanes) == 0 {
+		return false
+	}
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.fabricSub != nil {
+		return false
+	}
+	for h, live := range b.ssePushLive {
+		if !live {
+			continue
+		}
+		csv := "," + b.ssePushTopics[h] + ","
+		allHit := true
+		for _, l := range lanes {
+			if !strings.Contains(csv, ","+l+",") {
+				allHit = false
+				break
+			}
+		}
+		if allHit {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Broker) handlePlaneDelivery(ctx context.Context, hubURL string, seq int64, topic string, rawBEEF []byte) bool {

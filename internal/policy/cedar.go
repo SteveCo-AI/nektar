@@ -19,7 +19,10 @@ import (
 
 const maxCachedPolicySets = 64
 
-var policyCache, _ = lru.New[string, *cedar.PolicySet](maxCachedPolicySets)
+var (
+	policyCache, _          = lru.New[string, *cedar.PolicySet](maxCachedPolicySets)
+	canonicalPolicyCache, _ = lru.New[string, PolicyCommitment](maxCachedPolicySets)
+)
 
 func parsePolicySetCached(policyText string) (*cedar.PolicySet, error) {
 	if ps, ok := policyCache.Get(policyText); ok {
@@ -154,13 +157,24 @@ type DecisionReceipt struct {
 // Canonicalize parses and canonically formats a Cedar policy document using native cedar-go
 // and computes its domain-separated SHA-256d commitment hash.
 func Canonicalize(name, text string) (*PolicyCommitment, error) {
+	cacheKey := name + "\x00" + text
+	if canonicalPolicyCache != nil {
+		if cached, ok := canonicalPolicyCache.Get(cacheKey); ok {
+			cp := cached
+			return &cp, nil
+		}
+	}
 	ps, err := cedar.NewPolicySetFromBytes(name+".cedar", []byte(text))
 	if err != nil {
 		return nil, fmt.Errorf("policy: parse cedar: %w", err)
 	}
 	canon := string(ps.MarshalCedar())
 	h := hex.EncodeToString(core.DSHA256(core.Concat([]byte("nektar/policyset/v1"), []byte(canon))))
-	return &PolicyCommitment{Name: name, Text: canon, Hash: h}, nil
+	out := PolicyCommitment{Name: name, Text: canon, Hash: h}
+	if canonicalPolicyCache != nil {
+		canonicalPolicyCache.Add(cacheKey, out)
+	}
+	return &out, nil
 }
 
 // Authorize evaluates a Cedar policy set in native Go (zero WASM overhead).

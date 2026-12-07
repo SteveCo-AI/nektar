@@ -256,6 +256,12 @@ func (b *Broker) loadQuoteActiveBond() (bool, string, string) {
 func (b *Broker) hasPendingSalesCapacity(buyerPub string, nowCheck int64) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// O(1) fast path: when total pending quotes are below maxPendingSalesPerBuyer and we swept
+	// recently, neither total (65,536) nor per-buyer (4,096) capacity can possibly be exceeded.
+	if len(b.pendingSales) < maxPendingSalesPerBuyer && nowCheck-b.lastPendingSweepUnix < 5 {
+		return true
+	}
+	b.lastPendingSweepUnix = nowCheck
 	buyerActive := 0
 	for id, old := range b.pendingSales {
 		if old.Settled || (old.ExpiresAt > 0 && old.ExpiresAt < nowCheck) {
@@ -777,9 +783,12 @@ func (b *Broker) storeAndTrackPendingSale(ctx context.Context, in pendingSaleSto
 		log.Printf("market: save pending sale %s: %v", in.offerID, err)
 		return false
 	}
-	// Refresh elected topics (including 0-conf KindBboxRelay lane) and wake lookupHostLoop so
-	// an idle SSE-connected NAT seller immediately hears incoming purchase_beef relays.
-	b.ReconnectStreams()
+	// Wake NAT bbox/lookup loops without forcing electedPlaneTopics() SQLite reads or SSE refreshes
+	// on direct-HTTP sellers whose elected topics have not changed.
+	if b.PublicURL() == "" {
+		b.WakeBbox()
+		b.WakeLookup()
+	}
 	return true
 }
 

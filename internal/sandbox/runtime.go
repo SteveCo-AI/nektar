@@ -59,6 +59,7 @@ type ExecuteRequest struct {
 	TEEScheme         string
 	TEEMeasurementHex string
 	TEEReportB64      string
+	InputPrevalidated bool
 	SignDigest        func(digest []byte) ([]byte, error)
 }
 
@@ -80,15 +81,71 @@ func (deterministicZeroReader) Read(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type tier0PoolKey struct {
+	wasmSHA        [32]byte
+	maxMemoryPages uint32
+}
+
+type tier0RuntimeEntry struct {
+	rt       wazero.Runtime
+	compiled wazero.CompiledModule
+	refs     atomic.Int32
+	evicted  atomic.Bool
+	closeOne sync.Once
+}
+
+func (e *tier0RuntimeEntry) acquire() bool {
+	for {
+		cur := e.refs.Load()
+		if cur < 0 || e.evicted.Load() {
+			return false
+		}
+		if e.refs.CompareAndSwap(cur, cur+1) {
+			if e.evicted.Load() {
+				e.release()
+				return false
+			}
+			return true
+		}
+	}
+}
+
+func (e *tier0RuntimeEntry) release() {
+	if e.refs.Add(-1) == 0 && e.evicted.Load() {
+		e.closeNow()
+	}
+}
+
+func (e *tier0RuntimeEntry) markEvicted() {
+	e.evicted.Store(true)
+	if e.refs.Load() == 0 {
+		e.closeNow()
+	}
+}
+
+func (e *tier0RuntimeEntry) closeNow() {
+	e.closeOne.Do(func() {
+		if e.rt != nil {
+			_ = e.rt.Close(context.Background())
+		}
+	})
+}
+
+const maxTier0PooledRuntimes = 32
+
 // Engine executes verified Active .nkt WASM skills inside pure-Go wazero sandboxes with
 // hard memory/timeout caps, bounded concurrency, RE2 I/O gates, and live Cedar authorization.
 type Engine struct {
-	httpCli       *http.Client
-	compCache     wazero.CompilationCache
-	compileSem    chan struct{}
-	execSem       chan struct{}
-	compiledKeys  *lru.Cache[[32]byte, struct{}]
-	compileFlight singleflight.Group
+	httpCli           *http.Client
+	compCache         wazero.CompilationCache
+	compileSem        chan struct{}
+	execSem           chan struct{}
+	compiledKeys      *lru.Cache[[32]byte, struct{}]
+	verifiedManifests *lru.Cache[string, struct{}]
+	tier0Mu           sync.Mutex
+	tier0Pool         *lru.Cache[tier0PoolKey, *tier0RuntimeEntry]
+	tier0Flight       singleflight.Group
+	compileFlight     singleflight.Group
 }
 
 // NewEngine constructs a pure-Go wazero sandbox engine with a persistent CompilationCache.
@@ -98,7 +155,7 @@ func NewEngine() *Engine {
 
 // NewEngineWithCacheDir constructs a pure-Go wazero sandbox engine using cacheDir on disk when non-empty.
 func NewEngineWithCacheDir(cacheDir string) *Engine {
-	maxConc := max(4, runtime.GOMAXPROCS(0)*2)
+	maxConc := max(16, runtime.GOMAXPROCS(0)*8)
 	var cc wazero.CompilationCache
 	if strings.TrimSpace(cacheDir) != "" {
 		if err := os.MkdirAll(cacheDir, 0o700); err == nil {
@@ -109,21 +166,37 @@ func NewEngineWithCacheDir(cacheDir string) *Engine {
 		cc = wazero.NewCompilationCache()
 	}
 	ck, _ := lru.New[[32]byte, struct{}](512)
+	vm, _ := lru.New[string, struct{}](512)
+	t0, _ := lru.NewWithEvict[tier0PoolKey, *tier0RuntimeEntry](maxTier0PooledRuntimes, func(_ tier0PoolKey, val *tier0RuntimeEntry) {
+		if val != nil {
+			val.markEvicted()
+		}
+	})
 	return &Engine{
 		httpCli: core.SafeHTTPClient(core.SafeHTTPOpts{
 			Timeout:      5 * time.Second,
 			RequireHTTPS: true,
 		}),
-		compCache:    cc,
-		compileSem:   make(chan struct{}, 2),
-		execSem:      make(chan struct{}, maxConc),
-		compiledKeys: ck,
+		compCache:         cc,
+		compileSem:        make(chan struct{}, 2),
+		execSem:           make(chan struct{}, maxConc),
+		compiledKeys:      ck,
+		verifiedManifests: vm,
+		tier0Pool:         t0,
 	}
 }
 
-// Close releases the underlying wazero CompilationCache.
+// Close releases pooled Tier-0 wazero runtimes and the underlying wazero CompilationCache.
 func (e *Engine) Close() error {
-	if e == nil || e.compCache == nil {
+	if e == nil {
+		return nil
+	}
+	e.tier0Mu.Lock()
+	if e.tier0Pool != nil {
+		e.tier0Pool.Purge()
+	}
+	e.tier0Mu.Unlock()
+	if e.compCache == nil {
 		return nil
 	}
 	return e.compCache.Close(context.Background())
@@ -211,17 +284,126 @@ func resolveSkillPolicyAndPrincipal(req ExecuteRequest) (string, *policy.PolicyC
 	return polText, pc, principal, nil
 }
 
+func (e *Engine) verifyManifestCached(man SkillManifest, wasmBytes []byte) ([32]byte, error) {
+	var wasmKey [32]byte
+	copy(wasmKey[:], core.SHA256(wasmBytes))
+	wasmHex := hex.EncodeToString(wasmKey[:])
+	if !strings.EqualFold(wasmHex, man.WasmSHA256) {
+		return wasmKey, fmt.Errorf("sandbox: wasm sha256 mismatch: got %s want %s", wasmHex, man.WasmSHA256)
+	}
+	manHash, mErr := man.ManifestSHA256Hex()
+	cacheKey := manHash + ":" + strings.ToLower(man.SignatureDERHex) + ":" + wasmHex
+	if mErr == nil && man.SignatureDERHex != "" && e != nil && e.verifiedManifests != nil {
+		if e.verifiedManifests.Contains(cacheKey) {
+			return wasmKey, nil
+		}
+	}
+	if err := VerifyManifest(man, wasmBytes); err != nil {
+		return wasmKey, err
+	}
+	if mErr == nil && man.SignatureDERHex != "" && e != nil && e.verifiedManifests != nil {
+		e.verifiedManifests.Add(cacheKey, struct{}{})
+	}
+	return wasmKey, nil
+}
+
+func (e *Engine) acquireTier0Runtime(compileCtx context.Context, wasmKey [32]byte, maxPages uint32, wasmBytes []byte) (*tier0RuntimeEntry, error) {
+	pKey := tier0PoolKey{wasmSHA: wasmKey, maxMemoryPages: maxPages}
+	e.tier0Mu.Lock()
+	if e.tier0Pool != nil {
+		if existing, ok := e.tier0Pool.Get(pKey); ok && existing != nil && existing.acquire() {
+			e.tier0Mu.Unlock()
+			return existing, nil
+		}
+	}
+	e.tier0Mu.Unlock()
+
+	flightKey := fmt.Sprintf("%x:%d", wasmKey, maxPages)
+	ch := e.tier0Flight.DoChan(flightKey, func() (any, error) {
+		e.tier0Mu.Lock()
+		if e.tier0Pool != nil {
+			if existing, ok := e.tier0Pool.Get(pKey); ok && existing != nil {
+				e.tier0Mu.Unlock()
+				return existing, nil
+			}
+		}
+		e.tier0Mu.Unlock()
+
+		rtCfg := wazero.NewRuntimeConfig().
+			WithMemoryLimitPages(maxPages).
+			WithCloseOnContextDone(true)
+		if e.compCache != nil {
+			rtCfg = rtCfg.WithCompilationCache(e.compCache)
+		}
+		rt := wazero.NewRuntimeWithConfig(context.Background(), rtCfg)
+		if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
+			_ = rt.Close(context.Background())
+			return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
+		}
+		compiled, err := e.compileWithSem(compileCtx, rt, wasmBytes)
+		if err != nil {
+			_ = rt.Close(context.Background())
+			return nil, err
+		}
+		if e.compiledKeys != nil {
+			e.compiledKeys.Add(wasmKey, struct{}{})
+		}
+		entry := &tier0RuntimeEntry{rt: rt, compiled: compiled}
+		e.tier0Mu.Lock()
+		if e.tier0Pool != nil {
+			e.tier0Pool.Add(pKey, entry)
+		}
+		e.tier0Mu.Unlock()
+		return entry, nil
+	})
+
+	select {
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		entry := res.Val.(*tier0RuntimeEntry)
+		if entry.acquire() {
+			return entry, nil
+		}
+		// Entry was concurrently evicted; build a one-shot non-pooled entry cleanly.
+		rtCfg := wazero.NewRuntimeConfig().WithMemoryLimitPages(maxPages).WithCloseOnContextDone(true)
+		if e.compCache != nil {
+			rtCfg = rtCfg.WithCompilationCache(e.compCache)
+		}
+		rt := wazero.NewRuntimeWithConfig(context.Background(), rtCfg)
+		if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
+			_ = rt.Close(context.Background())
+			return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
+		}
+		compiled, err := compileModuleDirect(compileCtx, rt, wasmBytes)
+		if err != nil {
+			_ = rt.Close(context.Background())
+			return nil, err
+		}
+		fallback := &tier0RuntimeEntry{rt: rt, compiled: compiled}
+		fallback.evicted.Store(true)
+		fallback.refs.Store(1)
+		return fallback, nil
+	case <-compileCtx.Done():
+		return nil, fmt.Errorf("sandbox: compile queue timeout: %w", compileCtx.Err())
+	}
+}
+
 // Execute verifies the skill manifest & WASM digest, enforces declarative RE2 input limits,
 // evaluates Cedar execute_skill authorization, runs the module inside an isolated wazero Runtime,
 // validates output + PII scrub, and emits a signed nektarx1.* ExecutionReceipt.
 func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*ExecuteResult, error) {
 	start := time.Now()
 	req.Manifest.Normalize()
-	if err := VerifyManifest(req.Manifest, req.WasmBytes); err != nil {
+	wasmKey, err := e.verifyManifestCached(req.Manifest, req.WasmBytes)
+	if err != nil {
 		return nil, err
 	}
-	if err := ValidateSkillInput(req.Manifest, req.Input); err != nil {
-		return nil, err
+	if !req.InputPrevalidated {
+		if err := ValidateSkillInput(req.Manifest, req.Input); err != nil {
+			return nil, err
+		}
 	}
 	polText, pc, principal, err := resolveSkillPolicyAndPrincipal(req)
 	if err != nil {
@@ -263,7 +445,7 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 		return nil, fmt.Errorf("sandbox: cedar denied execute_skill for %q (tier=%d)", req.Manifest.Name, req.Manifest.Tier)
 	}
 
-	outBytes, err := e.runWasmModule(parentCtx, req, hostCallState{
+	outBytes, err := e.runWasmModule(parentCtx, req, wasmKey, hostCallState{
 		polText:        polText,
 		principal:      principal,
 		skillRes:       skillRes,
@@ -289,32 +471,47 @@ func (e *Engine) Execute(parentCtx context.Context, req ExecuteRequest) (*Execut
 	return res, nil
 }
 
-func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st hostCallState) ([]byte, error) {
+func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, wasmKey [32]byte, st hostCallState) ([]byte, error) {
 	timeout := time.Duration(req.Manifest.MaxTimeoutMs) * time.Millisecond
 	compileTimeout := max(30*time.Second, timeout)
 	compileCtx, compileCancel := context.WithTimeout(parentCtx, compileTimeout)
 	defer compileCancel()
 
-	rtCfg := wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(req.Manifest.MaxMemoryPages).
-		WithCloseOnContextDone(true)
-	if e.compCache != nil {
-		rtCfg = rtCfg.WithCompilationCache(e.compCache)
-	}
-	rt := wazero.NewRuntimeWithConfig(parentCtx, rtCfg)
-	defer func() { _ = rt.Close(context.Background()) }()
-
-	if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
-		return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
-	}
-	if req.Manifest.Tier == 1 {
-		if err := e.instantiateHostModule(compileCtx, rt, st); err != nil {
-			return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
+	var (
+		rt       wazero.Runtime
+		compiled wazero.CompiledModule
+	)
+	if req.Manifest.Tier == 0 && e.tier0Pool != nil {
+		entry, err := e.acquireTier0Runtime(compileCtx, wasmKey, req.Manifest.MaxMemoryPages, req.WasmBytes)
+		if err != nil {
+			return nil, err
 		}
-	}
-	compiled, err := e.compileModuleCached(compileCtx, rt, req.WasmBytes)
-	if err != nil {
-		return nil, err
+		defer entry.release()
+		rt = entry.rt
+		compiled = entry.compiled
+	} else {
+		rtCfg := wazero.NewRuntimeConfig().
+			WithMemoryLimitPages(req.Manifest.MaxMemoryPages).
+			WithCloseOnContextDone(true)
+		if e.compCache != nil {
+			rtCfg = rtCfg.WithCompilationCache(e.compCache)
+		}
+		rt = wazero.NewRuntimeWithConfig(parentCtx, rtCfg)
+		defer func() { _ = rt.Close(context.Background()) }()
+
+		if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
+			return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
+		}
+		if req.Manifest.Tier == 1 {
+			if err := e.instantiateHostModule(compileCtx, rt, st); err != nil {
+				return nil, fmt.Errorf("sandbox: instantiate nektar_v1 host module: %w", err)
+			}
+		}
+		var err error
+		compiled, err = e.compileModuleCached(compileCtx, rt, req.WasmBytes)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if e.execSem != nil {
@@ -331,8 +528,14 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	stdoutBuf.overflowErr = ErrOutputTooLarge
 	stderrBuf.limit = 16 << 10
 
+	// Use anonymous module name ("") on pooled Tier-0 runtimes so concurrent invocations of the
+	// same Box never collide on wazero's per-runtime module namespace.
+	instName := req.Manifest.Name
+	if req.Manifest.Tier == 0 {
+		instName = ""
+	}
 	modCfg := wazero.NewModuleConfig().
-		WithName(req.Manifest.Name).
+		WithName(instName).
 		WithStdin(bytes.NewReader(req.Input)).
 		WithStdout(&stdoutBuf).
 		WithStderr(&stderrBuf)
@@ -357,6 +560,9 @@ func (e *Engine) runWasmModule(parentCtx context.Context, req ExecuteRequest, st
 	defer execCancel()
 
 	mod, err := rt.InstantiateModule(execCtx, compiled, modCfg)
+	if mod != nil {
+		defer func() { _ = mod.Close(context.Background()) }()
+	}
 	if err != nil {
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 			return nil, fmt.Errorf("sandbox: skill %q exceeded timeout (%dms)", req.Manifest.Name, req.Manifest.MaxTimeoutMs)

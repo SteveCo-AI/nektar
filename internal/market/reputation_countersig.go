@@ -288,12 +288,20 @@ func (e *Engine) EmitPostBoxAttestation(
 		PriceSats:    rec.PaidSats,
 		SettledAt:    rec.Timestamp,
 	}
-	var pinned map[string]bool
-	if e.policy != nil {
-		pinned = e.policy.PreferredSellersMap()
-	}
-	if err := RecordAndRecomputeAttestation(e.mem.DB(), buyerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
-		return "", err
+	if br := e.getBroker(); br != nil {
+		savedOnt, sErr := SaveVerifiedAttestation(e.mem.DB(), &att, binding) //nolint:contextcheck // external non-ctx dependency
+		if sErr != nil {
+			return "", sErr
+		}
+		br.scheduleReputationRecompute(savedOnt)
+	} else {
+		var pinned map[string]bool
+		if e.policy != nil {
+			pinned = e.policy.PreferredSellersMap()
+		}
+		if err := RecordAndRecomputeAttestation(e.mem.DB(), buyerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
+			return "", err
+		}
 	}
 	tok, err := reputation.EncodeAttestationToken(att)
 	if err != nil {

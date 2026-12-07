@@ -59,14 +59,32 @@ func (s *Service) BuildAndSubmitMarketAd(
 		hosts = s.laneRouter.FilterHostsForTopics(ctx, s.httpClient, hosts, topics)
 	}
 	eligibleHosts := normalizeHosts(hosts)
-	beef, err := s.buildMarketAdCarrier(ctx, signer, p)
+	beef, fundingOutpoint, err := s.buildMarketAdCarrier(ctx, signer, p)
 	if err != nil {
 		return 0, err
 	}
 	if bstack.ExceedsSingleDatagramBudget(len(beef)) {
 		s.singleDatagramOverBudget.Add(1)
 	}
-	return s.SubmitTopicBEEF(ctx, "submit:"+string(p.Kind), eligibleHosts, beef, topics)
+	submitted, subErr := s.SubmitTopicBEEF(ctx, "submit:"+string(p.Kind), eligibleHosts, beef, topics)
+	if submitted == 0 && subErr != nil && isConsumedFundingOutpointErr(subErr) && fundingOutpoint != "" {
+		// Self-heal after an ungraceful SIGKILL if the last <=100ms cursor update had not flushed yet.
+		if tree := s.CarrierTree(signer); tree != nil && tree.AdvancePastOutpoint(fundingOutpoint) {
+			if retryBEEF, _, rErr := s.buildMarketAdCarrier(ctx, signer, p); rErr == nil {
+				return s.SubmitTopicBEEF(ctx, "submit:"+string(p.Kind), eligibleHosts, retryBEEF, topics)
+			}
+		}
+	}
+	return submitted, subErr
+}
+
+func isConsumedFundingOutpointErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "funding outpoint") &&
+		(strings.Contains(low, "already consumed") || strings.Contains(low, "already claimed"))
 }
 
 // PlaneDoorTopicLimit returns the maximum number of routed topics per 1BSV object-plane
@@ -320,13 +338,13 @@ func (s *Service) buildMarketAdCarrier(
 	ctx context.Context,
 	signer *nwallet.MarketSigner,
 	p bstack.MarketPayload,
-) ([]byte, error) {
+) ([]byte, string, error) {
 	if s.mem == nil || s.mem.Chain() == nil {
-		return nil, errors.New("discovery: chain port required to mint funded PushDrop carrier")
+		return nil, "", errors.New("discovery: chain port required to mint funded PushDrop carrier")
 	}
 	tree := s.CarrierTree(signer)
-	beef, _, _, err := tree.MintCarrier(ctx, p)
-	return beef, err
+	beef, outpoint, _, err := tree.MintCarrier(ctx, p)
+	return beef, outpoint, err
 }
 
 // SubmitBEEF posts an AtomicBEEF to an overlay host's bare-origin POST /submit endpoint for topics (Free at the Edge: 0 sats).

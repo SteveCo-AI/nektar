@@ -1,12 +1,14 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	authhttp "github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/guard"
 	"github.com/lightwebinc/bcommon/heldpay"
 
@@ -118,11 +121,24 @@ func (g *gatedPaymentWallet) CreateAction(ctx context.Context, args sdkwallet.Cr
 	if err := g.approver(g.action, totalOut); err != nil {
 		return nil, err
 	}
-	if g.port != nil {
+	// Only serialize external wirewallet (:3321) builds under payBuildMu; the embedded wallet's
+	// Engine.utxoMu already reserves UTXOs atomically in microseconds without holding a global
+	// lock across ARC network round-trips.
+	if g.port != nil && g.port.WalletMode() != "embedded" {
 		g.port.LockPaymentBuild()
 		defer g.port.UnlockPaymentBuild()
 	}
-	res, err := g.Interface.CreateAction(ctx, args, originator)
+	createCtx := ctx
+	if g.port != nil &&
+		g.port.WalletMode() == "embedded" &&
+		g.port.Network() != "memory" &&
+		g.port.Network() != "regtest" &&
+		totalOut <= g.port.ZeroConfMaxSats() {
+		// SpendGuard runs synchronously before returning; Buyer's ARC POST runs on the bounded
+		// outgoingBroadcastSem pool while Seller's acceptance.Verifier verifies SPV & submits once.
+		createCtx = nwallet.WithAsyncBroadcast(ctx)
+	}
+	res, err := g.Interface.CreateAction(createCtx, args, originator)
 	if err != nil {
 		return nil, err
 	}
@@ -163,8 +179,123 @@ func (g *gatedPaymentWallet) meta() BRC105PaymentMeta {
 	}
 }
 
+type brc105CallCtxKey struct{}
+
+// pooledBRC104Wallet dispatches BRC-104 handshake crypto directly to the underlying BRC-100 wallet
+// while routing per-request BRC-105 402 CreateAction calls through the caller's context-bound
+// gatedPaymentWallet so a single pooled *authhttp.AuthFetch safely serves concurrent callers.
+type pooledBRC104Wallet struct {
+	sdkwallet.Interface
+}
+
+func (w *pooledBRC104Wallet) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
+	gw, ok := ctx.Value(brc105CallCtxKey{}).(*gatedPaymentWallet)
+	if !ok || gw == nil {
+		return nil, errors.New("discovery: missing per-request gatedPaymentWallet context for BRC-105 payment")
+	}
+	return gw.CreateAction(ctx, args, originator)
+}
+
+type authFetchCacheKey struct {
+	port      *chain.Port
+	transport http.RoundTripper
+	timeout   time.Duration
+}
+
+const maxPooledAuthFetchClients = 64
+
+var (
+	authFetchPoolOnce sync.Once
+	authFetchPool     *lru.Cache[authFetchCacheKey, *authhttp.AuthFetch]
+)
+
+func getPooledAuthFetch(port *chain.Port, baseHTTP *http.Client) *authhttp.AuthFetch {
+	authFetchPoolOnce.Do(func() {
+		authFetchPool, _ = lru.New[authFetchCacheKey, *authhttp.AuthFetch](maxPooledAuthFetchClients)
+	})
+	var tr http.RoundTripper
+	timeout := 30 * time.Second
+	var checkRedir func(*http.Request, []*http.Request) error
+	var jar http.CookieJar
+	if baseHTTP != nil {
+		tr = baseHTTP.Transport
+		if baseHTTP.Timeout > 0 {
+			timeout = baseHTTP.Timeout
+		}
+		checkRedir = baseHTTP.CheckRedirect
+		jar = baseHTTP.Jar
+	}
+	// Do not pool clients carrying custom stateful CheckRedirect closures or CookieJars.
+	canPool := authFetchPool != nil && checkRedir == nil && jar == nil
+	key := authFetchCacheKey{port: port, transport: tr, timeout: timeout}
+	if canPool {
+		if existing, ok := authFetchPool.Get(key); ok && existing != nil {
+			return existing
+		}
+	}
+	hc := &http.Client{
+		Transport:     tr,
+		Timeout:       timeout,
+		CheckRedirect: checkRedir,
+		Jar:           jar,
+	}
+	pw := &pooledBRC104Wallet{Interface: port.WalletInterface()}
+	af := authhttp.New(pw, authhttp.WithHttpClient(hc), authhttp.WithoutLogging())
+	if canPool {
+		// Race-safe put-if-absent so concurrent cold callers converge on one AuthFetch & Peer session map.
+		if existing, ok := authFetchPool.Get(key); ok && existing != nil {
+			return existing
+		}
+		authFetchPool.Add(key, af)
+	}
+	return af
+}
+
+func inspectHeldPayResponse(resp *http.Response) (string, bool) {
+	if resp == nil || resp.Body == nil {
+		return "", false
+	}
+	legacy := resp.StatusCode == http.StatusPaymentRequired && resp.Header.Get("x-bsv-payment-version") == ""
+	if resp.StatusCode != http.StatusAccepted && !legacy {
+		return "", false
+	}
+	const maxHeldBody = 4 << 10
+	body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxHeldBody+1))
+	_ = resp.Body.Close()
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if rerr != nil {
+		return "", false
+	}
+	var e struct {
+		Code        string `json:"code"`
+		Description string `json:"description"`
+	}
+	if json.Unmarshal(body, &e) == nil && e.Code == heldpay.Code {
+		return e.Description, true
+	}
+	return "", false
+}
+
+func reconstructHeldPaymentHeader(meta BRC105PaymentMeta, existingHdr string) string {
+	if strings.TrimSpace(existingHdr) != "" {
+		return existingHdr
+	}
+	if len(meta.PaymentBEEF) == 0 || meta.DerivationPrefix == "" || meta.DerivationSuffix == "" {
+		return ""
+	}
+	raw, err := json.Marshal(map[string]any{
+		"derivationPrefix": meta.DerivationPrefix,
+		"derivationSuffix": meta.DerivationSuffix,
+		"transaction":      base64.StdEncoding.EncodeToString(meta.PaymentBEEF),
+	})
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
 // FetchWithBRC104And105 executes an authenticated BRC-104 + BRC-105 HTTP request against a LightBSV
-// endpoint using go-sdk's official `authhttp.AuthFetch` and `bcommon/heldpay.Tap`.
+// endpoint using go-sdk's official `authhttp.AuthFetch` and `bcommon/heldpay` hold detection.
 func FetchWithBRC104And105(
 	ctx context.Context,
 	port *chain.Port,
@@ -198,7 +329,6 @@ func FetchWithBRC104And105Detailed(
 	if port == nil || port.WalletInterface() == nil {
 		return nil, BRC105PaymentMeta{}, errors.New("discovery: BRC-100 wallet required for BRC-104/105 request")
 	}
-	hpClient, tap := NewHeldPayClient(baseHTTP)
 	gw := &gatedPaymentWallet{
 		Interface: port.WalletInterface(),
 		port:      port,
@@ -206,41 +336,46 @@ func FetchWithBRC104And105Detailed(
 		approver:  approver,
 		recorder:  recorder,
 	}
-	af := authhttp.New(gw, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
+	af := getPooledAuthFetch(port, baseHTTP)
+	callCtx := context.WithValue(ctx, brc105CallCtxKey{}, gw)
 
+	var preSuppliedPay string
 	hdrCopy := make(map[string]string, len(headers))
 	for k, v := range headers {
 		hdrCopy[k] = v
+		if strings.EqualFold(k, "x-bsv-payment") {
+			preSuppliedPay = v
+		}
 	}
-	resp, err := af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
+	resp, err := af.Fetch(callCtx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
 		Method:  method,
 		Headers: hdrCopy,
 		Body:    body,
 	})
+	meta := gw.meta()
 	if err != nil {
-		return nil, gw.meta(), err
+		return nil, meta, err
 	}
-	why, held := tap.Held()
+	why, held := inspectHeldPayResponse(resp)
 	if !held {
-		return resp, gw.meta(), nil
+		return resp, meta, nil
 	}
-	heldPayHdr := tap.Payment()
+	heldPayHdr := reconstructHeldPaymentHeader(meta, preSuppliedPay)
 	if heldPayHdr == "" {
-		return resp, gw.meta(), nil
+		return resp, meta, nil
 	}
 	// Attempt zero-double-pay resend if the payment mines within ctx deadline.
 	tx, ok := parseHeldPaymentTx(heldPayHdr)
 	if !ok {
-		return resp, gw.meta(), fmt.Errorf("termsroute payment held for confirmation: %s", why)
+		return resp, meta, fmt.Errorf("termsroute payment held for confirmation: %s", why)
 	}
 	_ = resp.Body.Close()
 	if err := waitPortTxMined(ctx, port, tx); err != nil {
-		return nil, gw.meta(), fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
+		return nil, meta, fmt.Errorf("termsroute payment %s held (%s) and not yet mined: %w", tx.TxID().String(), why, err)
 	}
 	heldPayHdr = refreshHeldPaymentBEEF(heldPayHdr, tx)
-	tap.Reset()
 	hdrCopy["x-bsv-payment"] = heldPayHdr
-	resp2, err2 := af.Fetch(ctx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
+	resp2, err2 := af.Fetch(callCtx, targetURL, &authhttp.SimplifiedFetchRequestOptions{
 		Method:  method,
 		Headers: hdrCopy,
 		Body:    body,

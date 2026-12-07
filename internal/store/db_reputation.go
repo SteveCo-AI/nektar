@@ -792,6 +792,7 @@ func scanRep6DRow(s scanner) (Reputation6DRow, error) {
 
 // GetReputation6DForRole fetches the role-scoped 6D reputation vector for (net, subjectPub, ontologyID, subjectRole).
 func (d *DB) GetReputation6DForRole(net, subjectPub, ontologyID, subjectRole string) (Reputation6DRow, error) {
+	d.invokeReputationReadHook()
 	rdb, unlock := d.rdb()
 	defer unlock()
 	ont := strings.ToLower(strings.TrimSpace(ontologyID))
@@ -823,6 +824,7 @@ func (d *DB) GetReputation6D(subjectPub, ontologyID string) (Reputation6DRow, er
 
 // ListReputation6DForRole lists computed role-scoped 6D vectors filtered by net and ontologyID (empty = all).
 func (d *DB) ListReputation6DForRole(net, ontologyID, subjectRole string, limit int) ([]Reputation6DRow, error) {
+	d.invokeReputationReadHook()
 	rdb, unlock := d.rdb()
 	defer unlock()
 	if limit <= 0 || limit > 1000 {

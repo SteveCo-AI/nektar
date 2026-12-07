@@ -14,9 +14,11 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	lru "github.com/hashicorp/golang-lru/v2"
 
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
@@ -373,11 +375,40 @@ func verifyPinningConstraints(man sandbox.SkillManifest, commitHash, wantVer, wa
 	return nil
 }
 
+type cachedSellerCatalogEntry struct {
+	man       sandbox.SkillManifest
+	commit    string
+	expiresAt int64
+}
+
+const sellerCatalogCacheTTLSeconds = 15
+
+var (
+	sellerCatalogCacheOnce sync.Once
+	sellerCatalogCache     *lru.Cache[string, cachedSellerCatalogEntry]
+)
+
 func fetchVerifiedCatalogEntry(
 	ctx context.Context,
 	hc *http.Client,
 	baseURL, skillName, wantVer, wantCommit string,
 ) (sandbox.SkillManifest, string, error) {
+	sellerCatalogCacheOnce.Do(func() {
+		sellerCatalogCache, _ = lru.New[string, cachedSellerCatalogEntry](256)
+	})
+	cacheKey := strings.Join([]string{
+		strings.TrimRight(baseURL, "/"),
+		strings.ToLower(strings.TrimSpace(skillName)),
+		strings.ToLower(strings.TrimSpace(wantVer)),
+		strings.ToLower(strings.TrimSpace(wantCommit)),
+	}, "\x00")
+	nowSec := time.Now().Unix()
+	if sellerCatalogCache != nil {
+		if hit, ok := sellerCatalogCache.Get(cacheKey); ok && nowSec < hit.expiresAt {
+			return hit.man, hit.commit, nil
+		}
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/boxes/catalog", nil)
 	if err != nil {
 		return sandbox.SkillManifest{}, "", err
@@ -430,6 +461,13 @@ func fetchVerifiedCatalogEntry(
 		commit := item.CommitHash
 		if commit == "" {
 			commit = man.CommitHash
+		}
+		if sellerCatalogCache != nil {
+			sellerCatalogCache.Add(cacheKey, cachedSellerCatalogEntry{
+				man:       man,
+				commit:    commit,
+				expiresAt: nowSec + sellerCatalogCacheTTLSeconds,
+			})
 		}
 		return man, commit, nil
 	}
@@ -556,6 +594,7 @@ func (b *Broker) callHostedSkillHTTP402(
 		if payMeta.PaidSats == 0 && payMeta.TxID == "" {
 			b.releaseSkillPaymentReservation(resOpID)
 		}
+		b.invalidateDiscoveredBoxCache(man.Name)
 		return nil, fmt.Errorf("market: BRC-104/105 POST /v1/boxes/invoke: %w", err)
 	}
 	defer paidResp.Body.Close()

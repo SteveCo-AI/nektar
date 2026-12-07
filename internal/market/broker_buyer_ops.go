@@ -209,13 +209,27 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	if len(trackedDoms) == 0 {
 		trackedDoms = []string{"general"}
 	}
+	const wantStickyTTLSeconds = 60
+	const maxStickyWantDomains = 32
+	nowSec := time.Now().Unix()
 	b.mu.Lock()
 	b.offerInbox[wantID] = inbox
 	if b.wantDomains == nil {
 		b.wantDomains = make(map[string]int)
 	}
+	if b.wantDomainStickyUntil == nil {
+		b.wantDomainStickyUntil = make(map[string]int64)
+	}
+	for sd, exp := range b.wantDomainStickyUntil {
+		if exp <= nowSec {
+			delete(b.wantDomainStickyUntil, sd)
+		}
+	}
 	for _, dl := range trackedDoms {
 		b.wantDomains[dl]++
+		if len(b.wantDomainStickyUntil) < maxStickyWantDomains || b.wantDomainStickyUntil[dl] > 0 {
+			b.wantDomainStickyUntil[dl] = nowSec + wantStickyTTLSeconds
+		}
 	}
 	b.mu.Unlock()
 	defer func() {
@@ -231,9 +245,12 @@ func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, c
 	}()
 
 	// Subscribe buyer to the target static shard lane(s) BEFORE publishing WantAd so fast (< 5ms)
-	// Seller OfferAds never slip into an SSE reconnection window.
-	b.ReconnectStreams()
-	b.WaitConnected(ctx, 1, 250*time.Millisecond)
+	// Seller OfferAds never slip into an SSE reconnection window; skip ReconnectStreams/WaitConnected
+	// completely when the active SSE stream already covers the owning lane(s).
+	if !b.allWantLanesCoveredLive(want.Net, trackedDoms) {
+		b.ReconnectStreams()
+		b.WaitConnected(ctx, 1, 250*time.Millisecond)
+	}
 
 	sig, err := bstack.SignArtifactWithSigner(b.engine.signer, want)
 	if err != nil {
@@ -343,8 +360,10 @@ collectLoop:
 				lookupTick.Reset(lookupInterval)
 			}
 		case <-graceCh:
-			for _, o := range b.lookupOffers(ctx, hosts, wantID) {
-				collectOffers(o)
+			if !hasExactDomainOffer || b.sseConnected.Load() == 0 {
+				for _, o := range b.lookupOffers(ctx, hosts, wantID) {
+					collectOffers(o)
+				}
 			}
 			break collectLoop
 		case <-timer.C:

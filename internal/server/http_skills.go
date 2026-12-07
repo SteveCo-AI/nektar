@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
@@ -233,38 +234,64 @@ func extractInvokeInputBytes(raw json.RawMessage) []byte {
 	return []byte(trimmed)
 }
 
-func peekBRC105PaymentTxID(r *http.Request) string {
+type preParsedBRC105CtxKey struct{}
+
+type preParsedBRC105Beef struct {
+	tx      *transaction.Transaction
+	txid    string
+	rawBeef []byte
+}
+
+func peekBRC105PaymentTxID(r *http.Request) (string, *http.Request) {
 	hdr := strings.TrimSpace(r.Header.Get("X-BSV-Payment"))
 	if hdr == "" || len(hdr) > 256<<10 {
-		return ""
+		return "", r
 	}
-	var pay struct {
-		TxID        string `json:"txid"`
-		BEEFHex     string `json:"beefHex"`
-		Transaction string `json:"transaction"`
-	}
+	var pay BRC105PaymentHeader
 	if json.Unmarshal([]byte(hdr), &pay) != nil {
-		return ""
+		return "", r
 	}
 	if pay.Transaction != "" {
 		if rawBeef, err := base64.StdEncoding.DecodeString(strings.TrimSpace(pay.Transaction)); err == nil {
-			if _, _, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && txHash != nil {
-				return strings.ToLower(txHash.String())
+			if _, tx, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && tx != nil && txHash != nil {
+				txid := strings.ToLower(txHash.String())
+				r = r.WithContext(context.WithValue(r.Context(), preParsedBRC105CtxKey{}, &preParsedBRC105Beef{
+					tx:      tx,
+					txid:    txid,
+					rawBeef: rawBeef,
+				}))
+				return txid, r
 			}
 		}
 	}
 	if pay.BEEFHex != "" {
 		if rawBeef, err := hex.DecodeString(strings.TrimSpace(pay.BEEFHex)); err == nil {
-			if _, _, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && txHash != nil {
-				return strings.ToLower(txHash.String())
+			if _, tx, txHash, pErr := guard.ParseBEEF(rawBeef, guard.DefaultBound); pErr == nil && tx != nil && txHash != nil {
+				txid := strings.ToLower(txHash.String())
+				r = r.WithContext(context.WithValue(r.Context(), preParsedBRC105CtxKey{}, &preParsedBRC105Beef{
+					tx:      tx,
+					txid:    txid,
+					rawBeef: rawBeef,
+				}))
+				return txid, r
 			}
 		}
 	}
-	return strings.ToLower(strings.TrimSpace(pay.TxID))
+	return strings.ToLower(strings.TrimSpace(pay.TxID)), r
 }
 
 func (a *App) loadCachedSkillExec(txid string) (*cachedSkillExecEntry, bool) {
-	if txid == "" || a.mem == nil || a.mem.DB() == nil {
+	if txid == "" {
+		return nil, false
+	}
+	if a.skillExecMemCache != nil {
+		if entry, ok := a.skillExecMemCache.Get(txid); ok {
+			if time.Now().Unix()-entry.CachedAt <= skillExecCacheTTLSeconds {
+				return &entry, true
+			}
+		}
+	}
+	if a.mem == nil || a.mem.DB() == nil {
 		return nil, false
 	}
 	raw, ok, err := a.mem.DB().GetKV(skillExecCachePrefix + txid)
@@ -275,8 +302,12 @@ func (a *App) loadCachedSkillExec(txid string) (*cachedSkillExecEntry, bool) {
 	if json.Unmarshal([]byte(raw), &entry) != nil {
 		return nil, false
 	}
-	if time.Now().Unix()-entry.CachedAt > skillExecCacheTTLSeconds {
+	rem := skillExecCacheTTLSeconds - (time.Now().Unix() - entry.CachedAt)
+	if rem <= 0 {
 		return nil, false
+	}
+	if a.skillExecMemCache != nil {
+		a.skillExecMemCache.Set(txid, entry, time.Duration(rem)*time.Second)
 	}
 	return &entry, true
 }
@@ -286,16 +317,52 @@ func (a *App) storeCachedSkillExec(txid, inputHash string, resp HostedSkillInvok
 		return
 	}
 	now := time.Now().Unix()
-	raw, err := json.Marshal(cachedSkillExecEntry{
+	entry := cachedSkillExecEntry{
 		InputSHA256: inputHash,
 		CachedAt:    now,
 		Response:    resp,
-	})
+	}
+	if a.skillExecMemCache != nil {
+		a.skillExecMemCache.Set(txid, entry, time.Duration(skillExecCacheTTLSeconds)*time.Second)
+	}
+	raw, err := json.Marshal(entry)
 	if err != nil {
 		return
 	}
 	_ = a.mem.DB().SetKV(skillExecCachePrefix+txid, string(raw))
-	a.pruneSkillExecCache(now)
+	a.maybeScheduleSkillExecPrune(now)
+}
+
+// maybeScheduleSkillExecPrune throttles SQLite `skill_exec:` pruning to at most once per 256 writes
+// (or 60s) on a single bounded background worker tracked by `a.bgWG`, eliminating the per-call
+// 10,256-row `ListKVPrefixRaw` O(N) scan cliff while draining cleanly on `App.Close()`.
+func (a *App) maybeScheduleSkillExecPrune(now int64) {
+	inserts := a.skillExecInserts.Add(1)
+	lastAt := a.skillExecPruneAt.Load()
+	if inserts%256 != 0 && (lastAt == 0 || now-lastAt < 60) {
+		if lastAt == 0 {
+			a.skillExecPruneAt.CompareAndSwap(0, now)
+		}
+		return
+	}
+	if !a.skillExecPruning.CompareAndSwap(false, true) {
+		return
+	}
+	a.bgMu.Lock()
+	if a.closed {
+		a.bgMu.Unlock()
+		a.skillExecPruning.Store(false)
+		return
+	}
+	a.bgWG.Add(1)
+	a.bgMu.Unlock()
+
+	a.skillExecPruneAt.Store(now)
+	go func() {
+		defer a.bgWG.Done()
+		defer a.skillExecPruning.Store(false)
+		a.pruneSkillExecCache(now)
+	}()
 }
 
 func (a *App) pruneSkillExecCache(now int64) {
@@ -374,7 +441,8 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 	inputHash := hex.EncodeToString(inSum[:])
 
 	// Step 2: Idempotent retry cache check (before ClaimPaymentAtomic rejects a genuine retry).
-	if peekTxID := peekBRC105PaymentTxID(r); peekTxID != "" {
+	var peekTxID string
+	if peekTxID, r = peekBRC105PaymentTxID(r); peekTxID != "" {
 		if cached, ok := a.loadCachedSkillExec(peekTxID); ok {
 			if cached.InputSHA256 == inputHash && cached.Response.Skill == entry.Name && cached.Response.CommitHash == entry.CommitHash {
 				writeJSON(w, http.StatusOK, cached.Response)
@@ -532,7 +600,7 @@ func (a *App) attachHostedBoxPayeeProof(
 
 func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Request, p hostedExecParams) {
 	entry, wasmBytes, inputBytes, inputHash, txid, paidSats := p.entry, p.wasmBytes, p.inputBytes, p.inputHash, p.txid, p.paidSats
-	signPub, _, sErr := a.mem.SkillSignDigest(r.Context(), make([]byte, 32))
+	signPub, sErr := a.mem.SkillSignerPubHex(r.Context())
 	if sErr != nil {
 		a.abortPreparedBRC105Payment(p.prepPay, "receipt_sign_failed")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
@@ -543,11 +611,12 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 	}
 	payVout, payBeefHex, derivSuffix, canSignPayee := preparedPaymentProofMeta(p.prepPay)
 	execRes, err := a.mem.SandboxEngine().Execute(r.Context(), sandbox.ExecuteRequest{
-		CapsuleHash:    entry.CommitHash,
-		CommitHash:     entry.CommitHash,
-		Manifest:       entry.Manifest,
-		WasmBytes:      wasmBytes,
-		Input:          inputBytes,
+		CapsuleHash:       entry.CommitHash,
+		CommitHash:        entry.CommitHash,
+		Manifest:          entry.Manifest,
+		WasmBytes:         wasmBytes,
+		Input:             inputBytes,
+		InputPrevalidated: true,
 		Principal:      policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
 		Network:        a.mem.Chain().Network(),
 		BuyerPubHex:    p.buyerPubHex,

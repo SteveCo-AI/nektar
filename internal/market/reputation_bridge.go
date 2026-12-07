@@ -10,6 +10,8 @@ import (
 	"maps"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/lightwebinc/bcommon/guard"
@@ -549,7 +551,11 @@ func (b *Broker) scheduleReputationRecompute(ontologyID string) {
 	if ont != reputation.GlobalOntologyID {
 		b.dirtyRepOnts[reputation.GlobalOntologyID] = struct{}{}
 	}
+	b.hasDirtyRep.Store(true)
 	b.repMu.Unlock()
+	if b.mem != nil && b.mem.DB() != nil {
+		b.mem.DB().BumpTrustEpoch()
+	}
 
 	b.startMu.Lock()
 	running := b.started
@@ -567,11 +573,12 @@ func (b *Broker) scheduleReputationRecompute(ontologyID string) {
 }
 
 func (b *Broker) flushDirtyReputation() {
-	if b == nil || b.mem == nil || b.mem.DB() == nil {
+	if b == nil || b.mem == nil || b.mem.DB() == nil || !b.hasDirtyRep.Load() {
 		return
 	}
 	b.repMu.Lock()
 	if len(b.dirtyRepOnts) == 0 {
+		b.hasDirtyRep.Store(false)
 		b.repMu.Unlock()
 		return
 	}
@@ -580,6 +587,7 @@ func (b *Broker) flushDirtyReputation() {
 		onts = append(onts, ont)
 	}
 	clear(b.dirtyRepOnts)
+	b.hasDirtyRep.Store(false)
 	b.repMu.Unlock()
 
 	var pinned map[string]bool
@@ -763,9 +771,11 @@ func (e *Engine) LoadPersistedContradictions() []reputation.ContradictionRecord 
 	return e.loadPersistedContradictions()
 }
 
+const attestSyncTTLSeconds = 20
+
 // SyncAttestationsForSubjects queries `ls_nektar` on active Hubs for all attestations targeting the
-// candidate subject pubkeys (bounded 2s budget, deduped), verifies & persists them locally, and
-// synchronously flushes EigenTrust recomputation so fresh/pure-buyer nodes never rank blind.
+// candidate subject pubkeys (bounded 2s budget, deduped, 20s TTL-cached per hostSet|subject),
+// verifies & persists them locally, and schedules debounced EigenTrust recomputation.
 func (b *Broker) SyncAttestationsForSubjects(ctx context.Context, hosts []string, subjectPubs []string) int {
 	if b == nil || b.mem == nil || b.mem.DB() == nil || b.httpClient == nil || len(subjectPubs) == 0 {
 		return 0
@@ -777,23 +787,60 @@ func (b *Broker) SyncAttestationsForSubjects(ctx context.Context, hosts []string
 	if len(hosts) == 0 || len(unique) == 0 {
 		return 0
 	}
+	nowSec := time.Now().Unix()
+	hostSig := strings.Join(hosts, ",")
+	uncached := make([]string, 0, len(unique))
+	for _, sub := range unique {
+		if b.attestSyncCache != nil {
+			if exp, ok := b.attestSyncCache.Get(hostSig + "|" + sub); ok && nowSec < exp {
+				continue
+			}
+		}
+		uncached = append(uncached, sub)
+	}
+	if len(uncached) == 0 {
+		return 0
+	}
+
 	syncCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	nowMs := time.Now().UnixMilli()
 	maxExpMs := nowMs + bstack.MaxLifetime.Milliseconds() + 60_000
 	myNet := b.mem.Chain().Network()
 
-	ingested := 0
-	for _, sub := range unique {
+	var (
+		ingested atomic.Int64
+		wg       sync.WaitGroup
+		sem      = make(chan struct{}, 4)
+	)
+	for _, sub := range uncached {
 		if syncCtx.Err() != nil {
 			break
 		}
-		ingested += b.syncSubjectAttestationsFromHosts(syncCtx, hosts, sub, myNet, nowMs, maxExpMs)
+		wg.Add(1)
+		go func(subject string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-syncCtx.Done():
+				return
+			}
+			n := b.syncSubjectAttestationsFromHosts(syncCtx, hosts, subject, myNet, nowMs, maxExpMs)
+			if syncCtx.Err() == nil && b.attestSyncCache != nil {
+				b.attestSyncCache.Add(hostSig+"|"+subject, nowSec+attestSyncTTLSeconds)
+			}
+			if n > 0 {
+				ingested.Add(int64(n))
+			}
+		}(sub)
 	}
-	if ingested > 0 {
-		b.flushDirtyReputation()
+	wg.Wait()
+	total := int(ingested.Load())
+	if total > 0 {
+		b.scheduleReputationRecompute(reputation.GlobalOntologyID)
 	}
-	return ingested
+	return total
 }
 
 func dedupeAttestSubjectPubs(pubs []string, maxCount int) []string {
@@ -1029,12 +1076,20 @@ func (e *Engine) EmitPostDealAttestationWithSeq(
 		PriceSats:    dr.PriceSats,
 		SettledAt:    dr.SettledAt,
 	}
-	var pinned map[string]bool
-	if e.policy != nil {
-		pinned = e.policy.PreferredSellersMap()
-	}
-	if err := RecordAndRecomputeAttestation(e.mem.DB(), issuerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
-		return "", err
+	if br := e.getBroker(); br != nil {
+		savedOnt, sErr := SaveVerifiedAttestation(e.mem.DB(), &att, binding) //nolint:contextcheck // external non-ctx dependency
+		if sErr != nil {
+			return "", sErr
+		}
+		br.scheduleReputationRecompute(savedOnt)
+	} else {
+		var pinned map[string]bool
+		if e.policy != nil {
+			pinned = e.policy.PreferredSellersMap()
+		}
+		if err := RecordAndRecomputeAttestation(e.mem.DB(), issuerPub, &att, binding, pinned); err != nil { //nolint:contextcheck // external non-ctx dependency
+			return "", err
+		}
 	}
 	tok, err := reputation.EncodeAttestationToken(att)
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/lightwebinc/bcommon/engineask"
 
 	"github.com/kryptokrates/nektar/internal/autonomy"
@@ -67,8 +68,10 @@ type Broker struct {
 	ssePushUnsupported   map[string]bool
 	engineAskCancels     map[string]context.CancelFunc
 	planeHosts           map[string]bool
-	wantDomains          map[string]int
-	pendingSales         map[string]*pendingSale
+	wantDomains           map[string]int
+	wantDomainStickyUntil map[string]int64
+	lastPendingSweepUnix  int64
+	pendingSales          map[string]*pendingSale
 	pendingConfirmations map[string]*pendingConfirmEntry // txid -> over-cap payment waiting for settleDepth
 	offerInbox           map[string]chan bstack.OfferAd
 	bboxReplies          map[string]chan PurchaseResponse
@@ -93,13 +96,17 @@ type Broker struct {
 	lastPublishedFingerFP string
 	lastSellActivityUnix  atomic.Int64
 
-	repMu        sync.Mutex
-	dirtyRepOnts map[string]struct{}
-	repWakeCh    chan struct{}
+	repMu           sync.Mutex
+	hasDirtyRep     atomic.Bool
+	dirtyRepOnts    map[string]struct{}
+	repWakeCh       chan struct{}
+	boxCandCache    *lru.Cache[string, cachedBoxCandidates]
+	attestSyncCache *lru.Cache[string, int64]
 
 	startMu    sync.Mutex
 	skillPayMu sync.Mutex
 	started    bool
+	stopping   bool
 	runCtx     context.Context
 	stopCancel context.CancelFunc
 	wg         sync.WaitGroup
@@ -204,45 +211,53 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 	if err := SyncPolicyFromDB(mem.DB(), engine.Policy()); err != nil {
 		log.Printf("market: initial policy sync from DB: %v", err)
 	}
+	boxCache, _ := lru.New[string, cachedBoxCandidates](256)
+	attCache, _ := lru.New[string, int64](1024)
 	b := &Broker{
-		mem:                  mem,
-		engine:               engine,
-		disc:                 disc,
-		cfg:                  cfg,
-		httpClient:           hc,
-		sseClient:            sseHC,
-		quoteSem:             make(chan struct{}, maxConcurrentQuotes),
-		bgSem:                make(chan struct{}, 256),
-		bboxWorkCh:           make(chan bboxWorkItem, 256),
-		workflows:            cfg.WorkflowClient,
-		matcher:              cfg.Matcher,
-		watchdog:             cfg.Watchdog,
-		engineAskCancels:     make(map[string]context.CancelFunc),
-		planeHosts:           make(map[string]bool),
-		wantDomains:          make(map[string]int),
-		pendingSales:         make(map[string]*pendingSale),
-		pendingConfirmations: make(map[string]*pendingConfirmEntry),
-		offerInbox:           make(map[string]chan bstack.OfferAd),
-		bboxReplies:          make(map[string]chan PurchaseResponse),
-		bboxBoxReplies:       make(map[string]chan bstack.BboxBoxResultSpec),
-		bboxBoxExpected:      make(map[string]string),
-		bboxExpected:         make(map[string]string),
-		bboxWantByOffer:      make(map[string]string),
-		bboxExpectedAt:       make(map[string]int64),
-		activeLoops:          make(map[string]context.CancelFunc),
-		feedSubs:             make(map[string]*planeFeedSub),
-		seenWants:            newSeenRing(4096),
-		seenBboxNonces:       make(map[string]int64),
-		seenLookupOutpoints:  newSeenRing(maxSeenLookupOutpoints),
-		inFlightBboxTxs:      make(map[string]bool),
-		hubCursors:           make(map[string]int64),
-		dirtyCursors:         make(map[string]int64),
-		dirtyRepOnts:         make(map[string]struct{}),
-		repWakeCh:            make(chan struct{}, 1),
-		sseConnCh:            make(chan struct{}, 1),
-		lookupWakeCh:         make(chan struct{}, 1),
-		bboxWakeCh:           make(chan struct{}, 1),
-		tel:                  telemetry.NewCollector(netName),
+		mem:                   mem,
+		engine:                engine,
+		disc:                  disc,
+		cfg:                   cfg,
+		httpClient:            hc,
+		sseClient:             sseHC,
+		quoteSem:              make(chan struct{}, maxConcurrentQuotes),
+		bgSem:                 make(chan struct{}, 256),
+		bboxWorkCh:            make(chan bboxWorkItem, 256),
+		workflows:             cfg.WorkflowClient,
+		matcher:               cfg.Matcher,
+		watchdog:              cfg.Watchdog,
+		engineAskCancels:      make(map[string]context.CancelFunc),
+		planeHosts:            make(map[string]bool),
+		wantDomains:           make(map[string]int),
+		wantDomainStickyUntil: make(map[string]int64),
+		pendingSales:          make(map[string]*pendingSale),
+		pendingConfirmations:  make(map[string]*pendingConfirmEntry),
+		offerInbox:            make(map[string]chan bstack.OfferAd),
+		bboxReplies:           make(map[string]chan PurchaseResponse),
+		bboxBoxReplies:        make(map[string]chan bstack.BboxBoxResultSpec),
+		bboxBoxExpected:       make(map[string]string),
+		bboxExpected:          make(map[string]string),
+		bboxWantByOffer:       make(map[string]string),
+		bboxExpectedAt:        make(map[string]int64),
+		activeLoops:           make(map[string]context.CancelFunc),
+		feedSubs:              make(map[string]*planeFeedSub),
+		seenWants:             newSeenRing(4096),
+		seenBboxNonces:        make(map[string]int64),
+		seenLookupOutpoints:   newSeenRing(maxSeenLookupOutpoints),
+		inFlightBboxTxs:       make(map[string]bool),
+		hubCursors:            make(map[string]int64),
+		dirtyCursors:          make(map[string]int64),
+		dirtyRepOnts:          make(map[string]struct{}),
+		repWakeCh:             make(chan struct{}, 1),
+		boxCandCache:          boxCache,
+		attestSyncCache:       attCache,
+		sseConnCh:             make(chan struct{}, 1),
+		lookupWakeCh:          make(chan struct{}, 1),
+		bboxWakeCh:            make(chan struct{}, 1),
+		tel:                   telemetry.NewCollector(netName),
+	}
+	if mem != nil && mem.DB() != nil {
+		mem.DB().SetReputationReadHook(b.flushDirtyReputation)
 	}
 	if engine != nil {
 		engine.SetBroker(b)
@@ -478,6 +493,7 @@ func (b *Broker) Start(ctx context.Context) {
 		b.startMu.Unlock()
 		return
 	}
+	b.stopping = false
 	b.started = true
 	runCtx, cancel := context.WithCancel(ctx)
 	b.runCtx = runCtx
@@ -694,6 +710,7 @@ func (b *Broker) crawlActiveHostsOnce(runCtx context.Context, label string) {
 func (b *Broker) Stop() {
 	b.startMu.Lock()
 	cancel := b.stopCancel
+	b.stopping = true
 	b.started = false
 	b.runCtx = nil
 	b.stopCancel = nil
@@ -738,25 +755,40 @@ func (b *Broker) Stop() {
 	drainCancel()
 	b.flushDirtyCursors()
 	b.flushDirtyReputation()
+	if b.mem != nil && b.mem.DB() != nil {
+		b.mem.DB().SetReputationReadHook(nil)
+	}
 }
 
-func (b *Broker) backgroundCtx() context.Context {
-	b.startMu.Lock()
-	ctx := b.runCtx
-	b.startMu.Unlock()
-	if ctx != nil {
-		return ctx
+func (b *Broker) isStarted() bool {
+	if b == nil {
+		return false
 	}
-	return context.Background()
+	b.startMu.Lock()
+	s := b.started
+	b.startMu.Unlock()
+	return s
 }
 
 func (b *Broker) spawnTracked(timeout time.Duration, fn func(context.Context)) {
 	if b == nil || fn == nil {
 		return
 	}
-	base := b.backgroundCtx()
+	b.startMu.Lock()
+	if b.stopping {
+		b.startMu.Unlock()
+		return
+	}
+	base := b.runCtx
+	if base == nil {
+		base = context.Background()
+	}
+	b.wg.Add(1)
+	b.startMu.Unlock()
+
 	sem := b.bgSem
-	b.wg.Go(func() {
+	go func() {
+		defer b.wg.Done()
 		if sem != nil {
 			select {
 			case sem <- struct{}{}:
@@ -768,7 +800,7 @@ func (b *Broker) spawnTracked(timeout time.Duration, fn func(context.Context)) {
 		ctx, cancel := context.WithTimeout(base, timeout)
 		defer cancel()
 		fn(ctx)
-	})
+	}()
 }
 
 func lanesForDomains(net string, domains []string) []string {

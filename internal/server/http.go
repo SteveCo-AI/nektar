@@ -103,8 +103,12 @@ type App struct {
 	feedSubCount int
 	feedNonces   nmu.FeedNonceCache
 
-	rcpVerdictCache *ttlCache[string, cachedReceiptVerdict]
-	stateCache      *ttlCache[stateCacheKey, map[string]any]
+	rcpVerdictCache   *ttlCache[string, cachedReceiptVerdict]
+	skillExecMemCache *ttlCache[string, cachedSkillExecEntry]
+	skillExecInserts  atomic.Uint64
+	skillExecPruning  atomic.Bool
+	skillExecPruneAt  atomic.Int64
+	stateCache        *ttlCache[stateCacheKey, map[string]any]
 
 	metricsSF    singleflight.Group
 	metricsCache *ttlCache[string, []byte]
@@ -305,8 +309,9 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		}(),
 		evSubs:          make(map[chan []byte]struct{}),
 		feedSubs:        make(map[string]map[chan shardFeedFrame]struct{}),
-		rcpVerdictCache: newTTLCache[string, cachedReceiptVerdict](512),
-		stateCache:      newTTLCache[stateCacheKey, map[string]any](8),
+		rcpVerdictCache:   newTTLCache[string, cachedReceiptVerdict](512),
+		skillExecMemCache: newTTLCache[string, cachedSkillExecEntry](4096),
+		stateCache:        newTTLCache[stateCacheKey, map[string]any](8),
 		metricsCache:    newTTLCache[string, []byte](4),
 		tickerCache:     newTTLCache[string, CommodityTickerResponse](256),
 		pairCodes:       make(map[string]pairTicket),

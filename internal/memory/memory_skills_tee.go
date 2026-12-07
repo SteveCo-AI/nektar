@@ -752,6 +752,19 @@ func (s *Service) LoadPublishedSkillForHostedInvoke(ctx context.Context, name, v
 	return entry, plainWasm, nil
 }
 
+// SkillSignerPubHex returns the compressed hex public key used to sign hosted Box receipts
+// without performing a dummy ECDSA signature on the hot path.
+func (s *Service) SkillSignerPubHex(ctx context.Context) (string, error) {
+	if s == nil || s.port == nil {
+		return "", errors.New("memory: chain port unavailable for skill signing")
+	}
+	pub := s.commitAuthorPubHex(ctx)
+	if pub == "" {
+		return "", errors.New("memory: empty skill signer public key")
+	}
+	return pub, nil
+}
+
 // SkillSignDigest signs a digest using the node's manifest/receipt signing key (matching commitAuthorPubHex).
 func (s *Service) SkillSignDigest(ctx context.Context, digest []byte) (string, []byte, error) {
 	if s == nil || s.port == nil {

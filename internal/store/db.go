@@ -121,8 +121,32 @@ type DB struct {
 	policyEpoch atomic.Uint64
 	trustEpoch  atomic.Uint64
 	busyErrors  atomic.Uint64
+	repReadHook atomic.Pointer[func()]
 	trustCache  *lru.Cache[string, cachedTrustItem]
 	closed      atomic.Bool
+}
+
+// SetReputationReadHook registers (or clears when fn == nil) a lazy pre-read flush callback
+// invoked before reading computed `reputation_6d` rows so debounced EigenTrust batching remains
+// 100% linearizable to direct DB readers.
+func (d *DB) SetReputationReadHook(fn func()) {
+	if d == nil {
+		return
+	}
+	if fn == nil {
+		d.repReadHook.Store(nil)
+		return
+	}
+	d.repReadHook.Store(&fn)
+}
+
+func (d *DB) invokeReputationReadHook() {
+	if d == nil {
+		return
+	}
+	if fnPtr := d.repReadHook.Load(); fnPtr != nil && *fnPtr != nil {
+		(*fnPtr)()
+	}
 }
 
 // BusyErrorCount returns the number of SQLITE_BUSY / lock-timeout errors that escaped busy_timeout.

@@ -479,7 +479,15 @@ func (e *Engine) buildAndVerifyBuyerReceipt(
 		if bvr := VerifyDealReceiptForNetwork(dr, activeMarketNet(e.mem.Chain()), true); !bvr.OK || !bvr.Bilateral {
 			return nil, nil, "bilateral deal receipt verification failed: " + bvr.Error
 		}
-		e.DeliverBuyerCountersig(rctx, dr, in.Chosen.SellerURL)
+		if br := e.getBroker(); br != nil && br.isStarted() {
+			drCopy := dr
+			sellerEP := in.Chosen.SellerURL
+			br.spawnTracked(10*time.Second, func(cCtx context.Context) { //nolint:contextcheck // bounded post-settle background delivery drained on Stop()
+				e.DeliverBuyerCountersig(cCtx, drCopy, sellerEP)
+			})
+		} else {
+			e.DeliverBuyerCountersig(rctx, dr, in.Chosen.SellerURL)
+		}
 	}
 	dealReceiptJSON, _ := json.Marshal(dr)
 	if _, _, err := CommitDealAudit(rctx, e.mem, dr, false); err != nil {

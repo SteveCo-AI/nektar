@@ -79,7 +79,15 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		"pub":       shortStr(a.mem.Chain().IdentityPubHex(), 20),
 		"uptimeSec": int64(time.Since(a.startedAt).Seconds()),
 		"hub":       a.buildDashboardHubState(cutoff24h), //nolint:contextcheck // hub.Store has no context parameter
-		"loop":      buildDashboardLoop(totalRecs, len(rcps), bal, polSec.hasActivePolicy, len(netSec.activeHostURLs)),
+		"loop": buildDashboardLoop(dashboardLoopInput{
+			marketEnabled:   a.MarketEnabled(),
+			totalRecs:       totalRecs,
+			anchoredRecs:    anchoredRecs,
+			rcpCount:        len(rcps),
+			bal:             bal,
+			hasActivePolicy: polSec.hasActivePolicy,
+			activeHostCount: len(netSec.activeHostURLs),
+		}),
 		"treasury":  treasury,
 		"receipts": map[string]any{
 			"count":     len(rcps),
@@ -99,7 +107,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		},
 		"zk":          a.mem.ZKEngine().Status(),
 		"repos":       repos,
-		"feed":        a.buildDashboardFeedForCaller(isOp), //nolint:contextcheck // store.DB has no context parameter
+		"feed":        a.buildDashboardFeedForCaller(ctx, isOp, repos),
 		"ai":          a.buildDashboardAIStatus(),
 		"economics":  econSec.economics,
 		"reputation": econSec.reputation,
@@ -200,20 +208,41 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 	}, bal
 }
 
-func buildDashboardLoop(totalRecs, rcpCount int, bal uint64, hasActivePolicy bool, activeHostCount int) map[string]any {
-	steps := []map[string]any{
-		{"name": "memory seeded", "done": totalRecs > 0},
-		{"name": "receipt issued", "done": rcpCount > 0},
-		{"name": "wallet funded", "done": bal > 0},
-		{"name": "policy approved", "done": hasActivePolicy},
-		{"name": "network joined", "done": activeHostCount > 0},
+type dashboardLoopInput struct {
+	marketEnabled   bool
+	totalRecs       int
+	anchoredRecs    int
+	rcpCount        int
+	bal             uint64
+	hasActivePolicy bool
+	activeHostCount int
+}
+
+func buildDashboardLoop(in dashboardLoopInput) map[string]any {
+	var steps []map[string]any
+	nextStep := "verify"
+	if !in.marketEnabled {
+		steps = []map[string]any{
+			{"name": "remember", "done": in.totalRecs > 0},
+			{"name": "anchor", "done": in.anchoredRecs > 0},
+			{"name": "prove", "done": in.rcpCount > 0},
+			{"name": "verify", "done": in.rcpCount > 0 && in.anchoredRecs > 0},
+		}
+	} else {
+		nextStep = "trade & earn"
+		steps = []map[string]any{
+			{"name": "memory seeded", "done": in.totalRecs > 0},
+			{"name": "receipt issued", "done": in.rcpCount > 0},
+			{"name": "wallet funded", "done": in.bal > 0},
+			{"name": "policy approved", "done": in.hasActivePolicy},
+			{"name": "network joined", "done": in.activeHostCount > 0},
+		}
 	}
 	doneCount := 0
-	nextStep := "trade & earn"
 	for _, st := range steps {
 		if st["done"].(bool) {
 			doneCount++
-		} else if nextStep == "trade & earn" {
+		} else if nextStep == "verify" || nextStep == "trade & earn" {
 			nextStep = st["name"].(string)
 		}
 	}
@@ -282,15 +311,23 @@ func (a *App) buildDashboardAutonomy() map[string]any {
 	return out
 }
 
-// buildDashboardFeed builds the recent memory stream for the live Home timeline with automatic SPV settlement state,
-// redacting higher-clearance (`Level > 0`), non-public, or private `repo-*`/`code-*` plaintext for non-operator callers.
-func (a *App) buildDashboardFeedForCaller(isOperator bool) []map[string]any {
+// buildDashboardFeedForCaller builds the recent memory audit trail with automatic SPV settlement state,
+// opening local CLKA previews for the authenticated local operator while failing closed for non-operator callers.
+func (a *App) buildDashboardFeedForCaller(ctx context.Context, isOperator bool, repos []memory.RepoSummary) []map[string]any {
 	unsettledList, uErr := a.mem.DB().ListUnsettledAnchors()
 	unsettledKeys := make(map[string]bool, len(unsettledList))
 	for _, ua := range unsettledList {
 		unsettledKeys[fmt.Sprintf("%s#%d", ua.Shard, ua.N)] = true
 	}
-	recentFrags, _ := a.mem.DB().ListRecentFragments(30)
+	anchorHeight := make(map[string]int64, len(repos)*2)
+	for _, r := range repos {
+		for _, anc := range r.Anchors {
+			if anc.BlockHeight > 0 {
+				anchorHeight[fmt.Sprintf("%s#%d", r.Repo, anc.N)] = anc.BlockHeight
+			}
+		}
+	}
+	recentFrags, _ := a.mem.DB().ListRecentFragments(60)
 	feedRows := make(
 		[]map[string]any,
 		0,
@@ -304,33 +341,43 @@ func (a *App) buildDashboardFeedForCaller(isOperator bool) []map[string]any {
 		case f.BorgGroup != "":
 			txt = fmt.Sprintf("[encrypted · borg:%s · epoch %d]", f.BorgGroup, f.BorgEpoch)
 		case f.LatticeEpoch > 0:
-			txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
+			if isOperator {
+				if plain, ok := a.mem.OpenLocalFragmentPreview(ctx, f); ok && strings.TrimSpace(plain) != "" {
+					txt = shortStr(plain, 500)
+				} else {
+					txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
+				}
+			} else {
+				txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
+			}
 		case restricted:
 			txt = fmt.Sprintf("[redacted · operator clearance required · L%d]", f.Level)
 		default:
 			txt = shortStr(string(f.Data), 500)
 		}
+		batchKey := fmt.Sprintf("%s#%d", f.Shard, f.BatchN)
 		// Fail closed if unsettled anchor lookup errored or fragment has no recorded anchor txid.
-		settled := uErr == nil && f.BatchN >= 0 && f.AnchorTxID != "" && !unsettledKeys[fmt.Sprintf("%s#%d", f.Shard, f.BatchN)]
+		settled := uErr == nil && f.BatchN >= 0 && f.AnchorTxID != "" && !unsettledKeys[batchKey]
 		feedRows = append(feedRows, map[string]any{
-			"shard":      f.Shard,
-			"seq":        f.Seq,
-			"hdp":        f.HDP,
-			"text":       txt,
-			"encrypted":  encrypted,
-			"borgGroup":  f.BorgGroup,
-			"level":      f.Level,
-			"class":      f.Class,
-			"batchN":     f.BatchN,
-			"anchorTxid": f.AnchorTxID,
-			"settled":    settled,
-			"tainted":    f.Tainted,
-			"createdAt":  f.CreatedAt,
-			"path":       f.Path,
-			"mediaType":  f.MediaType,
-			"chirpUrl":   f.ChirpURL,
-			"mpeRoot":    f.MPERoot,
-			"commitHash": f.CommitHash,
+			"shard":       f.Shard,
+			"seq":         f.Seq,
+			"hdp":         f.HDP,
+			"text":        txt,
+			"encrypted":   encrypted,
+			"borgGroup":   f.BorgGroup,
+			"level":       f.Level,
+			"class":       f.Class,
+			"batchN":      f.BatchN,
+			"anchorTxid":  f.AnchorTxID,
+			"blockHeight": anchorHeight[batchKey],
+			"settled":     settled,
+			"tainted":     f.Tainted,
+			"createdAt":   f.CreatedAt,
+			"path":        f.Path,
+			"mediaType":   f.MediaType,
+			"chirpUrl":    f.ChirpURL,
+			"mpeRoot":     f.MPERoot,
+			"commitHash":  f.CommitHash,
 		})
 	}
 	return feedRows

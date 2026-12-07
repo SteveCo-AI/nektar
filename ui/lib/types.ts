@@ -9,6 +9,7 @@ export type FeedFragment = {
   class?: string
   batchN: number
   anchorTxid?: string
+  blockHeight?: number
   settled?: boolean
   tainted?: boolean
   createdAt: number
@@ -862,7 +863,7 @@ export type VerifyReceiptPayload = {
 
 export type NavTab = 'memories' | 'apps' | 'market' | 'wallet' | 'settings'
 
-export type MemoryDrawerTab = 'files' | 'history' | 'anchors' | 'receipts'
+export type MemoryDrawerTab = 'lineage' | 'files'
 
 export type DrawerTarget =
   | { kind: 'repo'; repo: string; path?: string | null; tab?: MemoryDrawerTab; seq?: number }

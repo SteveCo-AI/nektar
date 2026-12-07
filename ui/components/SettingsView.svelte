@@ -186,7 +186,7 @@
   }
 
   onMount(() => {
-    void loadHubs()
+    if (s.marketEnabled) void loadHubs()
     void loadEmbedStatus(true)
   })
 
@@ -311,8 +311,10 @@
         <dd>{s.treasury.walletMode === 'client' ? 'BSV Desktop (:3321)' : 'Embedded local SQLite wallet'}</dd>
         <dt>Identity</dt>
         <dd class="mono">{shortHash(s.pub, 14, 10)}</dd>
-        <dt>Connected Hubs</dt>
-        <dd class="num">{s.net.hosts?.length ?? 0} active <button type="button" class="inline-link" onclick={() => (sub = 'hubs')}>Manage →</button></dd>
+        {#if s.marketEnabled}
+          <dt>Connected Hubs</dt>
+          <dd class="num">{s.net.hosts?.length ?? 0} active <button type="button" class="inline-link" onclick={() => (sub = 'hubs')}>Manage →</button></dd>
+        {/if}
         {#if s.hub?.overlayOrigin}
           <dt>Embedded Hub</dt>
           <dd class="mono">{s.hub.overlayOrigin}</dd>
@@ -557,7 +559,11 @@
       <button type="button" class="acc-head" onclick={() => (showDevDiag = !showDevDiag)}>
         <div>
           <h2>Developer Diagnostics</h2>
-          <p class="mut sm-txt">Live Prometheus OpenMetrics (<code class="mono">/v1/metrics</code>), remote Hub scrape tokens, and raw node state JSON.</p>
+          <p class="mut sm-txt">
+            {s.marketEnabled
+              ? 'Live Prometheus OpenMetrics (/v1/metrics), remote Hub scrape tokens, and raw node state JSON.'
+              : 'Live Prometheus OpenMetrics (/v1/metrics) and raw node state JSON.'}
+          </p>
         </div>
         <span class="mut sm-txt">{showDevDiag ? 'Hide ▾' : 'Expand ▸'}</span>
       </button>

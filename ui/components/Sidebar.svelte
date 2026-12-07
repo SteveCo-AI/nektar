@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { NavTab } from '../lib/types'
   import { fmtCompactSats } from '../lib/format'
-  import { switchNetworkProfile } from '../lib/api'
 
   interface Props {
     tab: NavTab
@@ -16,6 +15,7 @@
     pendingApprovals: number
     connectedHubs: number
     onSelect: (t: NavTab) => void
+    onOpenSettings: () => void
     onOpenPalette: () => void
   }
 
@@ -32,6 +32,7 @@
     pendingApprovals,
     connectedHubs,
     onSelect,
+    onOpenSettings,
     onOpenPalette
   }: Props = $props()
 
@@ -39,40 +40,7 @@
   const netPort = $derived(isMain ? 18420 : network === 'testnet' ? 18430 : 18440)
   const netLabel = $derived(isMain ? 'MAINNET' : network === 'testnet' ? 'TESTNET' : network.toUpperCase())
   const netShort = $derived(isMain ? 'M' : network === 'testnet' ? 'T' : 'R')
-  let switchOpen = $state(false)
-  let confirmMain = $state(false)
-  let switchBusy = $state(false)
-  let switchMsg = $state('')
-
-  function onKey(e: KeyboardEvent) {
-    if (e.key === 'Escape' && switchOpen) switchOpen = false
-  }
-
-  async function doSwitchNetwork(target: 'main' | 'test') {
-    if (target === 'main' && !confirmMain) {
-      switchMsg = 'Check I_UNDERSTAND first'
-      return
-    }
-    switchBusy = true
-    switchMsg = ''
-    const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
-    switchBusy = false
-    if (!res || !res.ok) {
-      switchMsg = res?.data?.error ?? 'Switch cancelled'
-      return
-    }
-    if (res.data.daemonLive && res.data.url) {
-      window.location.href = res.data.url
-      return
-    }
-    const startErr = (res.data as { startError?: string }).startError
-    switchMsg = startErr
-      ? `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}), but daemon failed to start: ${startErr}`
-      : `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}). Start with: nektar up --network ${res.data.network}${res.data.network === 'main' ? ' --confirm I_UNDERSTAND' : ''}`
-  }
 </script>
-
-<svelte:window onkeydown={onKey} />
 
 <aside class="rail">
   <div class="top">
@@ -97,38 +65,14 @@
         class:emerald={isMain}
         class:amber={!isMain}
         class:off={!live}
-        onclick={() => (switchOpen = !switchOpen)}
-        title={live ? `${netLabel} :${netPort} — click to switch network` : 'Reconnecting'}
+        onclick={onOpenSettings}
+        title={live ? `${netLabel} :${netPort} · open network settings` : 'Reconnecting · open network settings'}
       >
         <span class="dot"></span>
         <span class="net-txt">{netLabel} :{netPort}</span>
         <span class="net-short" aria-hidden="true">{netShort}</span>
       </button>
     </div>
-
-    {#if switchOpen}
-      <div class="net-popover">
-        <div class="np-head">
-          <div class="np-title">Network Switchboard</div>
-          <button type="button" class="np-close" onclick={() => (switchOpen = false)} aria-label="Close network switchboard">✕</button>
-        </div>
-        <div class="np-sub">Isolated DB, keys, TOFU pins &amp; dual-ports (:18420 / :18430)</div>
-        {#if isMain}
-          <button type="button" class="np-btn amber" disabled={switchBusy} onclick={() => doSwitchNetwork('test')}>
-            Switch to Testnet (:18430)
-          </button>
-        {:else}
-          <label class="np-chk">
-            <input type="checkbox" bind:checked={confirmMain} />
-            <span>I_UNDERSTAND (real BSV)</span>
-          </label>
-          <button type="button" class="np-btn emerald" disabled={switchBusy} onclick={() => doSwitchNetwork('main')}>
-            Switch to Mainnet (:18420)
-          </button>
-        {/if}
-        {#if switchMsg}<div class="np-msg">{switchMsg}</div>{/if}
-      </div>
-    {/if}
 
     <button type="button" class="search-btn" onclick={onOpenPalette}>
       <svg viewBox="0 0 24 24" class="ico-sm" aria-hidden="true">
@@ -149,12 +93,12 @@
         {#if memoryCount > 0}<span class="cnt num">{memoryCount}</span>{/if}
       </button>
 
-      <button type="button" class="ni" class:active={tab === 'apps'} onclick={() => onSelect('apps')} title="AI apps">
+      <button type="button" class="ni" class:active={tab === 'apps'} onclick={() => onSelect('apps')} title="Connect">
         <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
           <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
           <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8" />
         </svg>
-        <span class="lbl">AI apps</span>
+        <span class="lbl">Connect</span>
         {#if dockedCount > 0}
           <span class="cnt ok num">{dockedCount}</span>
         {:else if detectedUndocked > 0}
@@ -195,10 +139,6 @@
         <span class="cnt num" title="{connectedHubs} hubs connected">{connectedHubs}</span>
       {/if}
     </button>
-    <div class="foot-status">
-      <span class="dot" class:off={!live}></span>
-      <span class="lbl">{live ? 'Live stream active' : 'Reconnecting…'}</span>
-    </div>
   </div>
 </aside>
 
@@ -266,6 +206,7 @@
     border: 1px solid var(--line);
     background: var(--surf);
     color: var(--mut);
+    transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
   }
   .net-short {
     display: none;
@@ -286,67 +227,6 @@
   .live-chip.emerald .dot {
     background: #10b981;
   }
-  .net-popover {
-    background: var(--bg);
-    border: 1px solid var(--line2);
-    border-radius: 9px;
-    padding: 0.6rem 0.65rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-    z-index: 50;
-  }
-  .np-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.4rem;
-  }
-  .np-title {
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--ink);
-  }
-  .np-close {
-    background: transparent;
-    border: 0;
-    color: var(--mut);
-    font-size: 12px;
-    cursor: pointer;
-    padding: 0 0.2rem;
-  }
-  .np-sub {
-    font-size: 11px;
-    color: var(--mut);
-  }
-  .np-chk {
-    display: flex;
-    align-items: center;
-    gap: 0.35rem;
-    font-size: 11px;
-    font-family: 'JetBrains Mono', ui-monospace, monospace;
-    color: var(--ink);
-  }
-  .np-btn {
-    border-radius: 6px;
-    padding: 0.35rem 0.55rem;
-    font-size: 11.5px;
-    font-weight: 700;
-    cursor: pointer;
-    border: 1px solid transparent;
-  }
-  .np-btn.amber {
-    background: #f7991b;
-    color: #120e0c;
-  }
-  .np-btn.emerald {
-    background: #10b981;
-    color: #052218;
-  }
-  .np-msg {
-    font-size: 11px;
-    color: #f7991b;
-  }
   .dot {
     width: 6.5px;
     height: 6.5px;
@@ -354,8 +234,7 @@
     background: var(--ok);
     flex-shrink: 0;
   }
-  .live-chip.off .dot,
-  .dot.off {
+  .live-chip.off .dot {
     background: var(--bad);
   }
   .search-btn {
@@ -454,14 +333,6 @@
   .foot-btn {
     width: 100%;
   }
-  .foot-status {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.2rem 0.65rem;
-    font-size: 12px;
-    color: var(--mut2);
-  }
 
   @media (max-width: 960px) and (min-width: 721px) {
     .rail {
@@ -473,8 +344,7 @@
     .bname,
     .net-txt,
     .search-btn kbd,
-    .cnt,
-    .foot-status {
+    .cnt {
       display: none;
     }
     .brand-wrap {
@@ -487,13 +357,6 @@
     }
     .net-short {
       display: inline;
-    }
-    .net-popover {
-      position: fixed;
-      left: 70px;
-      top: 14px;
-      width: 230px;
-      box-shadow: 0 12px 32px rgb(0 0 0 / 60%);
     }
     .ni,
     .search-btn {
@@ -533,7 +396,6 @@
       min-width: 0;
     }
     .brand-wrap,
-    .net-popover,
     .search-btn,
     .foot,
     .cnt {

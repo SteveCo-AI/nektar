@@ -4,6 +4,7 @@
   import { operatorFetch } from '../lib/api'
 
   interface Props {
+    marketEnabled?: boolean
     onDockChanged: () => void
     onToast: (msg: string, isErr?: boolean) => void
   }
@@ -20,7 +21,7 @@
     samplePrompt: string
   }
 
-  let { onDockChanged, onToast }: Props = $props()
+  let { marketEnabled = false, onDockChanged, onToast }: Props = $props()
 
   let info = $state<DetectResp | null>(null)
   let loading = $state(false)
@@ -32,13 +33,27 @@
   let showOther = $state(false)
   let showManual = $state(false)
 
-  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420'
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18430'
 
   const proxySnippet = $derived(
     `export OPENAI_BASE_URL="${info?.openaiProxy ?? `${origin}/v1/proxy/openai/v1`}"\nexport ANTHROPIC_BASE_URL="${info?.anthropicProxy ?? `${origin}/v1/proxy/anthropic`}"`
   )
   const mcpUrl = $derived(info?.mcpUrl ?? `${origin}/mcp`)
-  const mcpJson = $derived(
+  const mcpHttpJson = $derived(
+    JSON.stringify(
+      {
+        mcpServers: {
+          nektar: {
+            type: 'http',
+            url: mcpUrl
+          }
+        }
+      },
+      null,
+      2
+    )
+  )
+  const mcpStdioJson = $derived(
     JSON.stringify(
       {
         mcpServers: {
@@ -142,7 +157,7 @@
 <div class="page">
   <header class="head">
     <div>
-      <h1>AI Apps</h1>
+      <h1>Connect</h1>
       <p class="sub">Wire Claude, Cursor, Codex, Hermes, VS Code, or any SDK agent into this node's shared Memories. Reversible anytime.</p>
     </div>
     <div class="head-acts">
@@ -156,6 +171,17 @@
       {/if}
     </div>
   </header>
+
+  <div class="profile-strip">
+    <span class="mut">Active MCP profile:</span>
+    {#if marketEnabled}
+      <strong class="amber">"agent" (10 tools)</strong>
+      <span class="mut">remember, recall, groundedAnswer, verify, memory + ontology, market, box, network, node</span>
+    {:else}
+      <strong class="ok">"memory" (5 tools)</strong>
+      <span class="mut">remember, recall, groundedAnswer, verify, memory · zero market noise</span>
+    {/if}
+  </div>
 
   {#if msg}
     <div class="notice" class:err={isErr}>{msg}</div>
@@ -279,16 +305,26 @@
         </div>
 
         <div class="sub-sec">
-          <h3>Streamable HTTP MCP, Stdio JSON &amp; A2A</h3>
+          <h3>Streamable HTTP MCP (recommended)</h3>
+          <div class="code-box">
+            <pre class="mono">{mcpHttpJson}</pre>
+            <button type="button" class="btn-pri sm" onclick={() => void copy('mcphttp', mcpHttpJson)}>
+              {copied === 'mcphttp' ? 'Copied ✓' : 'Copy JSON'}
+            </button>
+          </div>
           <div class="code-box">
             <pre class="mono">{mcpUrl}</pre>
             <button type="button" class="btn-sec sm" onclick={() => void copy('mcp', mcpUrl)}>
               {copied === 'mcp' ? 'Copied ✓' : 'Copy URL'}
             </button>
           </div>
+        </div>
+
+        <div class="sub-sec">
+          <h3>Stdio fallback &amp; A2A</h3>
           <div class="code-box">
-            <pre class="mono">{mcpJson}</pre>
-            <button type="button" class="btn-sec sm" onclick={() => void copy('mcpjson', mcpJson)}>
+            <pre class="mono">{mcpStdioJson}</pre>
+            <button type="button" class="btn-sec sm" onclick={() => void copy('mcpjson', mcpStdioJson)}>
               {copied === 'mcpjson' ? 'Copied ✓' : 'Copy JSON'}
             </button>
           </div>
@@ -342,6 +378,17 @@
     display: flex;
     gap: 0.5rem;
     flex-wrap: wrap;
+  }
+  .profile-strip {
+    display: flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    padding: 0.62rem 0.9rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    font-size: var(--text-sm);
   }
   .panel {
     background: var(--surf);

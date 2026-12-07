@@ -91,9 +91,9 @@ export function buildAppCommands(ctx: {
   const { s } = ctx
   const marketOn = Boolean(s?.marketEnabled)
   const items: AppCommandItem[] = [
-    { id: 'memories', label: 'Memories · Ask, save & import', hint: 'Workspace', run: () => ctx.openMemoriesTab('memories') },
-    { id: 'receipts', label: 'All Receipts · Audit & verify', hint: 'Workspace', run: () => ctx.openMemoriesTab('receipts') },
-    { id: 'apps', label: 'AI Apps (Dock, Proxy, MCP)', hint: 'Connect Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
+    { id: 'memories', label: 'Memories · Audit trail & remember', hint: 'Workspace', run: () => ctx.openMemoriesTab('memories') },
+    { id: 'receipts', label: 'Receipts · Grounded answers & verify', hint: 'Workspace', run: () => ctx.openMemoriesTab('receipts') },
+    { id: 'apps', label: 'Connect · AI apps, MCP & proxy', hint: 'Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
     ...(marketOn
       ? [
           { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
@@ -101,7 +101,7 @@ export function buildAppCommands(ctx: {
           { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') }
         ]
       : []),
-    { id: 'wallet', label: 'Wallet & Spending Guardrails', hint: 'Economy', run: () => ctx.setTab('wallet') },
+    { id: 'wallet', label: marketOn ? 'Wallet & Spending Guardrails' : 'Wallet & Anchor Fee Guard', hint: 'Fuel', run: () => ctx.setTab('wallet') },
     { id: 'deposit', label: 'Deposit / Receive BSV (QR, address, TxID)', hint: 'Wallet', run: ctx.openWalletReceive },
     { id: 'embeddings', label: 'Semantic Recall (Ollama / Embeddings)', hint: 'Settings', run: () => ctx.openSettingsSection('embeddings') },
     {

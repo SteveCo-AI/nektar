@@ -103,3 +103,37 @@ export async function switchNetworkProfile(network: 'main' | 'test', confirm?: s
     badgeColor: string
   }>('POST', '/v1/network/switch', { network, ...(confirm ? { confirm } : {}) }, 'Switch active Nektar network profile')
 }
+
+export async function proveReceiptBundle(params: {
+  token?: string
+  memory?: string
+  seq?: number
+  allowUnanchored?: boolean
+}): Promise<{ ok: boolean; bundle?: Record<string, unknown>; receiptToken?: string; error?: string }> {
+  const payload: Record<string, unknown> = { action: 'prove' }
+  if (params.token) payload.token = params.token
+  if (params.memory) payload.memory = params.memory
+  if (params.seq && params.seq > 0) payload.seq = params.seq
+  if (params.allowUnanchored) payload.allowUnanchored = true
+  const r = await postJSON<Record<string, unknown>>('/v1/tools/verify', payload)
+  if (!r.ok) {
+    return { ok: false, error: (r.data.error as string | undefined) ?? `Prove failed (${r.status})` }
+  }
+  const receiptToken =
+    (typeof r.data.receiptToken === 'string' && r.data.receiptToken) ||
+    (typeof (r.data.receipt as { token?: string } | undefined)?.token === 'string'
+      ? (r.data.receipt as { token?: string }).token
+      : undefined)
+  return { ok: true, bundle: r.data, receiptToken }
+}
+
+export function downloadReceiptBundle(bundle: Record<string, unknown>, baseName: string) {
+  const safe = (baseName || 'nektar').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'nektar'
+  const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = safe.endsWith('.receipt.json') ? safe : `${safe}.receipt.json`
+  a.click()
+  URL.revokeObjectURL(url)
+}

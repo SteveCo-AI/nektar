@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { CitedSource, VerifyReceiptPayload } from '../lib/types'
-  import { prettyMemoryName, shortHash } from '../lib/format'
+  import { downloadReceiptBundle, proveReceiptBundle } from '../lib/api'
+  import { prettyMemoryName, shortHash, shortSha } from '../lib/format'
 
   interface Props {
     data: VerifyReceiptPayload
@@ -19,6 +20,7 @@
   let hoveredCite = $state<number | null>(null)
   const activeCite = $derived(hoveredCite ?? pinnedCite)
   let showProof = $state(false)
+  let exporting = $state(false)
 
   const isBox = $derived(data.kind === 'box' || (token || data.receiptToken || '').startsWith('nektarx1.'))
   const effectiveToken = $derived(token || data.receiptToken || data.receipt?.token || '')
@@ -32,16 +34,22 @@
     data.verdict === 'green' ? 'ok' : data.verdict === 'amber' ? 'amber' : 'bad'
   )
 
+  const hasBroadcastAnchor = $derived(
+    Boolean((data.citationsMined ?? 0) > 0 || (data.sources ?? []).some((s) => Boolean(s.anchorTxid)))
+  )
+
   const verdictLabel = $derived(
     isBox
       ? data.verdict === 'green'
-        ? 'Box Receipt · Verified'
-        : 'Box Receipt · Failed'
+        ? 'Box receipt · Verified'
+        : 'Box receipt · Failed'
       : data.verdict === 'green'
-        ? 'Memory Receipt · Anchored ✓'
+        ? 'Memory receipt · Block anchored'
         : data.verdict === 'amber'
-          ? 'Memory Receipt · Local'
-          : 'Memory Receipt · Unverified'
+          ? hasBroadcastAnchor
+            ? 'Memory receipt · Broadcast (SPV ancestry)'
+            : 'Memory receipt · Signed draft'
+          : 'Memory receipt · Failed'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
@@ -70,6 +78,25 @@
     await navigator.clipboard.writeText(val).catch(() => {})
     onToast?.(`${label} copied`)
   }
+
+  async function exportBundle() {
+    if (!effectiveToken || isBox || exporting) return
+    exporting = true
+    try {
+      let res = await proveReceiptBundle({ token: effectiveToken })
+      if (!res.ok && res.error && res.error.toLowerCase().includes('allow-unanchored')) {
+        res = await proveReceiptBundle({ token: effectiveToken, allowUnanchored: true })
+      }
+      if (!res.ok || !res.bundle) {
+        onToast?.(res.error ?? 'Could not export .receipt.json', true)
+        return
+      }
+      downloadReceiptBundle(res.bundle, `receipt-${shortSha(effectiveToken.replace(/^nektar[rx]1\./, ''))}`)
+      onToast?.('Downloaded standalone .receipt.json')
+    } finally {
+      exporting = false
+    }
+  }
 </script>
 
 <div class="xray-card" class:compact>
@@ -85,13 +112,18 @@
           <span>Dim AI phrasing</span>
         </label>
       {/if}
+      {#if effectiveToken && !isBox}
+        <button type="button" class="link-btn accent" disabled={exporting} onclick={() => void exportBundle()}>
+          {exporting ? 'Exporting…' : 'Download .receipt.json'}
+        </button>
+      {/if}
       {#if effectiveToken}
         <button type="button" class="link-btn" onclick={() => copy(effectiveToken, 'Receipt token')}>
-          Copy receipt
+          Copy token
         </button>
       {/if}
       {#if effectiveUrl}
-        <a class="link-btn accent" href={effectiveUrl} target="_blank" rel="noreferrer">Open verify ↗</a>
+        <a class="link-btn" href={effectiveUrl} target="_blank" rel="noreferrer">Open /verify ↗</a>
       {/if}
       {#if onDismiss}
         <button type="button" class="link-btn" onclick={onDismiss} aria-label="Dismiss receipt">✕</button>

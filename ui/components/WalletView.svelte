@@ -8,6 +8,7 @@
 
   interface Props {
     s: State
+    marketEnabled?: boolean
     pulse?: PulseSignal | null
     openSheetRequest?: { sheet: 'receive'; seq: number } | null
     onRefresh: () => Promise<void>
@@ -15,7 +16,7 @@
     onConfirm: (title: string, detail: string) => Promise<boolean>
   }
 
-  let { s, pulse = null, openSheetRequest = null, onRefresh, onToast, onConfirm }: Props = $props()
+  let { s, marketEnabled = false, pulse = null, openSheetRequest = null, onRefresh, onToast, onConfirm }: Props = $props()
 
   type Sheet = 'none' | 'receive' | 'send' | 'desktop'
   let sheet = $state<Sheet>('none')
@@ -203,7 +204,7 @@
       } else if (!silent) {
         if (pendingExternal.length > 0) {
           const sum = pendingExternal.reduce((acc, p) => acc + (p.sats || 0), 0)
-          onToast(`Detected +${fmtSats(sum)} sats on-chain — awaiting confirmation / proof`)
+          onToast(`Detected +${fmtSats(sum)} sats on-chain · awaiting confirmation / proof`)
         } else {
           onToast('Wallet synced · no new deposits yet')
         }
@@ -304,12 +305,18 @@
 <div class="page">
   <header class="head">
     <div>
-      <h1>Wallet &amp; Limits</h1>
-      <p class="sub">Balance, funding, and autonomous spending guardrails in one place.</p>
+      <h1>{marketEnabled ? 'Wallet & Limits' : 'Wallet'}</h1>
+      <p class="sub">
+        {marketEnabled
+          ? 'Balance, funding, and autonomous spending guardrails in one place.'
+          : 'BSV anchoring fuel, deposits, and daily fee guard for automatic batch anchoring.'}
+      </p>
     </div>
-    <button type="button" class="kill-btn" class:paused={killSwitchOn} onclick={() => void toggleKillSwitch()}>
-      {killSwitchOn ? 'Resume trading' : 'Pause all trading'}
-    </button>
+    {#if marketEnabled}
+      <button type="button" class="kill-btn" class:paused={killSwitchOn} onclick={() => void toggleKillSwitch()}>
+        {killSwitchOn ? 'Resume trading' : 'Pause all trading'}
+      </button>
+    {/if}
   </header>
 
   <div class="grid">
@@ -417,7 +424,8 @@
         {onConfirm}
       />
 
-      <!-- Spending Limits & Active Policy (Single Source of Truth — Zero Duplication) -->
+      {#if marketEnabled}
+      <!-- Spending Limits & Active Policy (Single Source of Truth — Market mode only) -->
       <section class="panel">
         <div class="phead">
           <h2>Spending guardrails</h2>
@@ -430,7 +438,7 @@
 
         {#if activePolicies.length === 0}
           <div class="no-policy-box sm-txt">
-            No autonomous trading policy armed yet — trades pause for manual approval until you save a policy below.
+            No autonomous trading policy armed yet. Trades pause for manual approval until you save a policy below.
           </div>
         {/if}
 
@@ -523,6 +531,22 @@
           </div>
         {/if}
       </section>
+      {:else if s.treasury.spendGuard}
+      <section class="panel">
+        <div class="phead">
+          <h2>Anchor fee guard</h2>
+          <span class="ok sm-txt">Fail-closed</span>
+        </div>
+        <div class="sg-strip num">
+          <div><span class="mut">Spent today</span><strong>{fmtCompactSats(s.treasury.spendGuard.spentToday)} sats</strong></div>
+          <div><span class="mut">Hard daily cap</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxPerDay)} sats</strong></div>
+          <div><span class="mut">Max fee / tx</span><strong>{fmtCompactSats(s.treasury.spendGuard.maxFee)} sats</strong></div>
+        </div>
+        <p class="mut sm-txt" style="margin:0;">
+          Protects automatic 20s BSV batch anchoring. Pass <code class="mono">--enable-market</code> to arm autonomous Capsule trading policies.
+        </p>
+      </section>
+      {/if}
 
       <!-- Collapsed Advanced UTXO/Baskets Disclosure -->
       {#if !isDesktopCustody}

@@ -169,6 +169,26 @@ func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRec
 	return plaintext, true
 }
 
+// OpenLocalFragmentPreview ephemerally decrypts a local CLKA-encrypted fragment for the
+// authenticated operator dashboard timeline (never opening BorgGroup secrets, failing closed on HDP mismatch).
+func (s *Service) OpenLocalFragmentPreview(ctx context.Context, r store.FragmentRecord) (string, bool) {
+	if s == nil || r.Forgotten || r.BorgGroup != "" {
+		return "", false
+	}
+	if r.LatticeEpoch == 0 {
+		return string(r.Data), len(r.Data) > 0
+	}
+	plain, ok := s.openFragmentPlaintext(ctx, r, openPlaintextOpts{
+		disallowBorg: true,
+		principal:    policy.Principal{Type: "Agent", ID: "owner", Level: 100},
+		callerPub:    s.port.IdentityPubHex(),
+	})
+	if !ok {
+		return "", false
+	}
+	return string(plain), true
+}
+
 // OpenBlobAuthorized ephemerally decrypts an authorized CLKA BlobObject (or returns public blob bytes)
 // for principal while never persisting plaintext to disk/SQLite/CHIRP. BorgGroup secrets require explicit group access.
 func (s *Service) OpenBlobAuthorized(ctx context.Context, b memrepo.BlobObject, principal policy.Principal, disallowBorg bool) ([]byte, bool) {

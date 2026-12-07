@@ -14,7 +14,7 @@
     State
   } from './lib/types'
   import { fmtSats, prettyMemoryName } from './lib/format'
-  import { operatorFetch, registerOperatorPrompter, switchNetworkProfile } from './lib/api'
+  import { operatorFetch, registerOperatorPrompter } from './lib/api'
   import './lib/appTheme.css'
   import {
     buildAppCommands,
@@ -53,12 +53,6 @@
   let memoriesTabSeq = 0
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
-
-  // Mobile network switchboard popover state
-  let mobSwitchOpen = $state(false)
-  let mobConfirmMain = $state(false)
-  let mobSwitchBusy = $state(false)
-  let mobSwitchMsg = $state('')
 
   let pulse = $state<PulseSignal | null>(null)
   let pulseSeq = 0
@@ -101,7 +95,11 @@
 
   function selectTab(next: NavTab) {
     tab = next
-    mobSwitchOpen = false
+  }
+
+  function openNetworkSettings() {
+    settingsSub = 'general'
+    selectTab('settings')
   }
 
   function navigateDrawer(next: DrawerTarget, pushHistory = false) {
@@ -224,26 +222,6 @@
     }
   }
 
-  async function doMobSwitchNetwork(target: 'main' | 'test') {
-    if (target === 'main' && !mobConfirmMain) {
-      mobSwitchMsg = 'Check I_UNDERSTAND first'
-      return
-    }
-    mobSwitchBusy = true
-    mobSwitchMsg = ''
-    const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
-    mobSwitchBusy = false
-    if (!res || !res.ok) {
-      mobSwitchMsg = res?.data?.error ?? 'Switch cancelled'
-      return
-    }
-    if (res.data.daemonLive && res.data.url) {
-      window.location.href = res.data.url
-      return
-    }
-    mobSwitchMsg = `Switched profile to ${res.data.network.toUpperCase()} (:${res.data.port}).`
-  }
-
   function handleDragEnter(e: DragEvent) {
     if (e.dataTransfer?.types?.includes('Files')) {
       e.preventDefault()
@@ -289,7 +267,7 @@
         settingsSub = sub
         selectTab('settings')
       },
-      openMemoryRepo: (repo) => openMemoryRepo(repo, undefined, 'files')
+      openMemoryRepo: (repo) => openMemoryRepo(repo, undefined, 'lineage')
     })
   )
 
@@ -406,6 +384,7 @@
       pendingApprovals={pendingApprovals.length}
       connectedHubs={s.net.hosts?.length ?? 0}
       onSelect={selectTab}
+      onOpenSettings={openNetworkSettings}
       onOpenPalette={() => (paletteOpen = true)}
     />
 
@@ -429,8 +408,8 @@
             class="mob-net"
             class:emerald={isMain}
             class:amber={!isMain}
-            onclick={() => (mobSwitchOpen = !mobSwitchOpen)}
-            aria-label="Switch network"
+            onclick={openNetworkSettings}
+            aria-label="Open network settings"
           >
             <span class="dot" class:off={!live}></span>
             <span>{mobNetLabel}</span>
@@ -447,29 +426,6 @@
           <button type="button" class="mob-jump" onclick={() => (paletteOpen = true)} aria-label="Quick jump">⌘K</button>
         </div>
       </header>
-
-      {#if mobSwitchOpen}
-        <div class="mob-net-drawer">
-          <div class="mnd-head">
-            <strong>Network Switchboard</strong>
-            <button type="button" class="mnd-x" onclick={() => (mobSwitchOpen = false)}>✕</button>
-          </div>
-          {#if isMain}
-            <button type="button" class="mnd-btn amber" disabled={mobSwitchBusy} onclick={() => doMobSwitchNetwork('test')}>
-              Switch to Testnet (:18430)
-            </button>
-          {:else}
-            <label class="mnd-chk">
-              <input type="checkbox" bind:checked={mobConfirmMain} />
-              <span>I_UNDERSTAND (real BSV)</span>
-            </label>
-            <button type="button" class="mnd-btn emerald" disabled={mobSwitchBusy} onclick={() => doMobSwitchNetwork('main')}>
-              Switch to Mainnet (:18420)
-            </button>
-          {/if}
-          {#if mobSwitchMsg}<div class="mnd-msg">{mobSwitchMsg}</div>{/if}
-        </div>
-      {/if}
 
       {#if (marketEnabled && killSwitchOn) || watchdogPaused}
         <div class="global-alert bad" role="alert">
@@ -505,10 +461,8 @@
       {#if tab === 'memories'}
         <MemoriesView
           {s}
-          {live}
           {pulse}
           {marketEnabled}
-          {dockedApps}
           initialVerifyToken={hashVerifyToken}
           {memoriesTabRequest}
           {incomingFiles}
@@ -520,7 +474,6 @@
             incomingCapsule = null
             incomingReceiptFile = null
           }}
-          onNavigate={selectTab}
           onOpenRepo={openMemoryRepo}
           onSellMemory={(repo) => focusMarket('sell', repo)}
           onInspectMemory={(m: FeedFragment) => navigateDrawer({ kind: 'memory', item: m })}
@@ -529,7 +482,7 @@
           onToast={showToast}
         />
       {:else if tab === 'apps'}
-        <DockView onDockChanged={() => void loadDock()} onToast={showToast} />
+        <DockView {marketEnabled} onDockChanged={() => void loadDock()} onToast={showToast} />
       {:else if tab === 'market' && marketEnabled}
         <MarketView
           {s}
@@ -537,13 +490,14 @@
           modeRequest={marketModeReq}
           onInspectDeal={(d: DealFeedEntry) => navigateDrawer({ kind: 'deal', item: d })}
           onInspectPeer={(p: PeerInfo) => navigateDrawer({ kind: 'peer', item: p })}
-          onOpenRepo={(repo, path) => openMemoryRepo(repo, path, 'files')}
+          onOpenRepo={(repo, path) => openMemoryRepo(repo, path, path ? 'files' : 'lineage')}
           onRefresh={load}
           onToast={showToast}
         />
       {:else if tab === 'wallet'}
         <WalletView
           {s}
+          {marketEnabled}
           {pulse}
           openSheetRequest={walletSheetReq}
           onRefresh={load}
@@ -670,8 +624,7 @@
   }
   .mut { color: var(--mut); }
 
-  .mob-bar,
-  .mob-net-drawer {
+  .mob-bar {
     display: none;
   }
 
@@ -763,43 +716,5 @@
       padding: 0.28rem 0.5rem;
       cursor: pointer;
     }
-    .mob-net-drawer {
-      display: flex;
-      flex-direction: column;
-      gap: 0.45rem;
-      padding: 0.75rem 1rem;
-      background: var(--surf);
-      border-bottom: 1px solid var(--line);
-    }
-    .mnd-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 12.5px;
-    }
-    .mnd-x {
-      background: none;
-      border: 0;
-      color: var(--mut);
-      cursor: pointer;
-    }
-    .mnd-chk {
-      display: flex;
-      align-items: center;
-      gap: 0.35rem;
-      font-size: 11.5px;
-      font-family: 'JetBrains Mono', ui-monospace, monospace;
-    }
-    .mnd-btn {
-      border: 0;
-      border-radius: 7px;
-      padding: 0.45rem 0.7rem;
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-    }
-    .mnd-btn.amber { background: #f7991b; color: #120e0c; }
-    .mnd-btn.emerald { background: #10b981; color: #052218; }
-    .mnd-msg { font-size: 11.5px; color: var(--amber); }
   }
 </style>

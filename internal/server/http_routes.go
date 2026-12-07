@@ -290,6 +290,8 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/market/purchase", a.withBRC104Optional(http.HandlerFunc(a.handleMarketPurchase)))
+	mux.Handle("POST /v1/market/direct-quote", a.withBRC104Optional(http.HandlerFunc(a.handleMarketDirectQuote)))
+	mux.Handle("POST /v1/credits/open", a.withBRC104Optional(http.HandlerFunc(a.handleOpenCreditTab)))
 	mux.Handle("POST /v1/market/receipt-countersig", a.withBRC104Optional(http.HandlerFunc(a.handleMarketReceiptCountersig)))
 	mux.Handle("POST /v1/market/query", a.withBRC104Optional(http.HandlerFunc(a.handleMarketQuery)))
 	mux.Handle("POST /v1/market/subscriptions", a.withBRC104Optional(http.HandlerFunc(a.handleMarketSubscribe)))

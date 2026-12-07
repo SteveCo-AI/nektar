@@ -194,6 +194,9 @@ func isZeroConfAnchorAllowed(vr contracts.VerifyResult, pol *Policy, priceSats u
 // CollectOffersForWant publishes a signed WantAd across active hubs and collects cryptographically verified OfferAds.
 // Called by both the BuyerDeal workflow activity and direct local unit tests.
 func (b *Broker) CollectOffersForWant(ctx context.Context, want bstack.WantAd, collectTimeout time.Duration) ([]bstack.OfferAd, int64, error) {
+	if warmOffers, warmFirstMs := b.TryWarmDirectQuotes(ctx, want); len(warmOffers) > 0 {
+		return warmOffers, warmFirstMs, nil
+	}
 	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	if len(hosts) == 0 {
 		return nil, 0, errors.New("market: no active hub hosts configured (join a hub first)")
@@ -381,6 +384,7 @@ collectLoop:
 	sellerPubs := make([]string, 0, len(seenOffers))
 	for _, o := range seenOffers {
 		offers = append(offers, o)
+		b.RecordWarmSeller(o)
 		if o.Pub != "" {
 			sellerPubs = append(sellerPubs, o.Pub)
 		}

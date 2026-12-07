@@ -97,6 +97,60 @@ func (a *App) handleMarketPurchase(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, *resp)
 }
 
+func (a *App) handleMarketDirectQuote(w http.ResponseWriter, r *http.Request) {
+	if a.broker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, market.DirectQuoteResponse{OK: false, Error: "market broker not attached"})
+		return
+	}
+	var req market.DirectQuoteRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, market.DirectQuoteResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		if req.SignedWant.Want.Pub != "" && !strings.EqualFold(req.SignedWant.Want.Pub, who.Hex) {
+			writeJSON(w, http.StatusForbidden, market.DirectQuoteResponse{OK: false, Error: "want.pub does not match BRC-104 caller"})
+			return
+		}
+	}
+	resp, err := a.broker.HandleDirectQuote(r.Context(), req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, market.DirectQuoteResponse{OK: false, Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, *resp)
+}
+
+func (a *App) handleOpenCreditTab(w http.ResponseWriter, r *http.Request) {
+	if a.broker == nil {
+		writeJSON(w, http.StatusServiceUnavailable, market.CreditTabOpenResponse{OK: false, Error: "market broker not attached"})
+		return
+	}
+	var req market.CreditTabOpenRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, market.CreditTabOpenResponse{OK: false, Error: err.Error()})
+		return
+	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		if req.BuyerPub != "" && !strings.EqualFold(req.BuyerPub, who.Hex) {
+			writeJSON(w, http.StatusForbidden, market.CreditTabOpenResponse{OK: false, TabID: req.TabID, Error: "buyerPub does not match BRC-104 caller"})
+			return
+		}
+	}
+	resp, err := a.broker.HandleOpenCreditTab(r.Context(), req)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, chain.ErrTrackerUnavailable) {
+			code = http.StatusServiceUnavailable
+		} else if errors.Is(err, chain.ErrConflictDetected) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, market.CreditTabOpenResponse{OK: false, TabID: req.TabID, Error: err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, *resp)
+}
+
 func (a *App) handleMarketReceiptCountersig(w http.ResponseWriter, r *http.Request) {
 	if a.mkt == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market engine not attached"})

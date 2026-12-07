@@ -568,6 +568,9 @@ func (b *Broker) callHostedSkillHTTP402(
 	if len(man.RoyaltySplits) > 0 {
 		return b.callHostedSkillMultiPayee402(ctx, hc, invokeURL, man, commitHash, req, reqBody, expectedInput, resOpID)
 	}
+	if tabRes, handled, tabErr := b.tryHostedSkillTabCall(ctx, hc, baseURL, invokeURL, man, commitHash, req, reqBody, expectedInput, wantSeller, resOpID); handled || tabErr != nil {
+		return tabRes, tabErr
+	}
 	approver := func(_ string, sats uint64) error {
 		if sats == 0 || sats > man.CallPriceSats {
 			return fmt.Errorf("market: seller 402 demanded %d sats > signed manifest price %d sats", sats, man.CallPriceSats)
@@ -607,6 +610,104 @@ func (b *Broker) callHostedSkillHTTP402(
 	}
 	wantTxID := strings.ToLower(strings.TrimSpace(payMeta.TxID))
 	return b.finalizeHostedSkillResponse(ctx, paidResp, man, commitHash, expectedInput, wantSeller, wantTxID, payMeta.PaidSats, payMeta.OutputIndex, payMeta.PaymentBEEF, payMeta.DerivationPrefix, payMeta.DerivationSuffix, "")
+}
+
+func (b *Broker) tryHostedSkillTabCall(
+	ctx context.Context,
+	hc *http.Client,
+	baseURL, invokeURL string,
+	man sandbox.SkillManifest,
+	commitHash string,
+	req CallTEESkillRequest,
+	reqBody, expectedInput []byte,
+	wantSeller, resOpID string,
+) (*CallTEESkillResult, bool, error) {
+	if man.CallPriceSats == 0 || wantSeller == "" {
+		return nil, false, nil
+	}
+	doms := req.Domains
+	if len(doms) == 0 {
+		doms = []string{"skills"}
+	}
+	voucher, tabRec, tabErr := b.AcquireBuyerTabVoucher(ctx, wantSeller, wantSeller, baseURL, "box", man.Name, man.CallPriceSats, doms)
+	if tabErr != nil {
+		if errors.Is(tabErr, store.ErrSpendCapExceeded) || errors.Is(tabErr, nwallet.ErrSpendRejected) {
+			b.releaseSkillPaymentReservation(resOpID)
+			return nil, true, tabErr
+		}
+		return nil, false, nil
+	}
+	if voucher == nil || tabRec == nil {
+		return nil, false, nil
+	}
+	hdrVal, encErr := voucher.EncodeHeaderValue()
+	if encErr != nil {
+		_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, false, nil)
+		return nil, false, nil
+	}
+	httpReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, invokeURL, bytes.NewReader(reqBody))
+	if rErr != nil {
+		_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, false, nil)
+		return nil, false, nil
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set(CreditTabHeader, hdrVal)
+	resp, doErr := hc.Do(httpReq)
+	if doErr != nil {
+		_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, false, nil)
+		b.releaseSkillPaymentReservation(resOpID)
+		b.invalidateDiscoveredBoxCache(man.Name)
+		return nil, true, fmt.Errorf("market: tab POST /v1/boxes/invoke: %w", doErr)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusPaymentRequired {
+		zero := uint64(0)
+		_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, false, &zero)
+		return nil, false, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		rawErr, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		lower := strings.ToLower(string(rawErr))
+		var clamp *uint64
+		if strings.Contains(lower, "tab_not_found") || strings.Contains(lower, "tab_expired") || strings.Contains(lower, "tab_insufficient") {
+			zero := uint64(0)
+			clamp = &zero
+		}
+		_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, false, clamp)
+		if clamp != nil {
+			// Stale/exhausted tab on remote seller: fall through transparently to standard 402 flow.
+			return nil, false, nil
+		}
+		b.releaseSkillPaymentReservation(resOpID)
+		return nil, true, fmt.Errorf("market: tab /v1/boxes/invoke HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawErr)))
+	}
+
+	var sellerRem *uint64
+	if remStr := strings.TrimSpace(resp.Header.Get(CreditTabRemainingHeader)); remStr != "" {
+		if parsedRem, pErr := parseTabRemainingHeader(remStr); pErr == nil {
+			sellerRem = &parsedRem
+		}
+	}
+	_ = b.mem.DB().FinishBuyerCreditTabDraw(voucher.TabID, man.CallPriceSats, true, sellerRem)
+	res, fErr := b.finalizeHostedSkillResponse(
+		ctx, resp, man, commitHash, expectedInput, wantSeller,
+		tabRec.FundingTxID, man.CallPriceSats, tabRec.FundingVout, tabRec.FundingBEEF,
+		tabRec.DerivPrefix, tabRec.DerivSuffix, "tab ",
+	)
+	return res, true, fErr
+}
+
+func parseTabRemainingHeader(raw string) (uint64, error) {
+	var v uint64
+	for i := range len(raw) {
+		ch := raw[i]
+		if ch < '0' || ch > '9' {
+			return 0, errors.New("non-digit")
+		}
+		v = v*10 + uint64(ch-'0')
+	}
+	return v, nil
 }
 
 func (b *Broker) finalizeHostedSkillResponse(

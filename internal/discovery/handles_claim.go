@@ -1,9 +1,7 @@
 package discovery
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,8 +10,6 @@ import (
 	"strings"
 	"time"
 
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
-	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/resolve"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -23,8 +19,6 @@ import (
 const (
 	registeredHandlesStoreKey  = "registered_handles_v1"
 	localClaimedHandleStoreKey = "local_claimed_handle_v1"
-	handleRegisterSignTag      = "nektar/handle-register/v1"
-	handleRegisterMaxSkewSec   = 300
 )
 
 // RegisteredHandle persists a verified BRC-169 handle registration backed by `ls_finger`.
@@ -39,14 +33,12 @@ type RegisteredHandle struct {
 	UpdatedAt      int64  `json:"updatedAt"`
 }
 
-// HandleRegisterRequest is the JSON body accepted by `POST /.well-known/metanet-handles/register`.
+// HandleRegisterRequest is the JSON body accepted by `POST /.well-known/metanet-handles/register` over BRC-104.
 type HandleRegisterRequest struct {
-	Handle          string `json:"handle"`
-	Domain          string `json:"domain,omitempty"`
-	IdentityKey     string `json:"identityKey,omitempty"`
-	Messagebox      string `json:"messagebox,omitempty"`
-	Timestamp       int64  `json:"timestamp,omitempty"`
-	SignatureDERHex string `json:"signatureDerHex,omitempty"`
+	Handle      string `json:"handle"`
+	Domain      string `json:"domain,omitempty"`
+	IdentityKey string `json:"identityKey,omitempty"`
+	Messagebox  string `json:"messagebox,omitempty"`
 }
 
 // ClaimHandleOptions configures `Service.ClaimHandleCtx`.
@@ -72,59 +64,6 @@ type ClaimHandleResult struct {
 	FingerCarrier  string `json:"fingerCarrierTx,omitempty"`
 	RegisteredAt   string `json:"registeredAt,omitempty"`
 	Verified       bool   `json:"verified"`
-}
-
-func handleRegisterDigest(handle, domain, identityPubHex, messagebox string, ts int64) []byte {
-	msg := fmt.Sprintf("%s|%s|%s|%s|%s|%d",
-		handleRegisterSignTag,
-		strings.ToLower(strings.TrimSpace(handle)),
-		strings.ToLower(strings.TrimSpace(domain)),
-		strings.ToLower(strings.TrimSpace(identityPubHex)),
-		strings.TrimSpace(messagebox),
-		ts,
-	)
-	return core.DSHA256([]byte(msg))
-}
-
-func verifyHandleRegisterSignature(ctx context.Context, req HandleRegisterRequest, domain string) (string, error) {
-	pub, _, err := core.ParseStrictCompressedPubKey(strings.TrimSpace(req.IdentityKey))
-	if err != nil {
-		return "", fmt.Errorf("invalid identityKey: %w", err)
-	}
-	now := time.Now().Unix()
-	if req.Timestamp == 0 || req.Timestamp < now-handleRegisterMaxSkewSec || req.Timestamp > now+handleRegisterMaxSkewSec {
-		return "", errors.New("registration timestamp expired or out of window")
-	}
-	sigBytes, err := hex.DecodeString(strings.TrimSpace(req.SignatureDERHex))
-	if err != nil || len(sigBytes) == 0 {
-		return "", errors.New("invalid signatureDerHex")
-	}
-	sig, err := ec.ParseDERSignature(sigBytes)
-	if err != nil || sig == nil {
-		return "", errors.New("malformed DER signature")
-	}
-	digest := handleRegisterDigest(req.Handle, domain, req.IdentityKey, req.Messagebox, req.Timestamp)
-	if sig.Verify(digest, pub) {
-		return strings.ToLower(strings.TrimSpace(req.IdentityKey)), nil
-	}
-	// Verify BRC-43 CounterpartyTypeAnyone signature derived directly from caller's IdentityKey.
-	anyone, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypeAnyone})
-	if err != nil {
-		return "", err
-	}
-	vres, vErr := anyone.VerifySignature(ctx, sdkwallet.VerifySignatureArgs{
-		EncryptionArgs: sdkwallet.EncryptionArgs{
-			ProtocolID:   bstack.Protocol,
-			KeyID:        "handle-register",
-			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: pub},
-		},
-		Data:      digest,
-		Signature: sig,
-	}, bstack.Originator)
-	if vErr != nil || vres == nil || !vres.Valid {
-		return "", errors.New("registration signature verification failed")
-	}
-	return strings.ToLower(strings.TrimSpace(req.IdentityKey)), nil
 }
 
 // LocalClaimedHandle returns the persisted local `<handle>@<domain>` claimed by this node, if any.
@@ -290,15 +229,12 @@ func (s *Service) WellKnownHandleRegisterHandler(
 			}
 		}
 		if callerPub == "" {
-			sigPub, sErr := verifyHandleRegisterSignature(r.Context(), req, domain)
-			if sErr != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": "BRC-104 auth or valid signature required: " + sErr.Error()})
-				return
-			}
-			callerPub = sigPub
-		} else if req.IdentityKey != "" && !strings.EqualFold(req.IdentityKey, callerPub) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "BRC-104 mutual authentication required"})
+			return
+		}
+		if req.IdentityKey != "" && !strings.EqualFold(req.IdentityKey, callerPub) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "identityKey does not match BRC-104 authenticated caller"})
@@ -440,69 +376,31 @@ func (s *Service) ClaimHandleCtx(ctx context.Context, rawHandle string, opts Cla
 			regOrigin = acct.httpOrigin
 		}
 		regURL := regOrigin + "/.well-known/metanet-handles/register"
-		ts := time.Now().Unix()
-		digest := handleRegisterDigest(acct.handle, acct.domain, pubHex, office, ts)
-		var sigDER []byte
-		if wIfc := port.WalletInterface(); wIfc != nil {
-			sRes, sErr := wIfc.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
-				EncryptionArgs: sdkwallet.EncryptionArgs{
-					ProtocolID:   bstack.Protocol,
-					KeyID:        "handle-register",
-					Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeAnyone},
-				},
-				Data: digest,
-			}, bstack.Originator)
-			if sErr != nil {
-				return nil, fmt.Errorf("discovery: sign handle registration: %w", sErr)
-			}
-			sigDER = sRes.Signature.Serialize()
-		} else {
-			var sErr error
-			sigDER, sErr = port.SignDigest(ctx, digest)
-			if sErr != nil {
-				return nil, fmt.Errorf("discovery: sign handle registration: %w", sErr)
-			}
-		}
 		payload, _ := json.Marshal(HandleRegisterRequest{
-			Handle:          acct.handle,
-			Domain:          acct.domain,
-			IdentityKey:     pubHex,
-			Messagebox:      office,
-			Timestamp:       ts,
-			SignatureDERHex: hex.EncodeToString(sigDER),
+			Handle:      acct.handle,
+			Domain:      acct.domain,
+			IdentityKey: pubHex,
+			Messagebox:  office,
 		})
 
 		maxFee := opts.MaxFeeSats
 		if maxFee == 0 {
 			maxFee = 500
 		}
-		var resp *http.Response
-		var rErr error
-		if port.WalletInterface() != nil {
-			approver := func(_ string, sats uint64) error {
-				if sats > maxFee {
-					return fmt.Errorf("discovery: handle registration fee %d sats exceeds cap %d sats", sats, maxFee)
-				}
-				return nil
+		approver := func(_ string, sats uint64) error {
+			if sats > maxFee {
+				return fmt.Errorf("discovery: handle registration fee %d sats exceeds cap %d sats", sats, maxFee)
 			}
-			resp, _, rErr = FetchWithBRC104And105Detailed(ctx, port, s.httpClient, approver, nil, "handle_register", http.MethodPost, regURL, map[string]string{
-				"Content-Type": "application/json",
-			}, payload)
-			if rErr != nil && resp != nil {
-				_ = resp.Body.Close()
-				resp = nil
-			}
+			return nil
 		}
-		if rErr != nil || resp == nil {
-			httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, regURL, bytes.NewReader(payload))
-			if reqErr != nil {
-				return nil, reqErr
+		resp, _, rErr := FetchWithBRC104And105Detailed(ctx, port, s.httpClient, approver, nil, "handle_register", http.MethodPost, regURL, map[string]string{
+			"Content-Type": "application/json",
+		}, payload)
+		if rErr != nil {
+			if resp != nil {
+				_ = resp.Body.Close()
 			}
-			httpReq.Header.Set("Content-Type", "application/json")
-			resp, rErr = s.httpClient.Do(httpReq)
-			if rErr != nil {
-				return nil, fmt.Errorf("discovery: POST %s: %w", regURL, rErr)
-			}
+			return nil, fmt.Errorf("discovery: BRC-104 POST %s: %w", regURL, rErr)
 		}
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))

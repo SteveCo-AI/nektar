@@ -33,7 +33,7 @@ func purchaseOfferStripe(offerID string) uint32 {
 // HandlePurchase validates a buyer's AtomicBEEF payment + BRC-105 replay claim and reveals the BRC-369 content key k + SPV ProofBundle.
 // Called by BOTH direct HTTP POST /v1/market/purchase AND NAT bbox inbox delivery!
 func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*PurchaseResponse, error) {
-	if req.OfferID == "" || (len(req.PaymentBEEFRaw) == 0 && req.PaymentBEEFHex == "") {
+	if req.OfferID == "" || (req.TabSpend == nil && len(req.PaymentBEEFRaw) == 0 && req.PaymentBEEFHex == "") {
 		return nil, errors.New("market: offerId and paymentBeefHex are required")
 	}
 	stripe := &b.purchaseStripes[purchaseOfferStripe(req.OfferID)]
@@ -43,6 +43,9 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 	sale, err := b.loadValidatedPendingSale(ctx, req, nowUnix)
 	if err != nil {
 		return nil, err
+	}
+	if req.TabSpend != nil {
+		return b.handleTabPurchase(ctx, req, sale)
 	}
 	parsed, err := parsePurchasePaymentBEEF(req)
 	if err != nil {
@@ -99,6 +102,55 @@ func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*Purc
 		paidSats: payOut.paidSats, confirmed: spv.confirmed, confirmHeight: spv.confirmHeight,
 		claimTxID: claimTxID, claimTxBEEFHex: claimTxBEEFHex,
 	})
+}
+
+func (b *Broker) handleTabPurchase(ctx context.Context, req PurchaseRequest, sale *pendingSale) (*PurchaseResponse, error) {
+	voucher := *req.TabSpend
+	if !strings.EqualFold(strings.TrimSpace(voucher.BuyerPub), strings.TrimSpace(req.BuyerPub)) {
+		return nil, errors.New("market: tabSpend buyerPub mismatch vs purchase buyerPub")
+	}
+	res, err := b.VerifyAndReserveTabVoucher(voucher, "capsule", sale.OfferID, sale.SaleOffer.Config.Price)
+	if err != nil {
+		return nil, err
+	}
+	if res.AlreadyCommitted && len(res.CachedResponse) > 0 {
+		var cached PurchaseResponse
+		if uErr := json.Unmarshal(res.CachedResponse, &cached); uErr == nil && cached.OK {
+			rem := res.RemainingAfter
+			cached.TabRemainingSats = &rem
+			return &cached, nil
+		}
+	}
+	if req.TxID != "" && !strings.EqualFold(req.TxID, res.Tab.FundingTxID) {
+		b.AbortTabVoucher(voucher.TabID, voucher.CallNonce)
+		return nil, errors.New("market: purchase txid mismatch vs credit tab funding txid")
+	}
+	tabReq := req
+	tabReq.TxID = res.Tab.FundingTxID
+	tabReq.OutputIndex = res.Tab.FundingVout
+	tabReq.DerivationPrefix = res.Tab.DerivPrefix
+	tabReq.DerivationSuffix = res.Tab.DerivSuffix
+	tabReq.SenderIdentityKey = res.Tab.SenderKey
+	tabReq.EscrowMode = false
+
+	resp, fErr := b.finalizeImmediatePurchase(ctx, purchaseFinalizeInput{
+		req:       tabReq,
+		sale:      sale,
+		txid:      res.Tab.FundingTxID,
+		beefBytes: res.Tab.FundingBEEF,
+		paidSats:  sale.SaleOffer.Config.Price,
+	})
+	if fErr != nil {
+		b.AbortTabVoucher(voucher.TabID, voucher.CallNonce)
+		return nil, fErr
+	}
+	rem := res.RemainingAfter
+	resp.TabRemainingSats = &rem
+	rawResp, _ := json.Marshal(resp)
+	if committedRem, cErr := b.CommitTabVoucher(voucher.TabID, voucher.CallNonce, rawResp); cErr == nil {
+		resp.TabRemainingSats = &committedRem
+	}
+	return resp, nil
 }
 
 func (b *Broker) loadValidatedPendingSale(ctx context.Context, req PurchaseRequest, nowUnix int64) (*pendingSale, error) {

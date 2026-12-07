@@ -1,6 +1,8 @@
 package hub
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -13,10 +15,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/brc104"
 	"github.com/bsv-blockchain/go-sdk/overlay"
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	bmodule "github.com/lightwebinc/bcommon/module"
 	bdnsmod "github.com/lightwebinc/bdns/module"
+	"github.com/lightwebinc/bstore/auth104"
 	"github.com/lightwebinc/bweb/siterec"
 
 	"github.com/kryptokrates/nektar/internal/buildinfo"
@@ -41,10 +45,12 @@ func (n *Node) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", n.handleHealthz)
 	mux.HandleFunc("GET /readyz", n.handleReadyz)
-	mux.HandleFunc("GET /metrics", n.handleMetrics)
+	mux.Handle("GET /metrics", n.withBRC104Optional(http.HandlerFunc(n.handleMetrics)))
 
+	mux.HandleFunc(auth104.HandshakePath, n.handleBRC104Handshake)
 	mux.HandleFunc("GET /manifest.json", n.handleManifestJSON)
 	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", n.handleWellKnownResolve)
+	mux.Handle("POST /.well-known/metanet-handles/register", n.withBRC104Optional(http.HandlerFunc(n.handleWellKnownRegister)))
 	mux.HandleFunc("GET /.well-known/nektar/operator", n.handleOperatorInfo)
 
 	mux.HandleFunc("GET /listTopicManagers", n.handleListTopicManagers)
@@ -55,19 +61,19 @@ func (n *Node) Handler() http.Handler {
 	mux.HandleFunc("POST /requestSyncResponse", n.handleRequestSyncResponse)
 	mux.HandleFunc("POST /requestForeignGASPNode", n.handleRequestForeignGASPNode)
 
-	mux.HandleFunc("GET /admin/topics", n.handleAdminTopicsGet)
-	mux.HandleFunc("POST /admin/topics", n.handleAdminTopics)
-	mux.HandleFunc("DELETE /admin/topics/{id}", n.handleAdminTopicsDelete)
-	mux.HandleFunc("POST /admin/gc", n.handleAdminGC)
+	mux.Handle("GET /admin/topics", n.withBRC104Optional(http.HandlerFunc(n.handleAdminTopicsGet)))
+	mux.Handle("POST /admin/topics", n.withBRC104Optional(http.HandlerFunc(n.handleAdminTopics)))
+	mux.Handle("DELETE /admin/topics/{id}", n.withBRC104Optional(http.HandlerFunc(n.handleAdminTopicsDelete)))
+	mux.Handle("POST /admin/gc", n.withBRC104Optional(http.HandlerFunc(n.handleAdminGC)))
 	mux.HandleFunc("POST /admin/checkpoint", n.handleAdminCheckpoint)
-	mux.HandleFunc("POST /admin/tombstone", n.handleAdminTombstone)
-	mux.HandleFunc("GET /admin/stats", n.handleAdminStats)
+	mux.Handle("POST /admin/tombstone", n.withBRC104Optional(http.HandlerFunc(n.handleAdminTombstone)))
+	mux.Handle("GET /admin/stats", n.withBRC104Optional(http.HandlerFunc(n.handleAdminStats)))
 
 	if n.sseTopics != nil {
 		mux.Handle("GET /v1/events/topics", n.sseTopics)
 	}
 	if n.chirpHost != nil {
-		n.chirpHost.RegisterRoutes(mux)
+		n.chirpHost.RegisterUploadAndObjectRoutes(mux)
 	}
 	if n.headerHandler != nil {
 		mux.Handle("GET /v1/tip", n.headerHandler)
@@ -168,8 +174,76 @@ func (n *Node) SetTelemetry(c *telemetry.Collector) {
 	n.telMu.Unlock()
 }
 
-func (n *Node) isMetricsAuthorized(r *http.Request) bool {
+type hubBRC104CallerKey struct{}
+
+type hubBRC104Recorder struct {
+	headers http.Header
+	body    bytes.Buffer
+	status  int
+}
+
+func (r *hubBRC104Recorder) Header() http.Header { return r.headers }
+func (r *hubBRC104Recorder) WriteHeader(code int) {
+	r.status = code
+}
+func (r *hubBRC104Recorder) Write(b []byte) (int, error) {
+	return r.body.Write(b)
+}
+
+func (n *Node) handleBRC104Handshake(w http.ResponseWriter, r *http.Request) {
+	if n == nil || n.auth104 == nil {
+		auth104.Write(w, auth104.Error(http.StatusNotFound, "ERR_NOT_FOUND", "this host offers no BRC-104 authentication"))
+		return
+	}
+	n.auth104.Handshake(w, r)
+}
+
+func (n *Node) withBRC104Optional(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if n == nil || n.auth104 == nil || r.Header.Get(brc104.HeaderRequestID) == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		n.auth104.Serve(w, r, 1<<20, func(ctx context.Context, req *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+			if who != nil {
+				ctx = context.WithValue(ctx, hubBRC104CallerKey{}, who)
+			}
+			cloned := req.Clone(ctx)
+			cloned.Body = io.NopCloser(bytes.NewReader(body))
+			rec := &hubBRC104Recorder{headers: make(http.Header), status: http.StatusOK}
+			next.ServeHTTP(rec, cloned)
+			return auth104.Reply{
+				Status:  rec.status,
+				Headers: rec.headers,
+				Body:    rec.body.Bytes(),
+			}
+		})
+	})
+}
+
+// BRC104Caller returns the verified 66-hex compressed BSV identity key when the request was mutually authenticated via BRC-104.
+func (n *Node) BRC104Caller(r *http.Request) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	if who, ok := r.Context().Value(hubBRC104CallerKey{}).(*auth104.Caller); ok && who != nil && strings.TrimSpace(who.Hex) != "" {
+		return strings.ToLower(strings.TrimSpace(who.Hex)), true
+	}
+	return "", false
+}
+
+func (n *Node) isOperatorAuthorized(r *http.Request) bool {
 	if isLoopbackRemote(r) {
+		return true
+	}
+	if callerPub, ok := n.BRC104Caller(r); ok && len(n.operatorPubKeys) > 0 && n.operatorPubKeys[callerPub] {
+		return true
+	}
+	return false
+}
+
+func (n *Node) isMetricsAuthorized(r *http.Request) bool {
+	if n.isOperatorAuthorized(r) {
 		return true
 	}
 	if n.metricsToken == "" {
@@ -549,8 +623,8 @@ func writeLookupAnswerJSON(w http.ResponseWriter, ans *lookup.LookupAnswer) {
 }
 
 func (n *Node) handleAdminTopicsGet(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics requires loopback or BRC-104 operator identity"})
 		return
 	}
 	now := time.Now()
@@ -576,8 +650,8 @@ func (n *Node) handleAdminTopicsGet(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleAdminTopicsDelete(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics requires loopback or BRC-104 operator identity"})
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -588,8 +662,8 @@ func (n *Node) handleAdminTopicsDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/topics requires loopback or BRC-104 operator identity"})
 		return
 	}
 	var req struct {
@@ -692,8 +766,8 @@ func (n *Node) handleAdminTopics(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleAdminGC(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/gc is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/gc requires loopback or BRC-104 operator identity"})
 		return
 	}
 	res, ok, err := n.oeStore.TryGC(r.Context(), r.URL.Query().Get("dry_run") == "1", r.URL.Query().Get("rowless") == "1")
@@ -729,8 +803,8 @@ func (n *Node) handleAdminCheckpoint(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleAdminStats(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/stats is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/stats requires loopback or BRC-104 operator identity"})
 		return
 	}
 	st, err := n.oeStore.StatsJSON(r.Context(), r.URL.Query().Get("files") == "1")
@@ -750,8 +824,8 @@ func (n *Node) handleOperatorInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (n *Node) handleAdminTombstone(w http.ResponseWriter, r *http.Request) {
-	if !isLoopbackRemote(r) {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/tombstone is loopback-only"})
+	if !n.isOperatorAuthorized(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "admin/tombstone requires loopback or BRC-104 operator identity"})
 		return
 	}
 	var req struct {
@@ -790,6 +864,17 @@ func (n *Node) handleWellKnownResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusNotFound, map[string]string{"error": "handle resolver not configured on this host"})
+}
+
+func (n *Node) handleWellKnownRegister(w http.ResponseWriter, r *http.Request) {
+	n.mu.RLock()
+	fn := n.handleRegistrar
+	n.mu.RUnlock()
+	if fn != nil {
+		fn(w, r)
+		return
+	}
+	writeJSON(w, http.StatusNotFound, map[string]string{"error": "handle registrar not configured on this host"})
 }
 
 func isLoopbackHostHeader(host string) bool {

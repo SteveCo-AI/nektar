@@ -155,6 +155,22 @@ func NewChirpHost(ctx context.Context, dir, baseURL string, walletIfc auth104.Wa
 	return h, nil
 }
 
+// LoadOrCreateHostProtoWallet loads or atomically creates a persistent mode-0600 secp256k1 identity
+// key at keyPath and wraps it in a BRC-100 *sdkwallet.ProtoWallet (ephemeral in-RAM if keyPath is empty).
+func LoadOrCreateHostProtoWallet(keyPath string) (*sdkwallet.ProtoWallet, error) {
+	if strings.TrimSpace(keyPath) == "" {
+		priv, err := ec.NewPrivateKey()
+		if err != nil {
+			return nil, err
+		}
+		return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+			Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+			PrivateKey: priv,
+		})
+	}
+	return loadOrCreateChirpHostWallet(keyPath)
+}
+
 func loadOrCreateChirpHostWallet(keyPath string) (*sdkwallet.ProtoWallet, error) {
 	var priv *ec.PrivateKey
 	if raw, err := os.ReadFile(keyPath); err == nil {
@@ -299,12 +315,29 @@ func (h *ChirpHost) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.mux.ServeHTTP(w, r)
 }
 
+// SetAuth104 shares a host-level BRC-104 server (`auth104.Server`) with ChirpHost so bare-origin
+// Hub routes and `/chirp/v1/uploads*` share one `POST /.well-known/auth` session map.
+func (h *ChirpHost) SetAuth104(srv *auth104.Server) {
+	if h == nil || srv == nil {
+		return
+	}
+	h.auth = srv
+}
+
 // RegisterRoutes mounts BRC-104 handshake, BRC-167 upload sessions, and 3-segment object reads onto mux.
 func (h *ChirpHost) RegisterRoutes(mux *http.ServeMux) {
 	if h == nil || mux == nil {
 		return
 	}
 	mux.HandleFunc(auth104.HandshakePath, h.auth.Handshake)
+	h.RegisterUploadAndObjectRoutes(mux)
+}
+
+// RegisterUploadAndObjectRoutes mounts `/chirp/v1/uploads*` and `/chirp/v1/` without re-registering `/.well-known/auth`.
+func (h *ChirpHost) RegisterUploadAndObjectRoutes(mux *http.ServeMux) {
+	if h == nil || mux == nil {
+		return
+	}
 	mux.HandleFunc("/chirp/v1/uploads", h.handleUploadCreate)
 	mux.HandleFunc("/chirp/v1/uploads/", h.handleUploadSession)
 	mux.HandleFunc("/chirp/v1/", h.handleGetObject)

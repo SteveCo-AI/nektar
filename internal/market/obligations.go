@@ -37,10 +37,11 @@ type PurchaseDeliveryObligationPayload struct {
 	PayTxID        string         `json:"payTxid"`
 	PayBEEFHex     string         `json:"payBeefHex"`
 	OutputIndex    uint32         `json:"outputIndex"`
-	DerivPrefix    string         `json:"derivPrefix,omitempty"`
-	DerivSuffix    string         `json:"derivSuffix,omitempty"`
-	SenderKey      string         `json:"senderKey,omitempty"`
-	DeferredNoSend bool           `json:"deferredNoSend,omitempty"`
+	DerivPrefix    string           `json:"derivPrefix,omitempty"`
+	DerivSuffix    string           `json:"derivSuffix,omitempty"`
+	SenderKey      string           `json:"senderKey,omitempty"`
+	TabSpend       *TabSpendVoucher `json:"tabSpend,omitempty"`
+	DeferredNoSend bool             `json:"deferredNoSend,omitempty"`
 }
 
 // ObligationID returns the deterministic idempotency key for a deal obligation.

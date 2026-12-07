@@ -31,28 +31,30 @@ func TestHandleClaimAndResolveEndToEnd(t *testing.T) {
 	hubTS := httptest.NewServer(hNode.Handler())
 	defer hubTS.Close()
 
-	// Spine/Registry node exposing BRC-169 /.well-known/metanet-handles/{register,resolve}
+	// Bare-origin Hub directly serves BRC-104 `POST /.well-known/metanet-handles/register` + BRC-169 `resolve`!
 	spineMem := newSharedNodeMem(t, shared)
 	spineDisc := New(spineMem, []string{hubTS.URL}, nil)
-	var spineDomain string
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /.well-known/metanet-handles/register", func(w http.ResponseWriter, r *http.Request) {
-		spineDisc.WellKnownHandleRegisterHandler(spineDomain, "nektar", nil)(w, r)
-	})
-	mux.HandleFunc("GET /.well-known/metanet-handles/resolve", func(w http.ResponseWriter, r *http.Request) {
-		spineDisc.WellKnownHandleHandler(spineDomain, "nektar")(w, r)
-	})
-	spineTS := httptest.NewServer(mux)
-	defer spineTS.Close()
-	parsedSpine, _ := url.Parse(spineTS.URL)
-	spineDomain = parsedSpine.Host
+	parsedHub, _ := url.Parse(hubTS.URL)
+	spineDomain := parsedHub.Host
+	hNode.SetHandleRegistrar(spineDisc.WellKnownHandleRegisterHandler(spineDomain, "nektar", hNode.BRC104Caller))
+	hNode.SetHandleResolver(spineDisc.WellKnownHandleHandler(spineDomain, "nektar"))
 
-	// 1. Alice claims `alice@<spineDomain>` in 1 call (publishes SPV-proven bfinger -> registers via HTTP -> persists locally)!
+	// Unauthenticated POST without BRC-104 MUST fail closed with 401 Unauthorized.
+	unauthResp, err := http.Post(hubTS.URL+"/.well-known/metanet-handles/register", "application/json", strings.NewReader(`{"handle":"alice"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized without BRC-104 on handle register, got %d", unauthResp.StatusCode)
+	}
+
+	// 1. Alice claims `alice@<spineDomain>` in 1 call (publishes SPV-proven bfinger -> registers via BRC-104 -> persists locally)!
 	aliceMem := newSharedNodeMem(t, shared)
 	aliceDisc := New(aliceMem, []string{hubTS.URL}, nil)
 	claimRes, err := aliceDisc.ClaimHandleCtx(ctx, "alice", ClaimHandleOptions{
 		Domain:      spineDomain,
-		RegisterURL: spineTS.URL,
+		RegisterURL: hubTS.URL,
 		Messagebox:  "nektar",
 	})
 	if err != nil {
@@ -90,7 +92,7 @@ func TestHandleClaimAndResolveEndToEnd(t *testing.T) {
 	malloryDisc := New(malloryMem, []string{hubTS.URL}, nil)
 	if _, err := malloryDisc.ClaimHandleCtx(ctx, "alice", ClaimHandleOptions{
 		Domain:      spineDomain,
-		RegisterURL: spineTS.URL,
+		RegisterURL: hubTS.URL,
 	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "already claimed") {
 		t.Fatalf("expected 409 already claimed when Mallory squats alice, got: %v", err)
 	}

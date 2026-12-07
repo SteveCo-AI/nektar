@@ -9,6 +9,7 @@ import (
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/fabric"
@@ -61,7 +62,10 @@ type Config struct {
 	FabricAllowCIDRs []netip.Prefix
 	LanRelayConfig   *fabric.LanRelayConfig
 	EventBus        *eventbus.Bus
+	Wallet          sdkwallet.Interface
 	HandleResolver  http.HandlerFunc
+	HandleRegistrar http.HandlerFunc
+	OperatorPubKeys []string
 	Getenv          func(string) string
 	ChainTracker    chaintracker.ChainTracker
 	HeaderHandler   http.Handler

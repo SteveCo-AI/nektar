@@ -639,7 +639,9 @@ func (e *Engine) recordBuyerPostSettlementTelemetry(rctx context.Context, db *st
 		SlashProvCapBP:        p.gEval.gradeVer.SlashProvCapBP,
 	})
 	if _, err := e.EmitPostDealAttestation(rctx, reputation.RoleBuyerRatesSeller, *p.dealReceipt, ontID, scores, p.in.Want.Domains); err != nil {
-		log.Printf("market: emit buyer post-deal attestation %s: %v", p.in.DealID, err)
+		if !strings.Contains(err.Error(), "already bound") {
+			log.Printf("market: emit buyer post-deal attestation %s: %v", p.in.DealID, err)
+		}
 	}
 }
 

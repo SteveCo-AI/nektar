@@ -10,11 +10,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/sandbox"
@@ -462,6 +464,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 	// behind strict per-IP /64 rate limiting.
 	var (
 		prep        *preparedBRC105Payment
+		tabPay      *preparedTabBoxPayment
 		txid        string
 		paidSats    uint64
 		payerPubHex string
@@ -478,6 +481,15 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		if who := brc104CallerFrom(r.Context()); who != nil {
 			payerPubHex = strings.ToLower(strings.TrimSpace(who.Hex))
 		}
+	} else if len(entry.Manifest.RoyaltySplits) == 0 && strings.TrimSpace(r.Header.Get(market.CreditTabHeader)) != "" && a.broker != nil {
+		var tabOK bool
+		tabPay, tabOK = a.prepareCreditTabBoxPayment(w, r, entry)
+		if !tabOK {
+			return
+		}
+		txid = tabPay.res.Tab.FundingTxID
+		paidSats = entry.Manifest.CallPriceSats
+		payerPubHex = strings.ToLower(strings.TrimSpace(tabPay.voucher.BuyerPub))
 	} else {
 		challenge := map[string]any{
 			"skill":         entry.Name,
@@ -499,6 +511,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 	wasmBytes, err := a.mem.DecryptPublishedSkillWasm(r.Context(), entry)
 	if err != nil {
 		a.abortPreparedBRC105Payment(prep, "skill_load_failed")
+		a.abortCreditTabBoxPayment(tabPay)
 		a.writeHostedSkillLoadError(w, err)
 		return
 	}
@@ -515,7 +528,62 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 		paidSats:    paidSats,
 		buyerPubHex: payerPubHex,
 		prepPay:     prep,
+		tabPay:      tabPay,
 	})
+}
+
+type preparedTabBoxPayment struct {
+	voucher market.TabSpendVoucher
+	res     store.SellerTabReserveResult
+}
+
+func (a *App) prepareCreditTabBoxPayment(w http.ResponseWriter, r *http.Request, entry *memory.PublishedSkillEntry) (*preparedTabBoxPayment, bool) {
+	voucher, err := market.DecodeTabSpendHeader(r.Header.Get(market.CreditTabHeader))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tab_invalid", "reason": err.Error()})
+		return nil, false
+	}
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		if !strings.EqualFold(voucher.BuyerPub, who.Hex) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "tab_caller_mismatch", "reason": "tab buyerPub does not match BRC-104 caller"})
+			return nil, false
+		}
+	}
+	res, rErr := a.broker.VerifyAndReserveTabVoucher(voucher, "box", entry.Name, entry.Manifest.CallPriceSats)
+	if rErr != nil {
+		code := http.StatusBadRequest
+		errCode := "tab_invalid"
+		switch {
+		case errors.Is(rErr, store.ErrCreditTabNotFound):
+			code = http.StatusPaymentRequired
+			errCode = "tab_not_found"
+		case errors.Is(rErr, store.ErrCreditTabExpired):
+			code = http.StatusPaymentRequired
+			errCode = "tab_expired"
+		case errors.Is(rErr, store.ErrCreditTabInsufficient):
+			code = http.StatusPaymentRequired
+			errCode = "tab_insufficient"
+		case errors.Is(rErr, store.ErrCreditTabCallInFlight), errors.Is(rErr, store.ErrCreditTabCallConflict):
+			code = http.StatusConflict
+			errCode = "tab_call_conflict"
+		}
+		writeJSON(w, code, map[string]string{"error": errCode, "reason": rErr.Error()})
+		return nil, false
+	}
+	if res.AlreadyCommitted && len(res.CachedResponse) > 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(market.CreditTabRemainingHeader, strconv.FormatUint(res.RemainingAfter, 10))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(res.CachedResponse)
+		return nil, false
+	}
+	return &preparedTabBoxPayment{voucher: voucher, res: res}, true
+}
+
+func (a *App) abortCreditTabBoxPayment(tp *preparedTabBoxPayment) {
+	if tp != nil && a.broker != nil {
+		a.broker.AbortTabVoucher(tp.voucher.TabID, tp.voucher.CallNonce)
+	}
 }
 
 type hostedExecParams struct {
@@ -527,6 +595,7 @@ type hostedExecParams struct {
 	paidSats    uint64
 	buyerPubHex string
 	prepPay     *preparedBRC105Payment
+	tabPay      *preparedTabBoxPayment
 }
 
 func (a *App) writeHostedSkillLoadError(w http.ResponseWriter, err error) {
@@ -565,29 +634,27 @@ func preparedPaymentProofMeta(prep *preparedBRC105Payment) (vout uint32, beefHex
 func (a *App) attachHostedBoxPayeeProof(
 	ctx context.Context,
 	execRes *sandbox.ExecuteResult,
-	prep *preparedBRC105Payment,
-	buyerPubHex string,
-	derivSuffix string,
+	senderKey, buyerPubHex, derivPrefix, derivSuffix string,
 	canSignPayee bool,
 ) {
-	if execRes == nil || execRes.Receipt == nil || prep == nil || !canSignPayee {
+	if execRes == nil || execRes.Receipt == nil || !canSignPayee {
 		return
 	}
-	if prep.pay.DerivationPrefix == "" || derivSuffix == "" {
+	if derivPrefix == "" || derivSuffix == "" {
 		return
 	}
-	senderKey := strings.TrimSpace(prep.pay.SenderIdentityKey)
-	if senderKey == "" {
-		senderKey = strings.TrimSpace(buyerPubHex)
+	sender := strings.TrimSpace(senderKey)
+	if sender == "" {
+		sender = strings.TrimSpace(buyerPubHex)
 	}
-	if senderKey == "" {
+	if sender == "" {
 		return
 	}
 	digest, dErr := execRes.Receipt.SignableDigest()
 	if dErr != nil {
 		return
 	}
-	pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(ctx, senderKey, prep.pay.DerivationPrefix, derivSuffix, digest)
+	pPub, pSig, pErr := a.mem.Chain().SignBRC29PayeeDigest(ctx, sender, derivPrefix, derivSuffix, digest)
 	if pErr != nil {
 		return
 	}
@@ -603,6 +670,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 	signPub, sErr := a.mem.SkillSignerPubHex(r.Context())
 	if sErr != nil {
 		a.abortPreparedBRC105Payment(p.prepPay, "receipt_sign_failed")
+		a.abortCreditTabBoxPayment(p.tabPay)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{
 			"error":  "receipt_sign_failed",
 			"reason": sErr.Error(),
@@ -610,6 +678,20 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	payVout, payBeefHex, derivSuffix, canSignPayee := preparedPaymentProofMeta(p.prepPay)
+	var derivPrefix, senderKey string
+	if p.prepPay != nil {
+		derivPrefix = p.prepPay.pay.DerivationPrefix
+		senderKey = p.prepPay.pay.SenderIdentityKey
+	} else if p.tabPay != nil {
+		payVout = p.tabPay.res.Tab.FundingVout
+		if len(p.tabPay.res.Tab.FundingBEEF) > 0 {
+			payBeefHex = hex.EncodeToString(p.tabPay.res.Tab.FundingBEEF)
+		}
+		derivPrefix = p.tabPay.res.Tab.DerivPrefix
+		derivSuffix = p.tabPay.res.Tab.DerivSuffix
+		senderKey = p.tabPay.res.Tab.SenderKey
+		canSignPayee = true
+	}
 	execRes, err := a.mem.SandboxEngine().Execute(r.Context(), sandbox.ExecuteRequest{
 		CapsuleHash:       entry.CommitHash,
 		CommitHash:        entry.CommitHash,
@@ -617,15 +699,15 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		WasmBytes:         wasmBytes,
 		Input:             inputBytes,
 		InputPrevalidated: true,
-		Principal:      policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
-		Network:        a.mem.Chain().Network(),
-		BuyerPubHex:    p.buyerPubHex,
-		ExecutorPub:    signPub,
-		SellerPubHex:   entry.Manifest.SellerPubHex,
-		PaymentTxID:    txid,
-		PaymentVout:    payVout,
-		PaymentBEEFHex: payBeefHex,
-		PaidSats:       paidSats,
+		Principal:         policy.Principal{Type: "Agent", ID: "hosted-skill:" + entry.Name, Level: 0},
+		Network:           a.mem.Chain().Network(),
+		BuyerPubHex:       p.buyerPubHex,
+		ExecutorPub:       signPub,
+		SellerPubHex:      entry.Manifest.SellerPubHex,
+		PaymentTxID:       txid,
+		PaymentVout:       payVout,
+		PaymentBEEFHex:    payBeefHex,
+		PaidSats:          paidSats,
 		SignDigest: func(digest []byte) ([]byte, error) {
 			_, sig, err := a.mem.SkillSignDigest(r.Context(), digest)
 			return sig, err
@@ -633,6 +715,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 	})
 	if err != nil {
 		a.abortPreparedBRC105Payment(p.prepPay, "skill_execution_failed")
+		a.abortCreditTabBoxPayment(p.tabPay)
 		sr := policy.Scrub(err.Error())
 		reason := sr.SanitizedText
 		if len(sr.BlockedRules) > 0 || reason == "" {
@@ -647,7 +730,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
-	a.attachHostedBoxPayeeProof(r.Context(), execRes, p.prepPay, p.buyerPubHex, derivSuffix, canSignPayee)
+	a.attachHostedBoxPayeeProof(r.Context(), execRes, senderKey, p.buyerPubHex, derivPrefix, derivSuffix, canSignPayee)
 	if p.prepPay != nil {
 		committedTxID, committedPaid, _, commitOK := a.commitPreparedBRC105Payment(w, r, p.prepPay)
 		if !commitOK {
@@ -655,17 +738,7 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		}
 		txid = committedTxID
 		paidSats = committedPaid
-		if a.mem.DB() != nil && paidSats > 0 {
-			if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
-				Kind:      "skill_sell",
-				SatsDelta: int64(paidSats),
-				Shard:     entry.Shard,
-				DealID:    "skill:" + txid,
-				CreatedAt: time.Now().Unix(),
-			}); eErr != nil {
-				log.Printf("server: record hosted box sell economics tx=%s: %v", txid, eErr)
-			}
-		}
+		a.recordHostedBoxSellEconomics(entry.Shard, "skill:"+txid, paidSats)
 	}
 	resp := HostedSkillInvokeResponse{
 		OK:            true,
@@ -681,8 +754,34 @@ func (a *App) executeAndRespondHostedSkill(w http.ResponseWriter, r *http.Reques
 		Receipt:       execRes.Receipt,
 		ElapsedMs:     execRes.ElapsedMs,
 	}
+	if p.tabPay != nil {
+		rawResp, _ := json.Marshal(resp)
+		remAfter, cErr := a.broker.CommitTabVoucher(p.tabPay.voucher.TabID, p.tabPay.voucher.CallNonce, rawResp)
+		if cErr != nil {
+			a.abortCreditTabBoxPayment(p.tabPay)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "tab_commit_failed", "reason": cErr.Error()})
+			return
+		}
+		a.recordHostedBoxSellEconomics(entry.Shard, "skill-tab:"+p.tabPay.voucher.TabID+":"+p.tabPay.voucher.CallNonce, paidSats)
+		w.Header().Set(market.CreditTabRemainingHeader, strconv.FormatUint(remAfter, 10))
+	}
 	if p.prepPay != nil {
 		a.storeCachedSkillExec(txid, inputHash, resp)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *App) recordHostedBoxSellEconomics(shard, dealID string, paidSats uint64) {
+	if a.mem == nil || a.mem.DB() == nil || paidSats == 0 {
+		return
+	}
+	if eErr := a.mem.DB().RecordEconomicsEvent(store.EconomicsEventRow{
+		Kind:      "skill_sell",
+		SatsDelta: int64(paidSats),
+		Shard:     shard,
+		DealID:    dealID,
+		CreatedAt: time.Now().Unix(),
+	}); eErr != nil {
+		log.Printf("server: record hosted box sell economics deal=%s: %v", dealID, eErr)
+	}
 }

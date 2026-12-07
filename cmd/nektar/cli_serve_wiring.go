@@ -67,6 +67,7 @@ func initEmbeddedHub(rt *runtimeBundle, opts serveOptions) (*hub.Node, error) {
 		EnableBweb:    true,
 		EnableFabric:  os.Getenv("NEKTAR_HUB_BRC223_UDP") != "",
 		Getenv:        os.Getenv,
+		Wallet:        rt.mem.Chain().WalletInterface(),
 		ChainTracker:  rt.mem.Chain().Tracker(),
 		HeaderHandler: rt.mem.Chain().HeaderStoreHandler(),
 	})
@@ -83,6 +84,7 @@ func wireEmbeddedHub(ctx context.Context, rt *runtimeBundle, hubNode *hub.Node, 
 	if rt.disc != nil {
 		rt.disc.SetLocalHandle(os.Getenv("NEKTAR_HANDLE"), pubURL, hubNode.DefaultBboxOffice())
 		hubNode.SetHandleResolver(rt.disc.WellKnownHandleHandler("", hubNode.DefaultBboxOffice()))
+		hubNode.SetHandleRegistrar(rt.disc.WellKnownHandleRegisterHandler("", hubNode.DefaultBboxOffice(), hubNode.BRC104Caller))
 	}
 	if rt.disc != nil && rt.mkt != nil && rt.mkt.Policy() != nil {
 		rt.disc.SetHubFeePolicy(rt.mkt.Policy().CanPayHubFee, rt.mkt.Policy().RecordHubFeeSpend)

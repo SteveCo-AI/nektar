@@ -97,11 +97,12 @@ type PurchaseRequest struct {
 	EscrowMode        bool   `json:"escrowMode,omitempty"`
 	DepositorPKH      string `json:"depositorPkh,omitempty"`
 	EscrowSellerPKH   string `json:"escrowSellerPkh,omitempty"`
-	EscrowRefundAfter uint64 `json:"escrowRefundAfter,omitempty"`
-	EscrowMaxFee      uint64 `json:"escrowMaxFee,omitempty"`
-	TS                    int64  `json:"ts,omitempty"`
-	BuyerSig              string `json:"buyerSig,omitempty"`
-	AuthenticatedBuyerPub string `json:"-"` // populated exclusively by verified BRC-104 HTTP or BRC-169 bbox caller identity
+	EscrowRefundAfter     uint64           `json:"escrowRefundAfter,omitempty"`
+	EscrowMaxFee          uint64           `json:"escrowMaxFee,omitempty"`
+	TabSpend              *TabSpendVoucher `json:"tabSpend,omitempty"`
+	TS                    int64            `json:"ts,omitempty"`
+	BuyerSig              string           `json:"buyerSig,omitempty"`
+	AuthenticatedBuyerPub string           `json:"-"` // populated exclusively by verified BRC-104 HTTP or BRC-169 bbox caller identity
 }
 
 // PurchaseRequestSignable is the canonical CBOR-signed payload proving buyer ownership on purchase & key re-reveal.

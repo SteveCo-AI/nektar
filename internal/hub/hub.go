@@ -25,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	bboxmod "github.com/lightwebinc/bbox/module"
 	"github.com/lightwebinc/bcommon/guard"
 	bheaders "github.com/lightwebinc/bcommon/headers"
@@ -36,6 +37,7 @@ import (
 	blogsmod "github.com/lightwebinc/blogs/module"
 	borgmod "github.com/lightwebinc/borg/module"
 	bsecretmod "github.com/lightwebinc/bsecret/module"
+	"github.com/lightwebinc/bstore/auth104"
 	"github.com/lightwebinc/bstore/storerec"
 	bstoremod "github.com/lightwebinc/bstore/module"
 	bwebmod "github.com/lightwebinc/bweb/module"
@@ -195,7 +197,11 @@ type Node struct {
 	sseTopics           *sseTopicHub
 	dynTopicSeen        map[string]time.Time
 	eventBus            *eventbus.Bus
+	auth104             *auth104.Server
+	hostWallet          sdkwallet.Interface
 	handleResolver      http.HandlerFunc
+	handleRegistrar     http.HandlerFunc
+	operatorPubKeys     map[string]bool
 	nektarMounted       *nektarmod.Mounted
 	marketLS            *bstack.MarketLookupService
 	fingerLS            *bfingermod.Service
@@ -351,6 +357,31 @@ func NewNode(cfg Config) (*Node, error) {
 			dl = policy.NewDenyListFromEnv(dataDir)
 		}
 	}
+	hostWallet := cfg.Wallet
+	if hostWallet == nil {
+		keyPath := ""
+		if strings.TrimSpace(dataDir) != "" {
+			keyPath = filepath.Join(dataDir, "hub_auth.key")
+		}
+		pw, wErr := bstack.LoadOrCreateHostProtoWallet(keyPath)
+		if wErr != nil {
+			_ = oes.Close()
+			return cleanOnErr(fmt.Errorf("hub: init BRC-104 host wallet: %w", wErr))
+		}
+		hostWallet = pw
+	}
+	opPubs := parseOperatorPubKeys(cfg.OperatorPubKeys, getenv("OVERLAY_OPERATOR_PUBKEYS"))
+	authSrv, aErr := auth104.New(modCtx, auth104.Config{
+		Wallet:     hostWallet,
+		Handshakes: auth104.Budget{Rate: 100, Burst: 200},
+		PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+		Responses:  auth104.Budget{Rate: 250, Burst: 500},
+	})
+	if aErr != nil {
+		_ = oes.Close()
+		return cleanOnErr(fmt.Errorf("hub: init auth104: %w", aErr))
+	}
+
 	n := &Node{
 		net:              netName,
 		dataDir:          dataDir,
@@ -368,7 +399,11 @@ func NewNode(cfg Config) (*Node, error) {
 		propagationOff:   true,
 		guard:            newBridgeGuard(),
 		eventBus:         cfg.EventBus,
+		auth104:          authSrv,
+		hostWallet:       hostWallet,
 		handleResolver:   cfg.HandleResolver,
+		handleRegistrar:  cfg.HandleRegistrar,
+		operatorPubKeys:  opPubs,
 		topics:           make(map[string]bmodule.TopicManager),
 		prechecks:        make(map[string]oemodule.Prechecker),
 		lookups:          make(map[string]bmodule.LookupService),
@@ -806,10 +841,11 @@ func (n *Node) mountAllModules(cfg Config, getenv func(string) string, stateBase
 		if strings.TrimSpace(n.dataDir) != "" {
 			chirpDir = filepath.Join(n.dataDir, "bstore_chirp")
 		}
-		chHost, chErr := bstack.NewChirpHost(context.Background(), chirpDir, "", nil)
+		chHost, chErr := bstack.NewChirpHost(context.Background(), chirpDir, "", n.hostWallet)
 		if chErr != nil {
 			return fmt.Errorf("hub: init bstore chirp host: %w", chErr)
 		}
+		chHost.SetAuth104(n.auth104)
 		chHost.SetDenyList(n.denyList)
 		n.chirpHost = chHost
 		n.modClosers = append(n.modClosers, chHost)
@@ -1845,12 +1881,41 @@ func (n *Node) SetEventBus(bus *eventbus.Bus) {
 	n.mu.Unlock()
 }
 
+func parseOperatorPubKeys(cfgKeys []string, envRaw string) map[string]bool {
+	out := make(map[string]bool)
+	add := func(raw string) {
+		k := strings.ToLower(strings.TrimSpace(raw))
+		if k == "" {
+			return
+		}
+		if _, err := guard.ParsePubKeyHex(k); err == nil {
+			out[k] = true
+		}
+	}
+	for _, k := range cfgKeys {
+		add(k)
+	}
+	for part := range strings.SplitSeq(envRaw, ",") {
+		add(part)
+	}
+	return out
+}
+
 func (n *Node) SetHandleResolver(fn http.HandlerFunc) {
 	if n == nil {
 		return
 	}
 	n.mu.Lock()
 	n.handleResolver = fn
+	n.mu.Unlock()
+}
+
+func (n *Node) SetHandleRegistrar(fn http.HandlerFunc) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.handleRegistrar = fn
 	n.mu.Unlock()
 }
 

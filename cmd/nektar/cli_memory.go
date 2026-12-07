@@ -410,6 +410,9 @@ func cmdAnchor(args []string) error {
 	}
 	defer rt.closeFn()
 
+	if rt.mem.Chain().Network() == "testnet" && rt.mem.Chain().BalanceSats() == 0 && rt.disc != nil {
+		_, _, _ = rt.disc.EnsureTestnetStarterFuel(ctx)
+	}
 	res, err := rt.mem.AnchorShard(ctx, targetMem)
 	if err != nil {
 		return err

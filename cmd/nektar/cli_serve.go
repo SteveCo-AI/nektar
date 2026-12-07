@@ -164,11 +164,21 @@ func schedulePostBootSync(ctx, bgCtx context.Context, rt *runtimeBundle, isTxSet
 	if rt.mem.Chain().Network() != "memory" && rt.mem.Chain().BalanceSats() == 0 {
 		wg.Go(func() {
 			syncCtx, syncCancel := context.WithTimeout(bgCtx, 8*time.Second)
-			defer syncCancel()
 			if rep, sErr := rt.mem.Chain().SyncFull(syncCtx); sErr == nil && (rep.AddedOutputs > 0 || rep.ProvedTxs > 0) {
 				log.Printf("synced %s wallet: +%d UTXO(s), %d proved (balance=%d sats)", rt.mem.Chain().Network(), rep.AddedOutputs, rep.ProvedTxs, rt.mem.Chain().BalanceSats())
 				if bus := rt.mem.EventBus(); bus != nil {
 					bus.Publish("wallet:sync", "wallet_sync", rep.AddedOutputs)
+				}
+			}
+			syncCancel()
+			if rt.mem.Chain().Network() == "testnet" && rt.mem.Chain().BalanceSats() == 0 && rt.disc != nil {
+				fuelCtx, fuelCancel := context.WithTimeout(bgCtx, 8*time.Second)
+				defer fuelCancel()
+				if txid, sats, fErr := rt.disc.EnsureTestnetStarterFuel(fuelCtx); fErr == nil && sats > 0 {
+					log.Printf("auto-fueled testnet wallet on cold start: +%d sats (tx %s)", sats, txid)
+					if bus := rt.mem.EventBus(); bus != nil {
+						bus.Publish("wallet:funded", "wallet_funded", sats)
+					}
 				}
 			}
 		})

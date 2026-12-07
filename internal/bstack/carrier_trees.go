@@ -180,6 +180,7 @@ type CarrierPostage struct {
 
 	// Monotonic generation-guarded persistence so SQLite SaveState can run outside p.mu
 	// (when SaveFlushInterval > 0) without stale overwrites.
+	warmMu         sync.Mutex
 	saveMu         sync.Mutex
 	appliedSaveGen uint64
 	nextSaveGen    uint64
@@ -768,6 +769,11 @@ func DeriveCarrierFundingLock(ctx context.Context, w sdkwallet.Interface, params
 // wait on a cold funding transaction or block confirmation.
 func (p *CarrierPostage) WarmStock(ctx context.Context, protoWallet sdkwallet.Interface) error {
 	if p == nil || protoWallet == nil || p.cfg.Fund == nil {
+		return nil
+	}
+	p.warmMu.Lock()
+	defer p.warmMu.Unlock()
+	if p.PostageDepth() > 0 {
 		return nil
 	}
 	p.mu.Lock()

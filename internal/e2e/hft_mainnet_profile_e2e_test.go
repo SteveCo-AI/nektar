@@ -388,10 +388,11 @@ func openHFTNode(t *testing.T, ctx context.Context, opts hftNodeOpts) *hftNode {
 
 	disc := discovery.New(mem, hubURLs, nil)
 	br := market.NewBroker(mem, eng, disc, market.BrokerConfig{
-		Handle:         name + "@nektar.hft",
-		BboxOffice:     bboxOffice,
-		CollectTimeout: 4 * time.Second,
-		GraceTimeout:   60 * time.Millisecond,
+		Handle:           name + "@nektar.hft",
+		BboxOffice:       bboxOffice,
+		EnableCreditTabs: true,
+		CollectTimeout:   4 * time.Second,
+		GraceTimeout:     60 * time.Millisecond,
 	})
 	eng.SetBroker(br)
 	t.Cleanup(market.AttachTestWorkflows(br))

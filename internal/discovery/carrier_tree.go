@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/chainhash"
@@ -49,6 +50,7 @@ type FundingTreeState struct {
 // CarrierTreeManager wraps bstack.CarrierPostage (lightwebinc/bcommon/producer.Trees + bcommon/funding.Tree)
 // for Nektar market carrier postage (`tm_nektar_*`).
 type CarrierTreeManager struct {
+	warmMu    sync.Mutex
 	postage   *bstack.CarrierPostage
 	port      *chain.Port
 	db        *store.DB
@@ -66,18 +68,24 @@ func NewCarrierTreeManager(port *chain.Port, db *store.DB, signer *nwallet.Marke
 		idPub = port.IdentityPubHex()
 	}
 
+	treeWidth := DefaultFundingTreeWidth
+	if port != nil && port.Network() == "memory" {
+		// Synthetic in-memory testchains stamp MerklePaths synchronously on broadcast, so module.go's
+		// unmined 32-output bound never applies and 256-slot trees avoid mid-burst rollover txs.
+		treeWidth = 256
+	}
 	m := &CarrierTreeManager{
 		port:   port,
 		db:     db,
 		signer: signer,
-		width:  DefaultFundingTreeWidth,
+		width:  treeWidth,
 	}
 
 	m.postage = bstack.NewCarrierPostage(bstack.CarrierPostageConfig{
 		IdentityPubHex: idPub,
 		Params:         bstack.MarketCarrierParams,
 		Topic:          "tm_nektar",
-		Width:          DefaultFundingTreeWidth,
+		Width:          treeWidth,
 		Ahead:          DefaultFundingTreeAheadThreshold,
 		Fund:           m.fundCarrierTree,
 		LookupProof: func(ctx context.Context, txid string) (*transaction.MerklePath, uint32, bool) {
@@ -141,7 +149,7 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 			count = 16
 		}
 	}
-	if count >= bstack.MaxUnminedFundingTreeOutputs {
+	if m.port.Network() != "memory" && count >= bstack.MaxUnminedFundingTreeOutputs {
 		count = bstack.MaxUnminedFundingTreeOutputs - 1
 	}
 	outputs := make([]*transaction.TransactionOutput, count)
@@ -183,6 +191,10 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 }
 
 func (m *CarrierTreeManager) walletInterface() (sdkwallet.Interface, string, error) {
+	if m.signer != nil && (m.port == nil || m.port.WalletMode() != "client") {
+		pw, err := m.signer.ProtoWallet()
+		return pw, m.signer.PubHex(), err
+	}
 	if m.port != nil && m.port.WalletInterface() != nil {
 		return m.port.WalletInterface(), m.port.IdentityPubHex(), nil
 	}
@@ -193,13 +205,22 @@ func (m *CarrierTreeManager) walletInterface() (sdkwallet.Interface, string, err
 	return nil, "", errors.New("discovery: carrier tree requires BRC-100 wallet or signing key")
 }
 
+// PostageDepth returns total remaining nk\x02 carrier slots across active and Held trees.
+func (m *CarrierTreeManager) PostageDepth() int {
+	if m == nil || m.postage == nil {
+		return 0
+	}
+	return m.postage.PostageDepth()
+}
+
 // WarmStock pre-warms the active funding.Tree on boot so the first MintCarrier allocates in memory.
 func (m *CarrierTreeManager) WarmStock(ctx context.Context) error {
 	if m == nil || m.postage == nil {
 		return errors.New("discovery: carrier tree requires chain port and signing key")
 	}
-	cur, _, _ := m.postage.Snapshot()
-	if cur != nil && cur.Remaining() > 0 {
+	m.warmMu.Lock()
+	defer m.warmMu.Unlock()
+	if m.postage.PostageDepth() > 0 {
 		return nil
 	}
 	pw, idPubHex, err := m.walletInterface()

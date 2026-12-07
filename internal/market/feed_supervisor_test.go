@@ -2,6 +2,7 @@ package market
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -47,6 +48,8 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 		}
 		eng := NewEngine(mem, DefaultPolicy())
 		return mem, eng, func() {
+			_ = eng.CloseWorkflows()
+			_ = mem.Close()
 			_ = port.Close()
 			_ = db.Close()
 		}
@@ -61,14 +64,16 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sellerWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: sellerPriv,
-	})
+	sellerWallet, err := sdkwallet.NewCompletedProtoWallet(sellerPriv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sellerAuth, err := auth104.New(t.Context(), auth104.Config{Wallet: sellerWallet})
+	sellerAuth, err := auth104.New(t.Context(), auth104.Config{
+		Wallet:     sellerWallet,
+		Handshakes: auth104.Budget{Rate: 100, Burst: 200},
+		PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+		Responses:  auth104.Budget{Rate: 250, Burst: 500},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,7 +174,7 @@ func TestSubscriptionSupervisorSurvivesRestartAndSlashesDeadFeed(t *testing.T) {
 
 	// Boot #1: register active buyer subscription, stream seq 1 & 2, then shut down (simulating reboot).
 	mem1, eng1, close1 := openNode(t)
-	sellerPub := "02aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	sellerPub := hex.EncodeToString(sellerPriv.PubKey().Compressed())
 	dr := DealReceipt{
 		Version:     1,
 		DealID:      "sub-reboot-1",

@@ -665,7 +665,10 @@ func (b *Broker) peerAuth104Server() *auth104.Server {
 			ctx = context.Background()
 		}
 		if srv, err := auth104.New(ctx, auth104.Config{
-			Wallet: b.mem.Chain().WalletInterface(),
+			Wallet:     b.mem.Chain().WalletInterface(),
+			Handshakes: auth104.Budget{Rate: 100, Burst: 200},
+			PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+			Responses:  auth104.Budget{Rate: 250, Burst: 500},
 		}); err == nil {
 			b.auth104Srv = srv
 		}

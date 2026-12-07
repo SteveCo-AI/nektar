@@ -30,6 +30,17 @@ func purchaseOfferStripe(offerID string) uint32 {
 	return h % 64
 }
 
+func (b *Broker) needsColdPostageWarmup() bool {
+	if b == nil || b.disc == nil || b.engine == nil {
+		return false
+	}
+	if ct := b.disc.CarrierTree(b.engine.signer); ct != nil && ct.PostageDepth() == 0 {
+		return true
+	}
+	depths := b.PostageDepths()
+	return depths["bbox_sale"] == 0
+}
+
 // HandlePurchase validates a buyer's AtomicBEEF payment + BRC-105 replay claim and reveals the BRC-369 content key k + SPV ProofBundle.
 // Called by BOTH direct HTTP POST /v1/market/purchase AND NAT bbox inbox delivery!
 func (b *Broker) HandlePurchase(ctx context.Context, req PurchaseRequest) (*PurchaseResponse, error) {
@@ -549,11 +560,11 @@ func (b *Broker) finalizeImmediatePurchase(ctx context.Context, in purchaseFinal
 	}
 	// If this was a 0-sat cold-start seller's first earned sale, immediately auto-anchor the shard
 	// and warm nk\x02 + bb\x02 postage trees using the freshly internalized BRC-29 sats!
-	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().BalanceSats() >= 250 {
+	needAnchor := freshPB == nil && sale.Shard != ""
+	if b.mem != nil && b.mem.Chain() != nil && (needAnchor || b.needsColdPostageWarmup()) && b.mem.Chain().BalanceSats() >= 250 {
 		shardToAnchor := sale.Shard
-		needAnchor := freshPB == nil
 		b.spawnTracked(20*time.Second, func(aCtx context.Context) {
-			if needAnchor && shardToAnchor != "" {
+			if needAnchor {
 				if _, aErr := b.mem.AnchorShard(aCtx, shardToAnchor); aErr != nil {
 					log.Printf("market: post-sale auto-anchor shard %s: %v", shardToAnchor, aErr)
 				}

@@ -212,6 +212,14 @@ CREATE TABLE IF NOT EXISTS peer_interactions (
 	return st, nil
 }
 
+// Backend reports the active overlay index backend ("sqlite" on Windows).
+func (s *OverlayStore) Backend() string {
+	if s == nil || s.db == nil {
+		return ""
+	}
+	return "sqlite"
+}
+
 func (s *OverlayStore) nextScore() uint64 {
 	now := uint64(time.Now().UnixMicro())
 	for {

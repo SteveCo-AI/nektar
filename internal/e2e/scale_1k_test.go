@@ -361,23 +361,7 @@ func TestScaleShardedHubsAndHighThroughputPaidSales(t *testing.T) {
 	txsAfterBurst := countCommittedOutgoingTxs(ctx, allNodes)
 	onChainDelta := txsAfterBurst - txsBeforeBurst
 	if onChainDelta != totalSales {
-		descCounts := make(map[string]int)
-		for _, n := range allNodes {
-			if n.port.Engine() == nil {
-				continue
-			}
-			recs, _, _ := n.port.Engine().ListRecentActions(ctx, 5000, 0)
-			for _, r := range recs {
-				if r.IsOutgoing && (r.Status == nwallet.StatusCompleted || r.Status == nwallet.StatusUnproven) {
-					key := r.Description
-					if idx := strings.Index(key, "off-"); idx > 0 {
-						key = key[:idx] + "off-*"
-					}
-					descCounts[key]++
-				}
-			}
-		}
-		t.Fatalf("expected strict 1 on-chain tx per sale (%d), got %d outgoing txs (before=%d after=%d breakdown=%v)", totalSales, onChainDelta, txsBeforeBurst, txsAfterBurst, descCounts)
+		t.Fatalf("expected strict 1 on-chain tx per sale (%d), got %d outgoing txs", totalSales, onChainDelta)
 	}
 
 	// 5. Verify disjoint Hub lane sharding: no single Hub duplicated all 4 lane groups!

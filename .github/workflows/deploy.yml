@@ -234,7 +234,7 @@ jobs:
               local dropin_dir="/etc/systemd/system/${unit}.d"
               local dropin_file="${dropin_dir}/20-bbox-office.conf"
               local desired
-              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\n' "$offices")
+              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\nEnvironment="OVERLAY_AUTO_MIGRATE_PEBBLE=1"\n' "$offices")
               mkdir -p "$dropin_dir"
               if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
                 printf '%s\n' "$desired" > "$dropin_file"
@@ -390,7 +390,7 @@ jobs:
               local dropin_dir="/etc/systemd/system/${unit}.d"
               local dropin_file="${dropin_dir}/20-bbox-office.conf"
               local desired
-              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\n' "$offices")
+              desired=$(printf '[Service]\nEnvironment="BBOX_OFFICES=%s"\nEnvironment="OVERLAY_AUTO_MIGRATE_PEBBLE=1"\n' "$offices")
               mkdir -p "$dropin_dir"
               if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
                 printf '%s\n' "$desired" > "$dropin_file"

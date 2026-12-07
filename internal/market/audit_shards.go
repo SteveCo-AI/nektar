@@ -146,6 +146,12 @@ func CommitAttestationAudit(ctx context.Context, mem *memory.Service, entry Atte
 			entry.PrevAttestHash = prev
 		}
 	}
+	if !mem.HasAuditPublisher() {
+		if db := mem.DB(); db != nil && entry.AttestHash != "" {
+			_ = db.SetKV("rep_blogs_prev_hash", entry.AttestHash) //nolint:contextcheck // KV has no ctx
+		}
+		return 0, nil
+	}
 	batchRes, _, err := mem.AppendAuditEvent(ctx, entry, false)
 	if err != nil {
 		return 0, err

@@ -167,7 +167,8 @@ func (s *Service) AuditStream() (*bstack.BlogsStreamProducer, error) {
 	return prod, nil
 }
 
-func (s *Service) hasAuditPublisher() bool {
+// HasAuditPublisher reports whether an external LightBSV `blogs` topic publisher is attached.
+func (s *Service) HasAuditPublisher() bool {
 	if s == nil {
 		return false
 	}
@@ -176,6 +177,8 @@ func (s *Service) hasAuditPublisher() bool {
 	s.auditMu.RUnlock()
 	return ok
 }
+
+func (s *Service) hasAuditPublisher() bool { return s.HasAuditPublisher() }
 
 // AppendAuditEvent appends a canonical JSONL audit record onto the node's LightBSV `blogs` stream
 // (`blb\x01` carrier batch on `tm_log_nektar_nektarlogs`) and optionally flushes a mined `bla\x01`
@@ -207,10 +210,8 @@ func (s *Service) AppendAuditEvent(ctx context.Context, payload any, flushAnchor
 // EnqueueAuditEvent queues a canonical JSONL audit record into the node's bounded 50ms / 256-line
 // LightBSV `blogs` batch buffer so HFT settlement paths never block on per-event carrier minting or SQLite writes.
 func (s *Service) EnqueueAuditEvent(ctx context.Context, payload any) error {
-	if s != nil && s.port != nil && !s.hasAuditPublisher() {
-		if netName := s.port.Network(); netName == "main" || netName == "testnet" {
-			return nil
-		}
+	if s == nil || !s.hasAuditPublisher() {
+		return nil
 	}
 	prod, err := s.AuditStream()
 	if err != nil {

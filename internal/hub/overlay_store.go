@@ -4,7 +4,9 @@ package hub
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/chainhash"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	oestore "github.com/lightwebinc/overlay-engine/pkg/store"
+	_ "modernc.org/sqlite" // pure-Go SQLite driver for one-time index.sqlite -> Pebble inspection
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
@@ -113,6 +116,18 @@ func (s *OverlayStore) StatsJSON(ctx context.Context, includeFiles bool) (any, e
 	return s.Stats(ctx, includeFiles)
 }
 
+// Backend reports the active overlay index backend ("pebble" or "sqlite").
+func (s *OverlayStore) Backend() string {
+	if s == nil || s.Store == nil || s.Index == nil {
+		return ""
+	}
+	st, err := s.Index.Stats(context.Background())
+	if err != nil {
+		return ""
+	}
+	return st.Backend
+}
+
 // TombstoneTx removes all indexed topic outpoints for txid and unlinks `<txid>.beef` from disk
 // while preserving the blobless `TxMeta` + `applied` markers so BRC-88 GASP never resurrects it.
 func (s *OverlayStore) TombstoneTx(ctx context.Context, txid chainhash.Hash, topics []string) error {
@@ -208,17 +223,27 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 
 	blobsURL := get("OVERLAY_STORE_BLOBS")
 	if blobsURL == "" {
-		absBlobs, err := filepath.Abs(defaultBlobsDir)
-		if err != nil {
-			return nil, fmt.Errorf("hub overlay store: abs blobs path: %w", err)
+		absBlobs, bErr := filepath.Abs(defaultBlobsDir)
+		if bErr != nil {
+			return nil, fmt.Errorf("hub overlay store: abs blobs path: %w", bErr)
 		}
-		if err := os.MkdirAll(absBlobs, 0o700); err != nil {
-			return nil, fmt.Errorf("hub overlay store: mkdir blobs: %w", err)
+		if bErr := os.MkdirAll(absBlobs, 0o700); bErr != nil {
+			return nil, fmt.Errorf("hub overlay store: mkdir blobs: %w", bErr)
 		}
 		blobsURL = toOverlayStoreURL("file", absBlobs)
 	} else if dirPath, ok := strings.CutPrefix(blobsURL, "file://"); ok {
-		if err := os.MkdirAll(filepath.FromSlash(dirPath), 0o700); err != nil {
-			return nil, fmt.Errorf("hub overlay store: mkdir blobs: %w", err)
+		if bErr := os.MkdirAll(filepath.FromSlash(dirPath), 0o700); bErr != nil {
+			return nil, fmt.Errorf("hub overlay store: mkdir blobs: %w", bErr)
+		}
+	}
+
+	autoMigrate := strings.EqualFold(get("OVERLAY_AUTO_MIGRATE_PEBBLE"), "1") ||
+		strings.EqualFold(get("OVERLAY_AUTO_MIGRATE_PEBBLE"), "true")
+	if autoMigrate && get("OVERLAY_STORE_INDEX") == "" && strings.HasPrefix(idxURL, "sqlite://") {
+		if migratedURL, mErr := tryAutoMigrateSQLiteToPebble(ctx, defaultIdxPath, blobsURL); mErr != nil {
+			log.Printf("hub overlay store: sqlite -> pebble migration skipped (keeping sqlite): %v", mErr)
+		} else if migratedURL != "" {
+			idxURL = migratedURL
 		}
 	}
 
@@ -266,4 +291,207 @@ func OpenOverlayStoreWithEnv(ctx context.Context, defaultIdxPath, defaultBlobsDi
 		Store: st,
 		Blobs: pb,
 	}, nil
+}
+
+type sqliteSyncRow struct {
+	host  string
+	topic string
+	since float64
+}
+
+func inspectLegacySQLiteOverlayExtras(absIdx string) ([]string, []sqliteSyncRow) {
+	rawDB, err := sql.Open("sqlite", absIdx+"?_pragma=query_only(1)")
+	if err != nil {
+		return nil, nil
+	}
+	defer rawDB.Close()
+
+	var appliedTopics []string
+	if rows, qErr := rawDB.QueryContext(context.Background(), `SELECT DISTINCT topic FROM applied_transactions`); qErr == nil {
+		for rows.Next() {
+			var t string
+			if rows.Scan(&t) == nil && t != "" {
+				appliedTopics = append(appliedTopics, t)
+			}
+		}
+		_ = rows.Close()
+	}
+	var syncRows []sqliteSyncRow
+	if rows, qErr := rawDB.QueryContext(context.Background(), `SELECT host, topic, since FROM host_sync_state`); qErr == nil {
+		for rows.Next() {
+			var sr sqliteSyncRow
+			if rows.Scan(&sr.host, &sr.topic, &sr.since) == nil && sr.host != "" && sr.topic != "" {
+				syncRows = append(syncRows, sr)
+			}
+		}
+		_ = rows.Close()
+	}
+	return appliedTopics, syncRows
+}
+
+func tryAutoMigrateSQLiteToPebble(ctx context.Context, defaultIdxPath, blobsURL string) (string, error) {
+	absIdx, err := filepath.Abs(defaultIdxPath)
+	if err != nil {
+		return "", err
+	}
+	overlayDir := filepath.Dir(absIdx)
+	pebbleDir := filepath.Join(overlayDir, "pebble")
+	if info, sErr := os.Stat(pebbleDir); sErr == nil && info.IsDir() {
+		return toOverlayStoreURL("pebble", pebbleDir), nil
+	}
+	sInfo, sErr := os.Stat(absIdx)
+	if sErr != nil || sInfo.IsDir() || sInfo.Size() == 0 {
+		return "", nil
+	}
+
+	stagingDir := filepath.Join(overlayDir, "pebble.migrating")
+	_ = os.RemoveAll(stagingDir)
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return "", err
+	}
+	cleanStaging := true
+	defer func() {
+		if cleanStaging {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	appliedTopics, syncRows := inspectLegacySQLiteOverlayExtras(absIdx)
+
+	src, err := oestore.Open(ctx, oestore.Config{
+		IndexURL: toOverlayStoreURL("sqlite", absIdx),
+		BlobsURL: blobsURL,
+	})
+	if err != nil {
+		return "", err
+	}
+	dst, err := oestore.Open(ctx, oestore.Config{
+		IndexURL: toOverlayStoreURL("pebble", stagingDir),
+		BlobsURL: blobsURL,
+		WALSync:  0,
+	})
+	if err != nil {
+		_ = src.Close()
+		return "", err
+	}
+
+	topicsCount, txsCount, copyErr := copyOverlayIndexContents(ctx, src.Index, dst.Index, appliedTopics, syncRows)
+	if copyErr == nil {
+		copyErr = dst.Index.Flush()
+	}
+	if copyErr == nil {
+		copyErr = dst.Index.Sync()
+	}
+	_ = dst.Close()
+	_ = src.Close()
+	if copyErr != nil {
+		return "", copyErr
+	}
+
+	if err := os.Rename(stagingDir, pebbleDir); err != nil {
+		return "", err
+	}
+	cleanStaging = false
+	_ = os.Rename(absIdx, absIdx+".migrated-bak")
+	_ = os.Remove(absIdx + "-wal")
+	_ = os.Remove(absIdx + "-shm")
+	log.Printf("hub overlay store: migrated legacy index.sqlite -> pebble://%s (topics=%d txs=%d)", filepath.ToSlash(pebbleDir), topicsCount, txsCount)
+	return toOverlayStoreURL("pebble", pebbleDir), nil
+}
+
+func copyOverlayIndexContents(
+	ctx context.Context,
+	src, dst oestore.Index,
+	extraAppliedTopics []string,
+	syncRows []sqliteSyncRow,
+) (int, int, error) {
+	if meta, err := src.Meta(ctx); err != nil {
+		return 0, 0, err
+	} else if meta != nil {
+		if err := dst.SetMeta(ctx, *meta); err != nil {
+			return 0, 0, err
+		}
+	}
+	if tip, err := src.Tip(ctx); err != nil {
+		return 0, 0, err
+	} else if tip > 0 {
+		if err := dst.SetTip(ctx, tip); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	topics, err := src.Topics(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	allTopics := make(map[string]struct{}, len(topics)+len(extraAppliedTopics))
+	for _, topic := range topics {
+		allTopics[topic] = struct{}{}
+		if err := copyTopicRowsToPebble(ctx, src, dst, topic); err != nil {
+			return 0, 0, err
+		}
+	}
+	for _, t := range extraAppliedTopics {
+		allTopics[t] = struct{}{}
+	}
+
+	txsCount := 0
+	if err := src.Txs(ctx, func(tm oestore.TxMeta) error {
+		txsCount++
+		existing, tErr := dst.Tx(ctx, tm.Txid)
+		if tErr != nil {
+			return tErr
+		}
+		if existing == nil {
+			cp := tm
+			return dst.Insert(ctx, nil, &cp)
+		}
+		if existing.Blob != tm.Blob || existing.BlobBytes != tm.BlobBytes {
+			return dst.SetTxBlob(ctx, tm.Txid, tm.Blob, tm.BlobBytes)
+		}
+		return nil
+	}); err != nil {
+		return 0, 0, err
+	}
+
+	for topic := range allTopics {
+		applied, aErr := src.Applied(ctx, topic)
+		if aErr != nil {
+			return 0, 0, aErr
+		}
+		for _, txid := range applied {
+			if pErr := dst.PutApplied(ctx, txid, topic); pErr != nil {
+				return 0, 0, pErr
+			}
+		}
+	}
+	for _, sr := range syncRows {
+		if iErr := dst.SetInteraction(ctx, sr.host, sr.topic, sr.since); iErr != nil {
+			return 0, 0, iErr
+		}
+	}
+	return len(allTopics), txsCount, nil
+}
+
+func copyTopicRowsToPebble(ctx context.Context, src, dst oestore.Index, topic string) error {
+	return src.Rows(ctx, topic, func(rec *oestore.Record) error {
+		if rec == nil {
+			return nil
+		}
+		tm, err := src.Tx(ctx, rec.Outpoint.Txid)
+		if err != nil {
+			return err
+		}
+		cp := *rec
+		cp.Topic = topic
+		if err := dst.Insert(ctx, []*oestore.Record{&cp}, tm); err != nil {
+			return err
+		}
+		if cp.Spent && cp.SpendTxid != nil {
+			if err := dst.MarkSpent(ctx, topic, []transaction.Outpoint{cp.Outpoint}, *cp.SpendTxid); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }

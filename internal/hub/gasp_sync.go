@@ -226,6 +226,14 @@ func (n *Node) GASPSyncMetrics() (lastSyncUnix int64, lagSeconds float64, syncEr
 	return lastSyncUnix, lagSeconds, syncErrors, peerCount
 }
 
+// OverlayBackend reports the active Hub overlay outpoint index engine ("pebble" or "sqlite").
+func (n *Node) OverlayBackend() string {
+	if n == nil || n.oeStore == nil {
+		return ""
+	}
+	return n.oeStore.Backend()
+}
+
 // SSESubscriberCount returns the number of active WAN/NAT topic stream SSE subscribers.
 func (n *Node) SSESubscriberCount() int {
 	if n == nil || n.sseTopics == nil {

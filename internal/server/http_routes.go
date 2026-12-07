@@ -223,6 +223,7 @@ func (a *App) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	if a.cfg.Hub != nil {
 		lastSync, lagSec, syncErrs, peerCnt := a.cfg.Hub.GASPSyncMetrics()
 		resp["hubReady"] = a.cfg.Hub.Ready()
+		resp["overlayBackend"] = a.cfg.Hub.OverlayBackend()
 		resp["gaspPeers"] = peerCnt
 		resp["gaspLastSyncUnix"] = lastSync
 		resp["gaspLagSeconds"] = int64(lagSec)

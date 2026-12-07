@@ -71,7 +71,6 @@ var allowedPrivateKeyPkgs = map[string]bool{
 	"wallet":    true,
 	"bstack":    true,
 	"contracts": true,
-	"nmu":       true,
 	"tee":       true, // ephemeral in-RAM enclave ECDH key only (never wallet/funding keys)
 }
 

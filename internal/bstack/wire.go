@@ -1,15 +1,18 @@
 package bstack
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/lightwebinc/bcommon/carrier"
 	"github.com/lightwebinc/bcommon/cbor"
 	"github.com/lightwebinc/bcommon/record"
@@ -570,16 +573,88 @@ func SignArtifactRaw(priv *ec.PrivateKey, tag, canonCBOR []byte) (string, error)
 	return hex.EncodeToString(sig.Serialize()), nil
 }
 
-// VerifyArtifactRaw verifies a domain-separated signature over exact canonical CBOR bytes.
+const ArtifactKeyID = "artifact"
+
+var anyoneProtoWallet = sync.OnceValues(func() (*sdkwallet.ProtoWallet, error) {
+	return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypeAnyone})
+})
+
+// SignArtifactRawWithWallet signs exact canonical CBOR bytes under an explicit domain tag via
+// BRC-100 / BRC-43 ([1, "nektar"], key "artifact", CounterpartyAnyone), working identically in
+// embedded and client (BSV Desktop) wallet modes without exposing raw private keys.
+func SignArtifactRawWithWallet(ctx context.Context, w sdkwallet.Interface, tag, canonCBOR []byte) (string, error) {
+	if w == nil {
+		return "", errors.New("bstack: nil BRC-100 wallet")
+	}
+	if len(tag) == 0 || len(canonCBOR) == 0 {
+		return "", errors.New("bstack: domain tag and canonical CBOR required")
+	}
+	digest := core.DSHA256(core.Concat(tag, canonCBOR))
+	res, err := w.CreateSignature(ctx, sdkwallet.CreateSignatureArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID:   Protocol,
+			KeyID:        ArtifactKeyID,
+			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeAnyone},
+		},
+		Data: digest,
+	}, Originator)
+	if err != nil || res == nil || res.Signature == nil {
+		if err != nil {
+			return "", err
+		}
+		return "", errors.New("bstack: empty BRC-100 signature result")
+	}
+	return hex.EncodeToString(res.Signature.Serialize()), nil
+}
+
+// SignArtifactWithWallet canonically signs any registered SignedCBORArtifact via BRC-100 / BRC-43.
+func SignArtifactWithWallet(ctx context.Context, w sdkwallet.Interface, artifact any) (string, error) {
+	a, ok := artifact.(SignedCBORArtifact)
+	if !ok {
+		return "", fmt.Errorf("bstack: unregistered artifact type %T (must implement SignedCBORArtifact)", artifact)
+	}
+	canon, err := a.EncodeCanonicalCBOR()
+	if err != nil {
+		return "", err
+	}
+	return SignArtifactRawWithWallet(ctx, w, a.DomainTag(), canon)
+}
+
+// VerifyArtifactRaw verifies a domain-separated signature over exact canonical CBOR bytes,
+// checking root-key ECDSA first (for persisted .nkt capsules & ads) and BRC-43 CounterpartyAnyone
+// ([1, "nektar"], key "artifact") derived from pubHex for BRC-100 client wallets.
 func VerifyArtifactRaw(pubHex, sigHex string, tag, canonCBOR []byte) error {
 	if len(tag) == 0 || len(canonCBOR) == 0 {
 		return errors.New("bstack: domain tag and canonical CBOR required")
 	}
 	digest := core.DSHA256(core.Concat(tag, canonCBOR))
-	if err := core.FastVerifyStrictHex(pubHex, sigHex, digest); err != nil {
-		if errors.Is(err, core.ErrNonCanonicalPubKey) || errors.Is(err, core.ErrNonCanonicalDER) || errors.Is(err, core.ErrHighSSignature) {
-			return err
-		}
+	if err := core.FastVerifyStrictHex(pubHex, sigHex, digest); err == nil {
+		return nil
+	} else if errors.Is(err, core.ErrNonCanonicalPubKey) || errors.Is(err, core.ErrNonCanonicalDER) || errors.Is(err, core.ErrHighSSignature) {
+		return err
+	}
+	pub, _, err := core.ParseStrictCompressedPubKey(pubHex)
+	if err != nil {
+		return err
+	}
+	sig, err := core.ParseStrictLowSDER(sigHex)
+	if err != nil {
+		return err
+	}
+	anyone, err := anyoneProtoWallet()
+	if err != nil {
+		return errors.New("bstack: artifact signature invalid")
+	}
+	vres, vErr := anyone.VerifySignature(context.Background(), sdkwallet.VerifySignatureArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID:   Protocol,
+			KeyID:        ArtifactKeyID,
+			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: pub},
+		},
+		Data:      digest,
+		Signature: sig,
+	}, Originator)
+	if vErr != nil || vres == nil || !vres.Valid {
 		return errors.New("bstack: artifact signature invalid")
 	}
 	return nil

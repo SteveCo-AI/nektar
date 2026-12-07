@@ -178,23 +178,30 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 	return fundTx, mp, h, nil
 }
 
+func (m *CarrierTreeManager) walletInterface() (sdkwallet.Interface, string, error) {
+	if m.port != nil && m.port.WalletInterface() != nil {
+		return m.port.WalletInterface(), m.port.IdentityPubHex(), nil
+	}
+	if m.signer != nil {
+		pw, err := m.signer.ProtoWallet()
+		return pw, m.signer.PubHex(), err
+	}
+	return nil, "", errors.New("discovery: carrier tree requires BRC-100 wallet or signing key")
+}
+
 // WarmStock pre-warms the active funding.Tree on boot so the first MintCarrier allocates in memory.
 func (m *CarrierTreeManager) WarmStock(ctx context.Context) error {
-	if m == nil || m.postage == nil || m.signer == nil {
+	if m == nil || m.postage == nil {
 		return errors.New("discovery: carrier tree requires chain port and signing key")
 	}
 	cur, _, _ := m.postage.Snapshot()
 	if cur != nil && cur.Remaining() > 0 {
 		return nil
 	}
-	pw, err := m.signer.ProtoWallet()
+	pw, idPubHex, err := m.walletInterface()
 	if err != nil {
 		return err
 	}
-	// Trigger tree adoption via SpendSlot + roll Next back to 0? No: Spend(ctx, 0) or minting on first carrier.
-	// Calling SpendSlot and rewinding is unnecessary if we check wallet readiness; let's warm by allocating
-	// only when empty? Wait: WarmStock should pre-mint without burning slot 0!
-	// Even simpler: if cur == nil, SpendSlot allocates vout 0 only when MintCarrier runs, OR let's mint & Hold!
 	fundLock, err := m.deriveLock(ctx, pw)
 	if err != nil {
 		return err
@@ -208,7 +215,7 @@ func (m *CarrierTreeManager) WarmStock(ctx context.Context) error {
 		return err
 	}
 	rec := funding.Tree{
-		IdentityKeyHex: m.signer.PubHex(),
+		IdentityKeyHex: idPubHex,
 		Txid:           tx.TxID().String(),
 		RawHex:         tx.Hex(),
 		BumpHex:        funding.BumpHex(mp),
@@ -228,14 +235,14 @@ func (m *CarrierTreeManager) deriveLock(ctx context.Context, pw sdkwallet.Interf
 
 // MintCarrier encodes MarketPayload as canonical CBOR and mints a PushDrop carrier via bstack.CarrierPostage.
 func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPayload) ([]byte, string, string, error) {
-	if m == nil || m.postage == nil || m.signer == nil {
+	if m == nil || m.postage == nil {
 		return nil, "", "", errors.New("discovery: carrier tree requires chain port and signing key")
 	}
 	cborBytes, err := bstack.EncodePayload(p)
 	if err != nil {
 		return nil, "", "", err
 	}
-	pw, err := m.signer.ProtoWallet()
+	pw, _, err := m.walletInterface()
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -244,10 +251,10 @@ func (m *CarrierTreeManager) MintCarrier(ctx context.Context, p bstack.MarketPay
 
 // RetractCarrier executes the 1BSV kill-switch sweep spending (treeTxID, vout).
 func (m *CarrierTreeManager) RetractCarrier(ctx context.Context, treeTxID string, vout uint32) (string, []byte, error) {
-	if m == nil || m.postage == nil || m.signer == nil {
+	if m == nil || m.postage == nil {
 		return "", nil, errors.New("discovery: carrier tree requires chain port and signing key")
 	}
-	pw, err := m.signer.ProtoWallet()
+	pw, _, err := m.walletInterface()
 	if err != nil {
 		return "", nil, err
 	}

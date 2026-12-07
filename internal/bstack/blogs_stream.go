@@ -666,7 +666,9 @@ func (p *BlogsStreamProducer) armFlushTimerLocked() {
 
 func (p *BlogsStreamProducer) takeBufferedLocked() ([]byte, uint64) {
 	if p.bufTimer != nil {
-		p.bufTimer.Stop()
+		if p.bufTimer.Stop() {
+			p.bgWG.Done()
+		}
 		p.bufTimer = nil
 	}
 	p.bufGen++

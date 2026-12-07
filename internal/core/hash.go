@@ -44,7 +44,6 @@ var (
 	TagRepCounterV2       = []byte("nektar:rep-counter:v2")
 	TagBboxSendV1         = []byte("nektar:bbox:send:v1")
 	TagMarketPurchaseV1   = []byte("nektar:market:purchase:v1")
-	TagFeedAuthV1         = []byte("nektar:feed-auth:v1")
 	TagSaleOfferV2        = []byte("nektar:sale-offer:v2")
 	TagSaleOfferV3        = []byte("nektar:sale-offer:v3")
 	TagDealReceiptV1      = []byte("nektar:deal-receipt:v1")

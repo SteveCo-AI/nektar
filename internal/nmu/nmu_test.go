@@ -1,12 +1,9 @@
 package nmu
 
 import (
-	"errors"
 	"fmt"
 	"math"
 	"testing"
-
-	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 
 	"github.com/kryptokrates/nektar/internal/reasoning"
 )
@@ -220,60 +217,5 @@ func TestValidateOfferSpecRejectsTamperedRatesAndDeadGradeS(t *testing.T) {
 	}, 100)
 	if err == nil {
 		t.Fatal("expected Grade S without feedUrl to fail validation")
-	}
-}
-
-func TestFeedAuthReplayWindowAndBinding(t *testing.T) {
-	priv, err := ec.NewPrivateKey()
-	if err != nil {
-		t.Fatal(err)
-	}
-	now := int64(1750000000)
-	nonce := "aabbccddeeff001122334455"
-	aud := "node.example:18420"
-	pubHex, sigHex, err := SignFeedAuth(priv, "market-ops", "sub-123", now, nonce, aud)
-	if err != nil {
-		t.Fatalf("SignFeedAuth: %v", err)
-	}
-
-	// Exact time and +/-60s boundaries pass.
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now, nonce, aud); err != nil {
-		t.Fatalf("VerifyFeedAuth exact time: %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now+60, nonce, aud); err != nil {
-		t.Fatalf("VerifyFeedAuth +60s boundary: %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now-60, nonce, aud); err != nil {
-		t.Fatalf("VerifyFeedAuth -60s boundary: %v", err)
-	}
-
-	// Outside +/-60s MUST fail with ErrFeedAuthExpired (blocks captured-header replay).
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now+61, nonce, aud); !errors.Is(err, ErrFeedAuthExpired) {
-		t.Fatalf("expected ErrFeedAuthExpired at +61s, got %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now-61, nonce, aud); !errors.Is(err, ErrFeedAuthExpired) {
-		t.Fatalf("expected ErrFeedAuthExpired at -61s, got %v", err)
-	}
-
-	// Cross-shard, cross-subscription, cross-nonce, or cross-host replay MUST fail.
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-other", "sub-123", now, now, nonce, aud); !errors.Is(err, ErrFeedAuthInvalid) {
-		t.Fatalf("expected ErrFeedAuthInvalid on cross-shard replay, got %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-999", now, now, nonce, aud); !errors.Is(err, ErrFeedAuthInvalid) {
-		t.Fatalf("expected ErrFeedAuthInvalid on cross-subId replay, got %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now, "other-nonce", aud); !errors.Is(err, ErrFeedAuthInvalid) {
-		t.Fatalf("expected ErrFeedAuthInvalid on nonce mismatch, got %v", err)
-	}
-	if err := VerifyFeedAuth(pubHex, sigHex, "market-ops", "sub-123", now, now, nonce, "evil.example:18420"); !errors.Is(err, ErrFeedAuthInvalid) {
-		t.Fatalf("expected ErrFeedAuthInvalid on cross-host replay, got %v", err)
-	}
-
-	var cache FeedNonceCache
-	if !cache.Claim(pubHex, nonce, now) {
-		t.Fatal("first nonce claim should succeed")
-	}
-	if cache.Claim(pubHex, nonce, now+10) {
-		t.Fatal("duplicate nonce claim within replay window must fail")
 	}
 }

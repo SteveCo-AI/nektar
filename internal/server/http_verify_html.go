@@ -808,6 +808,8 @@ body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI'
 .bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
 .bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
 .bar button{background:var(--amber);color:#161312;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.bar .sec-btn{background:var(--surf2);color:var(--ink);border:1px solid var(--line2)}
+.drop-hint{font-size:.82rem;color:var(--mut);margin:.55rem .2rem 0}
 .card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}
 .st{display:inline-flex;align-items:center;gap:.45rem;font-size:.86rem;font-weight:600}
 .st .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
@@ -828,11 +830,14 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
   </a>
   <a href="/docs/" style="color:var(--mut);text-decoration:none;font-size:.86rem">Commands &amp; Docs</a>
 </div>
-<p class="sub">Verify any <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt. Hash links keep your token out of URL paths and Referer headers.</p>
+<p class="sub">Verify any standalone <code>.receipt.json</code> bundle file, <code>nektarr1.*</code> Memory Receipt, or <code>nektarx1.*</code> Box Receipt. Hash links keep tokens out of URL paths and Referer headers.</p>
 <div class="bar">
-  <input id="tok" placeholder="Paste nektarr1.* or nektarx1.*" />
+  <input id="tok" placeholder="Paste nektarr1.* token, or drop a .receipt.json file anywhere…" />
+  <input id="file-in" type="file" accept=".json,application/json" style="display:none" />
+  <button id="file-btn" class="sec-btn" type="button">Open .receipt.json</button>
   <button id="btn" type="button">Verify</button>
 </div>
+<p class="drop-hint">Tip: Drag and drop a <code>.receipt.json</code> file onto this page for standalone SPV + grounding verification.</p>
 <div id="out" class="card" style="display:none"></div>
 <script>
 (function(){
@@ -888,6 +893,41 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       out.innerHTML = '<span class="st red"><span class="dot"></span>Verification error</span><p class="meta">' + esc(e.message || e) + '</p>';
     }
   }
+  async function verifyBundleFile(file){
+    if (!file) return;
+    out.style.display = 'block';
+    out.innerHTML = '<p class="meta">Verifying standalone receipt bundle <code>' + esc(file.name) + '</code>…</p>';
+    try {
+      const text = await file.text();
+      const resp = await fetch('/v1/verify/bundle', { method: 'POST', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: text });
+      const data = await resp.json();
+      const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
+      const lbl = v === 'green' ? 'Verified · Anchored on BSV' : (v === 'amber' ? 'Verified · Broadcast / Signed' : 'Invalid Receipt Bundle');
+      const cites = Array.isArray(data.citations) ? data.citations : [];
+      let citesHtml = '';
+      for (const c of cites) {
+        const txInfo = c.anchorTxId ? (' · tx ' + esc(c.anchorTxId.slice(0, 16)) + '…' + (c.blockHeight > 0 ? ' · block #' + esc(c.blockHeight) : ' · broadcast')) : ' · signed draft';
+        citesHtml += '<pre>' + esc(c.shard + '#' + c.seq) + txInfo + '\n"' + esc(c.preview || '') + '"</pre>';
+      }
+      out.innerHTML = '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
+        (data.answer ? '<p class="ans">' + esc(data.answer) + '</p>' : '') +
+        citesHtml +
+        '<p class="meta">' + esc(cites.length) + ' citation(s) · ' + (data.network ? 'network: ' + esc(data.network) + ' · ' : '') + esc(data.reason || data.error || '') + '</p>' +
+        '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';
+    } catch (e) {
+      out.innerHTML = '<span class="st red"><span class="dot"></span>Bundle verification error</span><p class="meta">' + esc(e.message || e) + '</p>';
+    }
+  }
+  const fileIn = document.getElementById('file-in');
+  document.getElementById('file-btn').addEventListener('click', () => fileIn.click());
+  fileIn.addEventListener('change', () => { if (fileIn.files && fileIn.files[0]) verifyBundleFile(fileIn.files[0]); fileIn.value = ''; });
+  window.addEventListener('dragover', (e) => { e.preventDefault(); });
+  window.addEventListener('drop', (e) => {
+    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      e.preventDefault();
+      verifyBundleFile(e.dataTransfer.files[0]);
+    }
+  });
   document.getElementById('btn').addEventListener('click', runVerify);
   input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runVerify(); });
   if (window.location.hash && window.location.hash.length > 1) {

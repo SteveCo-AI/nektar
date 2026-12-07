@@ -46,6 +46,7 @@
   let drawerHistory = $state<DrawerTarget[]>([])
   let paletteOpen = $state(false)
   let incomingCapsule = $state<File | null>(null)
+  let incomingReceiptFile = $state<File | null>(null)
   let incomingFiles = $state<File[]>([])
   let dragDepth = $state(0)
   let memoriesTabRequest = $state<{ listTab: 'memories' | 'receipts'; seq: number } | null>(null)
@@ -264,6 +265,14 @@
     if (list.length === 0) return
     e.preventDefault()
     tab = 'memories'
+    const rcp = list.find((f) => {
+      const low = f.name.toLowerCase()
+      return low.endsWith('.receipt.json') || (low.includes('receipt') && low.endsWith('.json'))
+    })
+    if (rcp) {
+      incomingReceiptFile = rcp
+      return
+    }
     const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
     if (nkt) incomingCapsule = nkt
     else incomingFiles = list
@@ -319,6 +328,7 @@
 
   const dockedCount = $derived(dockedApps.filter((c) => c.docked).length)
   const detectedUndocked = $derived(dockedApps.filter((c) => c.detected && !c.docked).length)
+  const marketEnabled = $derived(Boolean(s?.marketEnabled))
   const pendingApprovals = $derived(s?.automation?.pending ?? [])
   const killSwitchOn = $derived(Boolean(s?.autonomy?.killSwitch))
   const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
@@ -387,6 +397,7 @@
       {tab}
       {live}
       network={s.network}
+      {marketEnabled}
       sats={s.treasury.sats}
       {isDesktopCustody}
       {memoryCount}
@@ -460,19 +471,19 @@
         </div>
       {/if}
 
-      {#if killSwitchOn || watchdogPaused}
+      {#if (marketEnabled && killSwitchOn) || watchdogPaused}
         <div class="global-alert bad" role="alert">
           <span>
-            <strong>{killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</strong>
-            {killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
+            <strong>{marketEnabled && killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</strong>
+            {marketEnabled && killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
           </span>
           <button type="button" class="alert-btn bad" onclick={() => void resumeSpendGuard()}>
-            {killSwitchOn ? 'Resume' : 'Reset'}
+            {marketEnabled && killSwitchOn ? 'Resume' : 'Reset'}
           </button>
         </div>
       {/if}
 
-      {#if pendingApprovals.length > 0}
+      {#if marketEnabled && pendingApprovals.length > 0}
         <div class="global-alert amber" role="status">
           <div class="ap-info">
             <strong>Approval needed:</strong>
@@ -496,15 +507,18 @@
           {s}
           {live}
           {pulse}
+          {marketEnabled}
           {dockedApps}
           initialVerifyToken={hashVerifyToken}
           {memoriesTabRequest}
           {incomingFiles}
           {incomingCapsule}
+          {incomingReceiptFile}
           onClearVerifyToken={() => (hashVerifyToken = '')}
           onClearIncoming={() => {
             incomingFiles = []
             incomingCapsule = null
+            incomingReceiptFile = null
           }}
           onNavigate={selectTab}
           onOpenRepo={openMemoryRepo}
@@ -516,7 +530,7 @@
         />
       {:else if tab === 'apps'}
         <DockView onDockChanged={() => void loadDock()} onToast={showToast} />
-      {:else if tab === 'market'}
+      {:else if tab === 'market' && marketEnabled}
         <MarketView
           {s}
           {pulse}
@@ -551,6 +565,7 @@
 
   <AppOverlays
     {dragDepth}
+    {marketEnabled}
     drawer={liveDrawer}
     fallbackReceipts={s.receipts?.list ?? []}
     {pulse}

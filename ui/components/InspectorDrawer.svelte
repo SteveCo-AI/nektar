@@ -17,6 +17,7 @@
 
   interface Props {
     target: DrawerTarget
+    marketEnabled?: boolean
     fallbackReceipts?: Receipt[]
     pulse?: PulseSignal | null
     onNavigateTarget: (next: DrawerTarget, pushHistory?: boolean) => void
@@ -32,6 +33,7 @@
 
   let {
     target,
+    marketEnabled = false,
     fallbackReceipts = [],
     pulse = null,
     onNavigateTarget,
@@ -452,7 +454,9 @@
 
       <div class="dacts">
         {#if target.kind === 'repo'}
-          <button type="button" class="btn-sec sm" onclick={() => onSell(target.repo)}>Sell</button>
+          {#if marketEnabled}
+            <button type="button" class="btn-sec sm" onclick={() => onSell(target.repo)}>Sell</button>
+          {/if}
           <button type="button" class="btn-sec sm" disabled={busy} onclick={exportCapsule}>Export .nkt</button>
         {:else if target.kind === 'memory'}
           <button

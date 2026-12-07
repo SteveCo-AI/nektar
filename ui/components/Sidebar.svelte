@@ -7,6 +7,7 @@
     tab: NavTab
     live: boolean
     network: string
+    marketEnabled?: boolean
     sats: number
     isDesktopCustody: boolean
     memoryCount: number
@@ -22,6 +23,7 @@
     tab,
     live,
     network,
+    marketEnabled = false,
     sats,
     isDesktopCustody,
     memoryCount,
@@ -160,13 +162,15 @@
         {/if}
       </button>
 
-      <button type="button" class="ni" class:active={tab === 'market'} onclick={() => onSelect('market')} title="Market">
-        <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
-          <path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
-        </svg>
-        <span class="lbl">Market</span>
-        {#if pendingApprovals > 0}<span class="badge num">{pendingApprovals}</span>{/if}
-      </button>
+      {#if marketEnabled}
+        <button type="button" class="ni" class:active={tab === 'market'} onclick={() => onSelect('market')} title="Market">
+          <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
+            <path d="M13 3L4 14h7l-1 7 9-11h-7l1-7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
+          </svg>
+          <span class="lbl">Market</span>
+          {#if pendingApprovals > 0}<span class="badge num">{pendingApprovals}</span>{/if}
+        </button>
+      {/if}
 
       <button type="button" class="ni" class:active={tab === 'wallet'} onclick={() => onSelect('wallet')} title="Wallet">
         <svg viewBox="0 0 24 24" class="ico" aria-hidden="true">
@@ -187,7 +191,7 @@
         <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
       </svg>
       <span class="lbl">Settings</span>
-      {#if connectedHubs > 0}
+      {#if marketEnabled && connectedHubs > 0}
         <span class="cnt num" title="{connectedHubs} hubs connected">{connectedHubs}</span>
       {/if}
     </button>

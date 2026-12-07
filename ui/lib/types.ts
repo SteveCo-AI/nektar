@@ -638,6 +638,7 @@ type WatchedRepoInfo = {
 
 export type State = {
   network: string
+  marketEnabled?: boolean
   model: string
   pub: string
   uptimeSec: number

@@ -89,17 +89,27 @@ export function buildAppCommands(ctx: {
   openMemoryRepo: (repo: string) => void
 }): AppCommandItem[] {
   const { s } = ctx
-  return [
+  const marketOn = Boolean(s?.marketEnabled)
+  const items: AppCommandItem[] = [
     { id: 'memories', label: 'Memories · Ask, save & import', hint: 'Workspace', run: () => ctx.openMemoriesTab('memories') },
     { id: 'receipts', label: 'All Receipts · Audit & verify', hint: 'Workspace', run: () => ctx.openMemoriesTab('receipts') },
     { id: 'apps', label: 'AI Apps (Dock, Proxy, MCP)', hint: 'Connect Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
-    { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
-    { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
-    { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') },
+    ...(marketOn
+      ? [
+          { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
+          { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
+          { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') }
+        ]
+      : []),
     { id: 'wallet', label: 'Wallet & Spending Guardrails', hint: 'Economy', run: () => ctx.setTab('wallet') },
     { id: 'deposit', label: 'Deposit / Receive BSV (QR, address, TxID)', hint: 'Wallet', run: ctx.openWalletReceive },
     { id: 'embeddings', label: 'Semantic Recall (Ollama / Embeddings)', hint: 'Settings', run: () => ctx.openSettingsSection('embeddings') },
-    { id: 'hubs', label: 'Discovery Hubs & Diagnostics', hint: 'Settings', run: () => ctx.openSettingsSection('hubs') },
+    {
+      id: 'hubs',
+      label: marketOn ? 'Discovery Hubs & Diagnostics' : 'Developer Diagnostics',
+      hint: 'Settings',
+      run: () => ctx.openSettingsSection('hubs')
+    },
     { id: 'settings', label: 'Settings, Network Switchboard & Backups', hint: 'Settings', run: () => ctx.openSettingsSection('general') },
     { id: 'docs', label: 'CLI & MCP Reference Docs ↗', hint: 'nektar.run', run: () => window.open('https://nektar.run/docs/', '_blank', 'noreferrer') },
     ...(s?.repos ?? []).map((r) => ({
@@ -109,4 +119,5 @@ export function buildAppCommands(ctx: {
       run: () => ctx.openMemoryRepo(r.repo)
     }))
   ]
+  return items
 }

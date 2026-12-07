@@ -284,12 +284,18 @@
   <header class="head">
     <div>
       <h1>Settings</h1>
-      <p class="sub">Network profile, local semantic recall, encrypted backups, and discovery Hubs.</p>
+      <p class="sub">
+        {s.marketEnabled
+          ? 'Network profile, local semantic recall, encrypted backups, and discovery Hubs.'
+          : 'Network profile, local semantic recall, encrypted backups, and diagnostics.'}
+      </p>
     </div>
     <div class="seg" role="tablist">
       <button type="button" role="tab" aria-selected={sub === 'general'} class:on={sub === 'general'} onclick={() => (sub = 'general')}>General</button>
       <button type="button" role="tab" aria-selected={sub === 'embeddings'} class:on={sub === 'embeddings'} onclick={() => (sub = 'embeddings')}>Semantic Recall</button>
-      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>Hubs &amp; Diagnostics</button>
+      <button type="button" role="tab" aria-selected={sub === 'hubs'} class:on={sub === 'hubs'} onclick={() => (sub = 'hubs')}>
+        {s.marketEnabled ? 'Hubs & Diagnostics' : 'Diagnostics'}
+      </button>
     </div>
   </header>
 
@@ -471,6 +477,7 @@
       {/if}
     </section>
   {:else}
+    {#if s.marketEnabled}
     <section class="card-block">
       <div class="block-head">
         <div>
@@ -543,6 +550,7 @@
         <button type="button" class="btn-sec sm" onclick={() => void copyCmd(selfHostCmd)}>Copy</button>
       </div>
     </section>
+    {/if}
 
     <!-- Collapsed Developer Diagnostics Accordion (Telemetry + Raw State JSON) -->
     <section class="card-block">

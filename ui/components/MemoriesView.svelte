@@ -40,11 +40,13 @@
     s: State
     live: boolean
     pulse: PulseSignal | null
+    marketEnabled?: boolean
     dockedApps?: DockClient[]
     initialVerifyToken?: string
     memoriesTabRequest?: { listTab: 'memories' | 'receipts'; seq: number } | null
     incomingFiles?: File[]
     incomingCapsule?: File | null
+    incomingReceiptFile?: File | null
     onClearVerifyToken: () => void
     onClearIncoming: () => void
     onNavigate: (t: NavTab) => void
@@ -59,11 +61,13 @@
   let {
     s,
     live,
+    marketEnabled = false,
     dockedApps = [],
     initialVerifyToken = '',
     memoriesTabRequest = null,
     incomingFiles = [],
     incomingCapsule = null,
+    incomingReceiptFile = null,
     onClearVerifyToken,
     onClearIncoming,
     onNavigate,
@@ -126,6 +130,7 @@
   let capTarget = $state('')
   let capSelectedEntry = $state<RepoTreeEntry | null>(null)
   let capsulePickerEl = $state<HTMLInputElement | null>(null)
+  let receiptPickerEl = $state<HTMLInputElement | null>(null)
 
   let lastMemoriesTabSeq = 0
   $effect(() => {
@@ -151,6 +156,14 @@
       importPreview = null
       importErr = ''
       onClearIncoming()
+    }
+  })
+
+  $effect(() => {
+    if (incomingReceiptFile) {
+      const f = incomingReceiptFile
+      onClearIncoming()
+      void runVerifyBundleFile(f)
     }
   })
 
@@ -337,6 +350,73 @@
         return
       }
       verifyResult = { data, token: tok, url: knownUrl || data.receipt?.verifyUrl || `/verify#${encodeURIComponent(tok)}` }
+    } catch (e) {
+      barError = String(e)
+    } finally {
+      busy = false
+    }
+  }
+
+  async function runVerifyBundleFile(file: File) {
+    busy = true
+    barError = ''
+    try {
+      const rawText = await file.text()
+      const r = await fetch('/v1/verify/bundle', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: rawText
+      })
+      const j = (await r.json().catch(() => ({}))) as {
+        ok?: boolean
+        verdict?: string
+        reason?: string
+        error?: string
+        receiptToken?: string
+        answer?: string
+        truthNote?: string
+        citations?: Array<{
+          shard: string
+          seq: number
+          anchorTxId?: string
+          blockHeight?: number
+          unanchoredDraft?: boolean
+          preview?: string
+        }>
+      }
+      if (!r.ok && j.error) {
+        barError = j.error
+        return
+      }
+      const cites = j.citations ?? []
+      const payload: VerifyReceiptPayload = {
+        ok: j.ok,
+        kind: 'memory',
+        verdict: j.verdict ?? (j.ok ? 'green' : 'red'),
+        reason: j.reason ?? j.error,
+        truthNote: j.truthNote,
+        receiptToken: j.receiptToken,
+        citationsChecked: cites.length,
+        citationsMined: cites.filter((c) => Boolean(c.anchorTxId) && !c.unanchoredDraft).length,
+        sources: cites.map((c, idx) => ({
+          index: idx + 1,
+          shard: c.shard,
+          seq: c.seq,
+          snippet: c.preview,
+          matchedQuote: c.preview,
+          settled: Boolean(c.blockHeight && c.blockHeight > 0),
+          anchorTxid: c.anchorTxId
+        })),
+        receipt: {
+          answer: j.answer,
+          token: j.receiptToken
+        }
+      }
+      verifyResult = {
+        data: payload,
+        token: j.receiptToken ?? '',
+        url: j.receiptToken ? `/verify#${encodeURIComponent(j.receiptToken)}` : '/verify'
+      }
     } catch (e) {
       barError = String(e)
     } finally {
@@ -811,6 +891,20 @@
           {/each}
         </select>
       {/if}
+      <input
+        bind:this={receiptPickerEl}
+        type="file"
+        accept=".json,application/json"
+        style="display:none"
+        onchange={(e) => {
+          const f = (e.currentTarget as HTMLInputElement).files?.[0]
+          if (f) void runVerifyBundleFile(f)
+          ;(e.currentTarget as HTMLInputElement).value = ''
+        }}
+      />
+      <button type="button" class="btn-sec" disabled={busy} onclick={() => receiptPickerEl?.click()} title="Verify a standalone .receipt.json bundle file">
+        Verify .receipt.json
+      </button>
       <button type="submit" class="btn-pri" disabled={busy || !omniInput.trim()}>
         {#if busy}
           {isVerifyMode ? 'Checking…' : 'Proving…'}
@@ -881,7 +975,7 @@
                       <span>·</span>
                       <span class="amber num">{m.receiptCount} {m.receiptCount === 1 ? 'receipt' : 'receipts'}</span>
                     {/if}
-                    {#if m.priceSats}
+                    {#if marketEnabled && m.priceSats}
                       <span>·</span>
                       <span class="amber num">{fmtSats(m.priceSats)} sats</span>
                     {/if}
@@ -901,7 +995,9 @@
                     Receipts ({m.receiptCount})
                   </button>
                 {/if}
-                <button type="button" class="row-btn" onclick={() => onSellMemory(m.id)}>Sell</button>
+                {#if marketEnabled}
+                  <button type="button" class="row-btn" onclick={() => onSellMemory(m.id)}>Sell</button>
+                {/if}
               </div>
             </div>
           {/each}

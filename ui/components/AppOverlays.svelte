@@ -7,6 +7,7 @@
 
   interface Props {
     dragDepth: number
+    marketEnabled?: boolean
     drawer: DrawerTarget
     fallbackReceipts?: Receipt[]
     pulse?: PulseSignal | null
@@ -32,6 +33,7 @@
 
   let {
     dragDepth,
+    marketEnabled = false,
     drawer,
     fallbackReceipts = [],
     pulse = null,
@@ -59,13 +61,14 @@
 {#if dragDepth > 0}
   <div class="drop-overlay" aria-hidden="true">
     <div class="drop-card">
-      Drop <code>.nkt</code> Capsule to inspect inline, or files to import into Memories
+      Drop <code>.receipt.json</code> to verify offline, <code>.nkt</code> Capsule to inspect, or files to import into Memories
     </div>
   </div>
 {/if}
 
 <InspectorDrawer
   target={drawer}
+  {marketEnabled}
   {fallbackReceipts}
   {pulse}
   {canBack}

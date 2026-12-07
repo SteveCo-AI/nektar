@@ -70,13 +70,13 @@ go install github.com/kryptokrates/nektar/cmd/nektar@latest
 nektar serve
 ```
 
-Starts in **Memory mode** on `http://127.0.0.1:18430` (`~/.nektar/test`), auto-fetches SPV-verified Testnet starter fuel on cold start (falling back cleanly to signed local memories if offline), and runs a 20-second batch-anchor loop. *(Prefer a detached background daemon that auto-wires your installed IDEs? Run `nektar up`.)*
+Starts in **Memory mode** on `http://127.0.0.1:18430` (`~/.nektar/test`), auto-fetches SPV-verified Testnet starter fuel on cold start (falling back cleanly to signed local memories if offline), and runs a 20-second batch-anchor loop. *(If you used `install.sh` or `install.ps1`, the installer already started the background daemon via `nektar up` — skip straight to Step 3, or pass `--no-up` to install the binary only.)*
 
 ### 3. Record, Prove &amp; Verify (Zero-Trust Third-Party Demo)
 
 ```sh
-# 1. Store a memory
-nektar remember "Customer #4821 approved for $500 refund under policy v2.3"
+# 1. Store a memory (single quotes prevent shell $500 expansion in bash/zsh/PowerShell)
+nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
 
 # 2. Anchor (if not yet batch-anchored) and export a standalone proof file
 #    Fails closed listing candidates if >1 memories match
@@ -85,6 +85,8 @@ nektar prove "Customer #4821" -o receipt.json
 # 3. Hand receipt.json to anyone — verifies standalone with zero SQLite / zero daemon
 nektar verify receipt.json
 ```
+
+*(Testing completely offline without Testnet starter fuel? Start with `nektar serve -network memory`, or pass `--allow-unanchored` to `nektar prove` and verify drafts with `nektar verify --offline-structural receipt.json`. For strict production audits, pin the target network with `nektar verify -network main receipt.json`.)*
 
 ---
 
@@ -103,7 +105,7 @@ Point any MCP client at `http://127.0.0.1:18430/mcp` (or run `nektar dock` to au
 }
 ```
 
-*(For stdio clients, use `"command": "nektar", "args": ["mcp"]` — it auto-bridges to your running daemon with zero SQLite lock contention.)*
+*(For stdio clients, use `"command": "nektar", "args": ["mcp"]` — it auto-bridges to your running daemon with zero SQLite lock contention. When daemon auth is enabled — e.g. on Mainnet or non-loopback binds — pass `Authorization: Bearer <token>` from `<data-dir>/http-token`, or let `nektar dock` configure it automatically.)*
 
 ### Focused Default Surface (5 MCP Tools &middot; 10 CLI Commands)
 

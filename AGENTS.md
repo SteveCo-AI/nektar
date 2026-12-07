@@ -20,7 +20,7 @@
    - Does **not** start market brokers, Hub discovery, or trading policies unless `--enable-market` (`NEKTAR_ENABLE_MARKET=1`) is passed.
 3. **Standalone `.receipt.json` loop:**
    ```sh
-   nektar remember "Customer #4821 approved for $500 refund under policy v2.3"
+   nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
    nektar prove "Customer #4821" -o receipt.json   # fails closed if 0 or >1 fragments match (-memory/-seq to disambiguate)
    nektar verify receipt.json                      # standalone SPV + grounding check (zero SQLite, zero daemon)
    ```

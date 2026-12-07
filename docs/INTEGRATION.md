@@ -108,8 +108,8 @@ export ANTHROPIC_BASE_URL="http://127.0.0.1:18430/v1/proxy/anthropic"
 Third parties (customers, compliance auditors, CI pipelines) can verify an exported `.receipt.json` `AuditBundle` with **zero SQLite database, zero running daemon, and zero trust in the operator**:
 
 ```sh
-# 1. Record a fact
-nektar remember "Customer #4821 approved for $500 refund under policy v2.3"
+# 1. Record a fact (single quotes avoid shell $500 expansion)
+nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
 
 # 2. Anchor (if not yet batch-anchored) & export a self-contained proof bundle
 #    Fails closed if 0 or >1 fragments match (disambiguate with -memory <name> -seq <n>)

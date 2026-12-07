@@ -60,8 +60,8 @@ What default **Memory mode** does (and does *not* do):
 
 ### 2.2 Record, Prove & Verify Standalone `.receipt.json`
 ```sh
-# 1. Commit a memory (positional text or -text)
-nektar remember "Customer #4821 approved for $500 refund under policy v2.3"
+# 1. Commit a memory (positional text or -text; single quotes avoid shell $500 expansion)
+nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
 
 # 2. Auto-anchor if unanchored, ground claim, and write standalone receipt.json
 #    FAILS CLOSED listing candidates and exiting non-zero if >1 fragments match!

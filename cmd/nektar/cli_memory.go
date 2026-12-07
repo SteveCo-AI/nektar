@@ -178,7 +178,11 @@ func cmdProve(args []string) error {
 
 	bundle, err := resolveProveBundleCLI(*dataDir, *netName, reqInput)
 	if err != nil {
-		return err
+		msg := strings.TrimPrefix(err.Error(), "prove: ")
+		if dstPath != "" && dstPath != "receipt.json" {
+			msg = strings.ReplaceAll(msg, "-o receipt.json", "-o "+dstPath)
+		}
+		return errors.New(msg)
 	}
 
 	encoded, err := json.MarshalIndent(bundle, "", "  ")
@@ -209,15 +213,25 @@ func cmdProve(args []string) error {
 	}
 	fmt.Printf("✓ Wrote standalone receipt -> %s\n", dstPath)
 	fmt.Printf("  Receipt:  %s\n", bundle.ReceiptToken)
+	hasDraft := false
 	for _, ref := range bundle.Receipt.FragmentRefs {
 		key := fmt.Sprintf("%s#%d", ref.Shard, ref.Seq)
 		txNote := "signed draft"
-		if ev, ok := bundle.Citations[key]; ok && ev.Proof != nil && ev.Proof.Anchor.TxID != "" {
-			txNote = "tx " + ev.Proof.Anchor.TxID
+		if ev, ok := bundle.Citations[key]; ok {
+			if ev.UnanchoredDraft {
+				hasDraft = true
+			}
+			if ev.Proof != nil && ev.Proof.Anchor.TxID != "" {
+				txNote = "tx " + ev.Proof.Anchor.TxID
+			}
 		}
 		fmt.Printf("  Cited:    %s (%s)\n", key, txNote)
 	}
-	fmt.Printf("  Verify:   nektar verify %s\n", dstPath)
+	if hasDraft {
+		fmt.Printf("  Verify:   nektar verify --offline-structural %s\n", dstPath)
+	} else {
+		fmt.Printf("  Verify:   nektar verify %s\n", dstPath)
+	}
 	return nil
 }
 
@@ -935,6 +949,9 @@ func printAuditBundleHumanVerdict(filePath string, bundle *memory.AuditBundle, v
 			quote = quote[:120] + "…"
 		}
 		fmt.Printf("  Citation:   %s (%s)\n              %q\n", key, anchorDesc, quote)
+	}
+	if ver.CitationsDraft > 0 {
+		fmt.Printf("  Anchor:     unanchored signed draft (not yet anchored to a Bitcoin block)\n")
 	}
 	fmt.Printf("  TruthNote:  %s\n", ver.TruthNote)
 }

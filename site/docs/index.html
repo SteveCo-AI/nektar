@@ -73,7 +73,7 @@
         <div class="callout">
           <div class="callout-title">The 5-minute Provable Agent Memory loop</div>
           <ol class="callout-steps">
-            <li><span class="callout-num">1.</span><span><strong>Remember</strong> — <code>nektar remember "Customer #4821 approved for $500 refund"</code> signs and indexes a fact in local SQLite.</span></li>
+            <li><span class="callout-num">1.</span><span><strong>Remember</strong> — <code>nektar remember 'Customer #4821 approved for $500 refund'</code> signs and indexes a fact in local SQLite.</span></li>
             <li><span class="callout-num">2.</span><span><strong>Anchor</strong> — <code>nektar serve</code> batches dirty memories every 20 seconds onto Bitcoin (BSV) as tamper-evident Merkle roots.</span></li>
             <li><span class="callout-num">3.</span><span><strong>Prove &amp; Verify</strong> — <code>nektar prove "Customer #4821" -o receipt.json</code> exports a standalone proof file that any third party verifies offline via <code>nektar verify receipt.json</code> (zero SQLite, zero daemon).</span></li>
           </ol>
@@ -291,7 +291,7 @@
                   ['-memory <name>', 'Target Memory workspace (defaults to "default")'],
                   ['-public / -anchor', 'Store unencrypted for public disclosure, or force an immediate on-chain anchor']
                 ],
-                example: 'nektar remember "Customer #4821 approved for $500 refund under policy v2.3"'
+                example: "nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'"
               },
               {
                 name: 'recall',

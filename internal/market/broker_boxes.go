@@ -662,7 +662,10 @@ func (b *Broker) callHostedSkillViaBbox(
 		return nil, err
 	}
 
-	callID := randNonceHex()
+	callID, err := randNonceHex()
+	if err != nil {
+		return nil, err
+	}
 	replyCh := make(chan bstack.BboxBoxResultSpec, 1)
 	b.registerBoxCallWaiter(callID, target.payIdentityPub, replyCh)
 	defer b.unregisterBoxCallWaiter(callID)

@@ -123,7 +123,12 @@ func (b *Broker) buildOfferForWant(ctx context.Context, want bstack.WantAd, dire
 		}
 	}
 
-	offer, wireSale := b.assembleOfferAd(qctx, matched, best, pricing, saleOffer, chirpURL)
+	offer, wireSale, aErr := b.assembleOfferAd(qctx, matched, best, pricing, saleOffer, chirpURL)
+	if aErr != nil {
+		log.Printf("market: assemble offer ad want=%s failed: %v", want.WantID, aErr)
+		core.Zero32Array(&revealKey)
+		return nil, bstack.MarketPayload{}, false
+	}
 	if zkArt != nil {
 		offer.ZKScheme = zkArt.ZKScheme
 		offer.ZKProofCBOR = zkArt.ZKProofCBOR
@@ -609,14 +614,18 @@ func (b *Broker) assembleOfferAd(
 	pricing sellerQuotePricing,
 	saleOffer *contracts.KeyedSaleOffer,
 	chirpURL string,
-) (bstack.OfferAd, contracts.KeyedSaleOffer) {
+) (bstack.OfferAd, contracts.KeyedSaleOffer, error) {
 	wireSale := *saleOffer
 	if len(wireSale.CiphertextHex) > bstack.InlineOfferMaxHexLen {
 		wireSale.CiphertextHex = ""
 	}
 	saleJSON, _ := json.Marshal(wireSale)
 	payAddr, _ := b.mem.Chain().FundAddress()
-	offerID := fmt.Sprintf("off-%s-%s", shortPub(b.PubHex()), randIDHex())
+	randSuffix, rErr := randIDHex()
+	if rErr != nil {
+		return bstack.OfferAd{}, contracts.KeyedSaleOffer{}, rErr
+	}
+	offerID := fmt.Sprintf("off-%s-%s", shortPub(b.PubHex()), randSuffix)
 
 	var offerTags []string
 	if cls := sanitizeUntrusted(best.Class, 32); cls != "" {
@@ -667,7 +676,7 @@ func (b *Broker) assembleOfferAd(
 		Direct:          qctx.pubURL != "",
 		Revision:        1,
 		Exp:             time.Now().Add(30 * time.Minute).UnixMilli(),
-	}, wireSale
+	}, wireSale, nil
 }
 
 func mergeUniqueOfferDomains(wantDoms, listingDoms []string) []string {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/buildinfo"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -198,7 +200,7 @@ func (a *App) handleLineage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wantsHTML {
-		authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
+		authRequired := a.authConfigured()
 		canEdit := !authRequired || cc.IsOperator
 		a.renderLineageHistoryHTML(w, res, canEdit)
 		return
@@ -256,6 +258,35 @@ func (a *App) writeBoxReceiptVerification(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (a *App) allowVerifyIP(r *http.Request) bool {
+	return allowRateLimitedIP(&a.verifyRateMu, a.verifyRateIPs, &a.verifyRateLastPrune, extractClientIP(r), ipRateLimit{
+		limit:     60,
+		windowSec: 60,
+		maxKeys:   maxRateLimitKeys,
+	})
+}
+
+func (a *App) acquireVerifySlot(ctx context.Context) (func(), bool) {
+	if a.verifySem == nil {
+		return func() {}, true
+	}
+	select {
+	case a.verifySem <- struct{}{}:
+		return func() { <-a.verifySem }, true
+	default:
+	}
+	timer := time.NewTimer(500 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case a.verifySem <- struct{}{}:
+		return func() { <-a.verifySem }, true
+	case <-ctx.Done():
+		return nil, false
+	case <-timer.C:
+		return nil, false
+	}
+}
+
 func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	// Safe read-only CORS so /v1/embed/provenance.js can fetch public/redacted receipt JSON on any web page.
 	// Private receipts on authenticated nodes remain strictly redacted below unless authorized.
@@ -266,6 +297,16 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+	if !a.allowVerifyIP(r) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate limit exceeded"})
+		return
+	}
+	releaseVerify, ok := a.acquireVerifySlot(r.Context())
+	if !ok {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "verification capacity busy; retry shortly"})
+		return
+	}
+	defer releaseVerify()
 	a.verifyViews.Add(1)
 	tok := strings.TrimSpace(r.PathValue("token"))
 	if tok == "" {
@@ -315,8 +356,9 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
-	isAuthed := !authRequired || a.tokenMatches(a.extractToken(r), false)
+	authRequired := a.authConfigured()
+	brcAuth, brcOK := a.brc104CallerAuth(r.Context())
+	isAuthed := !authRequired || brcOK || a.tokenMatches(a.extractToken(r), false)
 	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && !isAuthed {
 		redacted := *ver.Receipt
 		redacted.Answer = "[redacted private receipt — authenticate to view plaintext]"
@@ -330,7 +372,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		ver = &verCp
 	}
 	if strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
-		canEdit := !authRequired || a.tokenMatches(a.extractToken(r), true)
+		canEdit := !authRequired || (brcOK && brcAuth.IsOperator) || a.isOperatorToken(a.extractToken(r))
 		a.renderVerifyInspectorHTML(w, r, ver, canEdit)
 		return
 	}

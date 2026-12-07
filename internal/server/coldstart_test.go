@@ -73,8 +73,11 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 	}
 	r401.Body.Close()
 
-	// 2. 1-click pairing URL `/pair?code=...` sets HttpOnly session cookie!
-	code := app.CreatePairCode()
+	// 2. 1-click pairing URL `/pair?code=...` sets HttpOnly opaque session cookie (never raw bearer token)!
+	code, err := app.CreatePairCode()
+	if err != nil {
+		t.Fatalf("CreatePairCode: %v", err)
+	}
 	noRedirClient := &http.Client{
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
@@ -86,6 +89,9 @@ func TestColdStartDashboardParityPairingAndStdioMCPBridge(t *testing.T) {
 	pResp.Body.Close()
 	if len(cookies) == 0 || cookies[0].Name != "nektar_session" || !cookies[0].HttpOnly {
 		t.Fatalf("expected HttpOnly nektar_session cookie from /pair, got %+v", cookies)
+	}
+	if !strings.HasPrefix(cookies[0].Value, browserSessionPrefix) || cookies[0].Value == "op-secret-2" || cookies[0].Value == "http-secret-1" {
+		t.Fatalf("expected opaque browser session cookie (not raw bearer token), got %q", cookies[0].Value)
 	}
 
 	// 3. GET /state with session cookie returns full Svelte 5 typed State!

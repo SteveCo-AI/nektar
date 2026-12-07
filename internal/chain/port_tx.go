@@ -143,7 +143,10 @@ func (p *Port) BuildBRC29Tx(ctx context.Context, toIdentityKey string, sats uint
 		}
 		return sr.Tx, sr.FeeSats, sr.Satoshis + sr.FeeSats, sr, true, nil
 	}
-	preB64, sufB64 := randomBRC29Nonce()
+	preB64, sufB64, rErr := randomBRC29Nonce()
+	if rErr != nil {
+		return nil, 0, 0, nil, false, rErr
+	}
 	lockScript, err := p.signer.PaymentDestination(ctx, strings.TrimSpace(toIdentityKey), preB64, sufB64)
 	if err != nil {
 		return nil, 0, 0, nil, false, err

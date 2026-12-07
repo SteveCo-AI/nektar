@@ -271,7 +271,7 @@ func redockOnNetworkSwitch(targetDir, targetURL string) string {
 		return targetURL
 	}
 	home, _ := os.UserHomeDir()
-	tok, _, _ := ResolveOrGenerateTokens(targetDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
+	tok, _, _, _ := ResolveOrGenerateTokens(targetDir, EnvAPIToken(), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
 	if info, ok := DetectLiveDaemon(targetDir); ok && info != nil {
 		if info.URL != "" {
 			targetURL = info.URL

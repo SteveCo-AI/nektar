@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"sync"
@@ -49,10 +50,10 @@ type asyncSellerRun struct {
 }
 
 type asyncStandingRun struct {
-	execID   string
-	cancel   context.CancelFunc
-	done     chan struct{}
-	eventsCh chan standingOrderEvent
+	execID string
+	cancel context.CancelFunc
+	done   chan struct{}
+	wakeCh chan struct{}
 }
 
 type asyncGuardianRun struct {
@@ -141,11 +142,13 @@ func (c *WorkflowClient) resumePersistedState() {
 		if st.ExpiresAtUnix > 0 && st.ExpiresAtUnix <= now {
 			st.Status = "expired"
 			st.UpdatedAt = now
-			_, _ = (&workflowActivities{eng: c.eng}).StandingOrderSaveState(c.runCtx, *st, true)
+			if _, sErr := (&workflowActivities{eng: c.eng}).StandingOrderSaveState(c.runCtx, *st, true); sErr != nil {
+				log.Printf("workflows: save expired standing order %s on resume: %v", st.OrderID, sErr)
+			}
 			continue
 		}
 		stCopy := *st
-		_, _ = c.StartStandingOrderAsync(c.runCtx, stCopy.OrderID, StandingOrderInput{
+		if _, sErr := c.StartStandingOrderAsync(c.runCtx, stCopy.OrderID, StandingOrderInput{
 			OrderID:     stCopy.OrderID,
 			Domains:     stCopy.Domains,
 			Query:       stCopy.Query,
@@ -155,7 +158,9 @@ func (c *WorkflowClient) resumePersistedState() {
 			TargetShard: stCopy.TargetShard,
 			MaxFills:    stCopy.MaxFills,
 			ResumeState: &stCopy,
-		})
+		}); sErr != nil {
+			log.Printf("workflows: resume standing order %s: %v", stCopy.OrderID, sErr)
+		}
 	}
 
 	if rows, err := db.ListKVPrefixRaw(escrowGuardianStatePrefix, 0); err == nil {
@@ -166,12 +171,14 @@ func (c *WorkflowClient) resumePersistedState() {
 			}
 			if gst.Status == "watching" || gst.Status == "refund_broadcast" {
 				gstCopy := gst
-				_, _ = c.StartEscrowGuardianAsync(c.runCtx, gstCopy.EscrowTxID, EscrowGuardianInput{
+				if _, gErr := c.StartEscrowGuardianAsync(c.runCtx, gstCopy.EscrowTxID, EscrowGuardianInput{
 					DealID:      gstCopy.DealID,
 					EscrowTxID:  gstCopy.EscrowTxID,
 					RefundAfter: gstCopy.RefundAfter,
 					ResumeState: &gstCopy,
-				})
+				}); gErr != nil {
+					log.Printf("workflows: resume escrow guardian %s: %v", gstCopy.EscrowTxID, gErr)
+				}
 			}
 		}
 	}
@@ -275,9 +282,14 @@ func (c *WorkflowClient) StartBuyerDealAsync(_ context.Context, wantID string, i
 			return execID, nil
 		}
 	}
+	randSfx, rErr := randIDHex()
+	if rErr != nil {
+		c.mu.Unlock()
+		return "", rErr
+	}
 	dCtx, cancel := context.WithCancel(c.runCtx)
 	run := &asyncBuyerRun{
-		execID:  "exec-" + wantID + "-" + randIDHex()[:8],
+		execID:  "exec-" + wantID + "-" + randSfx[:8],
 		cancel:  cancel,
 		done:    make(chan struct{}),
 		claimCh: make(chan ClaimSignal, 8),
@@ -356,9 +368,8 @@ func (c *WorkflowClient) DeliverBuyerKey(ctx context.Context, wantID string, sig
 		select {
 		case <-run.done:
 		default:
-			select {
-			case run.claimCh <- sig:
-			default:
+			if err := sendWorkflowSignal(ctx, run.claimCh, run.done, sig, "buyer claim "+wantID); err != nil {
+				return false, err
 			}
 			c.eng.publishDealEvent(wantID, "claim_signal")
 			return true, nil
@@ -430,9 +441,13 @@ func (c *WorkflowClient) StartSellerDealAsync(ctx context.Context, offerID strin
 		return "", err
 	}
 
+	randSfx, rErr := randIDHex()
+	if rErr != nil {
+		return "", rErr
+	}
 	sCtx, cancel := context.WithCancel(c.runCtx)
 	run := &asyncSellerRun{
-		execID: "exec-" + instID + "-" + randIDHex()[:8],
+		execID: "exec-" + instID + "-" + randSfx[:8],
 		cancel: cancel,
 		done:   make(chan struct{}),
 		payCh:  make(chan PaymentSignal, 4),
@@ -515,12 +530,10 @@ func (c *WorkflowClient) DeliverSellerPayment(ctx context.Context, offerID strin
 	if run == nil {
 		return false, fmt.Errorf("workflows: seller deal %s not active", offerID)
 	}
-	select {
-	case run.payCh <- sig:
-		return true, nil
-	default:
-		return true, nil
+	if err := sendWorkflowSignal(ctx, run.payCh, run.done, sig, "seller payment "+offerID); err != nil {
+		return false, err
 	}
+	return true, nil
 }
 
 func (c *WorkflowClient) DeliverSellerPaymentAsync(ctx context.Context, offerID string, sig PaymentSignal) (string, error) {
@@ -529,6 +542,29 @@ func (c *WorkflowClient) DeliverSellerPaymentAsync(ctx context.Context, offerID 
 		return "", err
 	}
 	return sellerWorkflowInstanceID(offerID), nil
+}
+
+func sendWorkflowSignal[T any](ctx context.Context, ch chan T, done <-chan struct{}, val T, label string) error {
+	select {
+	case ch <- val:
+		return nil
+	default:
+	}
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	select {
+	case ch <- val:
+		return nil
+	case <-done:
+		return fmt.Errorf("workflows: %s already finished", label)
+	case <-ctx.Done():
+		return fmt.Errorf("workflows: %s signal canceled: %w", label, ctx.Err())
+	case <-timer.C:
+		return fmt.Errorf("workflows: %s signal channel full", label)
+	}
 }
 
 // ConfirmSellerPayment signals a waiting SellerDeal that buyer payment reached settleDepth.
@@ -551,12 +587,10 @@ func (c *WorkflowClient) ConfirmSellerPayment(ctx context.Context, offerID strin
 	if run == nil {
 		return false, fmt.Errorf("workflows: seller deal %s not active", offerID)
 	}
-	select {
-	case run.confCh <- sig:
-		return true, nil
-	default:
-		return true, nil
+	if err := sendWorkflowSignal(ctx, run.confCh, run.done, sig, "seller confirm "+offerID); err != nil {
+		return false, err
 	}
+	return true, nil
 }
 
 func (c *WorkflowClient) ConfirmSellerPaymentAsync(ctx context.Context, offerID string, sig PaymentSignal) (string, error) {
@@ -583,13 +617,18 @@ func (c *WorkflowClient) StartStandingOrderAsync(ctx context.Context, orderID st
 			return execID, nil
 		}
 	}
-	execID := "exec-" + orderID + "-" + randIDHex()[:8]
+	randSfx, rErr := randIDHex()
+	if rErr != nil {
+		c.mu.Unlock()
+		return "", rErr
+	}
+	execID := "exec-" + orderID + "-" + randSfx[:8]
 	sCtx, cancel := context.WithCancel(c.runCtx)
 	run := &asyncStandingRun{
-		execID:   execID,
-		cancel:   cancel,
-		done:     make(chan struct{}),
-		eventsCh: make(chan standingOrderEvent, 64),
+		execID: execID,
+		cancel: cancel,
+		done:   make(chan struct{}),
+		wakeCh: make(chan struct{}, 1),
 	}
 	c.standing[orderID] = run
 	c.mu.Unlock()
@@ -607,7 +646,9 @@ func (c *WorkflowClient) StartStandingOrderAsync(ctx context.Context, orderID st
 	c.wg.Go(func() {
 		defer close(run.done)
 		defer cancel()
-		_, _ = rt.run(sCtx, run.eventsCh)
+		if _, rErr := rt.run(sCtx, run.wakeCh); rErr != nil && !errors.Is(rErr, context.Canceled) {
+			log.Printf("workflows: standing order %s exited with error: %v", orderID, rErr)
+		}
 	})
 	return execID, nil
 }
@@ -620,8 +661,7 @@ func (c *WorkflowClient) StandingOrderStatus(_ context.Context, orderID string) 
 	return c.eng.GetStandingOrderState(orderID)
 }
 
-// SignalStandingOrderOffer delivers an OfferAd to an active StandingOrder's buffered event channel.
-func (c *WorkflowClient) SignalStandingOrderOffer(_ context.Context, orderID string, off bstack.OfferAd) (bool, error) {
+func (c *WorkflowClient) deliverStandingOrderEvent(orderID string, ev standingOrderEvent) (bool, error) {
 	if !c.IsRunning() {
 		return false, errors.New("workflows: runtime not running")
 	}
@@ -634,9 +674,21 @@ func (c *WorkflowClient) SignalStandingOrderOffer(_ context.Context, orderID str
 	select {
 	case <-run.done:
 		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
-	case run.eventsCh <- standingOrderEvent{Kind: "offer", Offer: &off}:
-		return true, nil
+	default:
 	}
+	if _, err := c.eng.enqueueStandingOrderEvent(orderID, ev); err != nil {
+		return false, err
+	}
+	select {
+	case run.wakeCh <- struct{}{}:
+	default:
+	}
+	return true, nil
+}
+
+// SignalStandingOrderOffer durably enqueues an OfferAd into the StandingOrder's SQLite inbox and wakes it.
+func (c *WorkflowClient) SignalStandingOrderOffer(_ context.Context, orderID string, off bstack.OfferAd) (bool, error) {
+	return c.deliverStandingOrderEvent(orderID, standingOrderEvent{Kind: "offer", Offer: &off})
 }
 
 func (c *WorkflowClient) SignalStandingOrderOfferAsync(ctx context.Context, orderID string, off bstack.OfferAd) (string, error) {
@@ -647,42 +699,14 @@ func (c *WorkflowClient) SignalStandingOrderOfferAsync(ctx context.Context, orde
 	return orderID, nil
 }
 
-// SteerStandingOrder live-updates maxSats, pause state, or TTL on a running StandingOrder.
+// SteerStandingOrder durably enqueues a steer control event to live-update maxSats, pause state, or TTL.
 func (c *WorkflowClient) SteerStandingOrder(_ context.Context, orderID string, steer SteerStandingOrderInput) (bool, error) {
-	if !c.IsRunning() {
-		return false, errors.New("workflows: runtime not running")
-	}
-	c.mu.Lock()
-	run := c.standing[orderID]
-	c.mu.Unlock()
-	if run == nil {
-		return false, fmt.Errorf("workflows: standing order %s not active", orderID)
-	}
-	select {
-	case <-run.done:
-		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
-	case run.eventsCh <- standingOrderEvent{Kind: "steer", Steer: &steer}:
-		return true, nil
-	}
+	return c.deliverStandingOrderEvent(orderID, standingOrderEvent{Kind: "steer", Steer: &steer})
 }
 
-// CancelStandingOrder terminates a watching/paused StandingOrder cleanly.
+// CancelStandingOrder durably enqueues a cancel control event to terminate a watching/paused StandingOrder cleanly.
 func (c *WorkflowClient) CancelStandingOrder(_ context.Context, orderID, reason string) (bool, error) {
-	if !c.IsRunning() {
-		return false, errors.New("workflows: runtime not running")
-	}
-	c.mu.Lock()
-	run := c.standing[orderID]
-	c.mu.Unlock()
-	if run == nil {
-		return false, fmt.Errorf("workflows: standing order %s not active", orderID)
-	}
-	select {
-	case <-run.done:
-		return false, fmt.Errorf("workflows: standing order %s already finished", orderID)
-	case run.eventsCh <- standingOrderEvent{Kind: "cancel", Reason: reason}:
-		return true, nil
-	}
+	return c.deliverStandingOrderEvent(orderID, standingOrderEvent{Kind: "cancel", Reason: reason})
 }
 
 func escrowWorkflowInstanceID(escrowTxID string) string {
@@ -708,9 +732,14 @@ func (c *WorkflowClient) StartEscrowGuardianAsync(_ context.Context, escrowTxID 
 			return execID, nil
 		}
 	}
+	randSfx, rErr := randIDHex()
+	if rErr != nil {
+		c.mu.Unlock()
+		return "", rErr
+	}
 	gCtx, cancel := context.WithCancel(c.runCtx)
 	run := &asyncGuardianRun{
-		execID:    "exec-" + instID + "-" + randIDHex()[:8],
+		execID:    "exec-" + instID + "-" + randSfx[:8],
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		claimedCh: make(chan bool, 2),
@@ -721,7 +750,9 @@ func (c *WorkflowClient) StartEscrowGuardianAsync(_ context.Context, escrowTxID 
 	c.wg.Go(func() {
 		defer close(run.done)
 		defer cancel()
-		_, _ = c.eng.runEscrowGuardian(gCtx, cleanTxID, in, run.claimedCh)
+		if _, gErr := c.eng.runEscrowGuardian(gCtx, cleanTxID, in, run.claimedCh); gErr != nil && !errors.Is(gErr, context.Canceled) {
+			log.Printf("workflows: escrow guardian %s exited with error: %v", cleanTxID, gErr)
+		}
 	})
 	return run.execID, nil
 }
@@ -747,14 +778,21 @@ func (c *WorkflowClient) MarkEscrowGuardianClaimed(_ context.Context, escrowTxID
 		return false, nil
 	}
 	select {
+	case <-run.done:
+		return true, nil
 	case run.claimedCh <- true:
+		return true, nil
 	default:
+		// claimedCh is a 2-slot idempotent boolean channel; non-empty means already signaled.
+		if len(run.claimedCh) > 0 {
+			return true, nil
+		}
+		return false, fmt.Errorf("workflows: escrow guardian %s claim signal channel full", escrowTxID)
 	}
-	return true, nil
 }
 
 // ResolveApproval delivers an ApprovalDecision to a suspended BuyerDeal approval gate.
-func (c *WorkflowClient) ResolveApproval(_ context.Context, signalToken string, dec ApprovalDecision) error {
+func (c *WorkflowClient) ResolveApproval(ctx context.Context, signalToken string, dec ApprovalDecision) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}
@@ -765,12 +803,7 @@ func (c *WorkflowClient) ResolveApproval(_ context.Context, signalToken string, 
 		return fmt.Errorf("workflows: invalid approval signal token %q", signalToken)
 	}
 	ch := c.registerApprovalChannel(token)
-	select {
-	case ch <- dec:
-		return nil
-	default:
-		return nil
-	}
+	return sendWorkflowSignal(ctx, ch, nil, dec, "approval "+token)
 }
 
 // QueryInvocations returns active and recent deals, standing orders, and escrow guardians from nektar.sqlite.

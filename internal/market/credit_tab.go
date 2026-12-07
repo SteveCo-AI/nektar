@@ -520,7 +520,11 @@ func (b *Broker) openNewBuyerCreditTab(
 	netName string,
 	nowUnix int64,
 ) (*store.CreditTabRecord, error) {
-	tabID := "tab-" + shortPub(b.PubHex()) + "-" + randIDHex()
+	randSuffix, rErr := randIDHex()
+	if rErr != nil {
+		return nil, rErr
+	}
+	tabID := "tab-" + shortPub(b.PubHex()) + "-" + randSuffix
 	desc := fmt.Sprintf("nektar credit tab %s (%d sats)", tabID, tabSats)
 	builtTx, fee, spend, sendRes, alreadyBroadcast, bErr := b.mem.Chain().BuildBRC29Tx(ctx, payIdentityKey, tabSats, desc)
 	if bErr != nil {
@@ -670,11 +674,15 @@ func (b *Broker) signBuyerTabVoucher(
 	amountSats uint64,
 	nowUnix int64,
 ) (*TabSpendVoucher, error) {
+	nonceSuffix, rErr := randIDHex()
+	if rErr != nil {
+		return nil, rErr
+	}
 	v := TabSpendVoucher{
 		TabID:      rec.TabID,
 		BuyerPub:   strings.ToLower(b.PubHex()),
 		SellerPub:  rec.SellerPub,
-		CallNonce:  fmt.Sprintf("%d-%s", rec.CallSeq, randIDHex()),
+		CallNonce:  fmt.Sprintf("%d-%s", rec.CallSeq, nonceSuffix),
 		Kind:       kind,
 		TargetRef:  targetRef,
 		AmountSats: amountSats,

@@ -122,8 +122,13 @@ func (b *Broker) enqueueBboxOutbox(hosts []string, office, box, recipientPub str
 			kept = append(kept, it)
 		}
 	}
+	itemID, rErr := randNonceHex()
+	if rErr != nil {
+		log.Printf("market: bbox_outbox id generation failed: %v", rErr)
+		return
+	}
 	kept = append(kept, persistedBboxOutboxItem{
-		ID:           "bo-" + randNonceHex(),
+		ID:           "bo-" + itemID,
 		Hosts:        append([]string(nil), hosts...),
 		Office:       office,
 		Box:          box,

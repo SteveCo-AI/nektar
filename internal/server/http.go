@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,9 +40,11 @@ type Config struct {
 	ListenAddr        string
 	PublicURL         string
 	DataDir           string            // explicit runtime data directory (injected from CLI/config)
-	APIToken          string            // optional HTTP/agent bearer token
-	OperatorToken     string            // optional higher-privilege operator token (approvals/policies/hosts)
-	ToolProfile       string            // agent | operator (default operator)
+	APIToken            string            // optional HTTP/agent bearer token
+	OperatorToken       string            // optional higher-privilege operator token (approvals/policies/hosts)
+	OperatorPubKey      string            // optional BRC-104 compressed secp256k1 operator pubkey (NEKTAR_OPERATOR_PUBKEY)
+	AllowedAgentPubKeys []string          // optional BRC-104 compressed secp256k1 agent pubkeys (NEKTAR_ALLOWED_AGENT_PUBKEYS)
+	ToolProfile         string            // agent | operator (default operator)
 	ToolPrices        map[string]uint64 // optional BRC-105/402 satoshi price per route/tool name
 	OpenAIUpstream    string            // L0 proxy upstream (default https://api.openai.com)
 	AnthropicUpstream string            // L0 proxy upstream (default https://api.anthropic.com)
@@ -59,8 +62,15 @@ type Config struct {
 }
 
 type pairTicket struct {
-	token   string
-	expires time.Time
+	isOperator bool
+	createdAt  time.Time
+	expires    time.Time
+}
+
+type browserSession struct {
+	isOperator bool
+	createdAt  time.Time
+	expiresAt  time.Time
 }
 
 type cachedReceiptVerdict struct {
@@ -119,6 +129,14 @@ type App struct {
 
 	pairMu    sync.Mutex
 	pairCodes map[string]pairTicket
+
+	sessMu   sync.Mutex
+	sessions map[string]browserSession
+
+	verifyRateMu        sync.Mutex
+	verifyRateIPs       map[string][]int64
+	verifyRateLastPrune int64
+	verifySem           chan struct{}
 
 	faucetMu        sync.Mutex
 	faucetIPs       map[string][]int64
@@ -316,6 +334,9 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		metricsCache:    newTTLCache[string, []byte](4),
 		tickerCache:     newTTLCache[string, CommodityTickerResponse](256),
 		pairCodes:       make(map[string]pairTicket),
+		sessions:        make(map[string]browserSession),
+		verifyRateIPs:   make(map[string][]int64),
+		verifySem:       make(chan struct{}, max(runtime.GOMAXPROCS(0), 4)),
 		faucetIPs:       make(map[string][]int64),
 		oauthRegIPs:     make(map[string][]int64),
 		freeBoxIPs:      make(map[string][]int64),

@@ -51,15 +51,17 @@ func normalizeStandingOrderParams(in StandingOrderInput) standingOrderParams {
 }
 
 type standingOrderRuntime struct {
-	eng        *Engine
-	acts       *workflowActivities
-	orderID    string
-	in         StandingOrderInput
-	params     standingOrderParams
-	st         StandingOrderState
-	seenOffers map[string]bool
-	seenOrder  []string
-	stateDirty bool
+	eng             *Engine
+	acts            *workflowActivities
+	orderID         string
+	in              StandingOrderInput
+	params          standingOrderParams
+	st              StandingOrderState
+	seenOffers      map[string]bool
+	seenOrder       []string
+	stateDirty      bool
+	announcePending bool
+	announceRetries int
 }
 
 func (e *Engine) prepareStandingOrderRuntime(ctx context.Context, orderID, invID string, in StandingOrderInput) (*standingOrderRuntime, error) {
@@ -89,7 +91,8 @@ func (e *Engine) prepareStandingOrderRuntime(ctx context.Context, orderID, invID
 		}
 		rt.st.SeenOfferIDs = append([]string(nil), rt.seenOrder...)
 		if _, err := acts.StandingOrderRegisterAndAnnounce(ctx, rt.st); err != nil {
-			log.Printf("market: standing order resume announce %s: %v", orderID, err)
+			rt.announcePending = true
+			log.Printf("market: standing order resume announce %s (will retry with backoff): %v", orderID, err)
 		}
 		return rt, nil
 	}
@@ -137,12 +140,28 @@ func (e *Engine) prepareStandingOrderRuntime(ctx context.Context, orderID, invID
 		UpdatedAt:              initNow,
 	}
 	if _, err := acts.StandingOrderRegisterAndAnnounce(ctx, rt.st); err != nil {
-		log.Printf("market: standing order register/announce %s: %v", orderID, err)
+		rt.announcePending = true
+		log.Printf("market: standing order register/announce %s (will retry with backoff): %v", orderID, err)
 	}
 	return rt, nil
 }
 
-func (rt *standingOrderRuntime) run(ctx context.Context, eventsCh <-chan standingOrderEvent) (StandingOrderState, error) {
+func (rt *standingOrderRuntime) announceRetryBackoff() time.Duration {
+	switch rt.announceRetries {
+	case 0:
+		return 2 * time.Second
+	case 1:
+		return 5 * time.Second
+	case 2:
+		return 15 * time.Second
+	case 3:
+		return 30 * time.Second
+	default:
+		return 2 * time.Minute
+	}
+}
+
+func (rt *standingOrderRuntime) run(ctx context.Context, wakeCh <-chan struct{}) (StandingOrderState, error) {
 	for rt.st.Status == "watching" || rt.st.Status == "paused" {
 		nowUnix := time.Now().Unix()
 		if nowUnix >= rt.st.ExpiresAtUnix {
@@ -151,7 +170,51 @@ func (rt *standingOrderRuntime) run(ctx context.Context, eventsCh <-chan standin
 			break
 		}
 
-		ev, action := rt.nextStandingEvent(ctx, eventsCh, nowUnix)
+		batch, pErr := rt.eng.peekStandingOrderEvents(rt.orderID, rt.st.LastProcessedSeq)
+		if pErr != nil {
+			log.Printf("market: standing order peek inbox %s: %v", rt.orderID, pErr)
+		}
+		if len(batch) > 0 {
+			var ackSeq int64
+			for _, ev := range batch {
+				nowUnix = time.Now().Unix()
+				if ev.Seq > rt.st.LastProcessedSeq {
+					rt.st.LastProcessedSeq = ev.Seq
+				} else {
+					rt.st.LastProcessedSeq++
+				}
+				rt.st.WaitingSeq = int(rt.st.LastProcessedSeq + 1)
+
+				done, retErr := rt.handleStandingEvent(ctx, ev, nowUnix)
+				if retErr != nil {
+					return rt.st, retErr
+				}
+				ackSeq = rt.st.LastProcessedSeq
+				if done {
+					return rt.st, nil
+				}
+				if rt.st.Status != "watching" && rt.st.Status != "paused" {
+					break
+				}
+			}
+			// Persist durable state BEFORE acking the SQLite inbox so a crash or DB write error
+			// never acknowledges away unprocessed state transitions.
+			if rt.stateDirty {
+				if _, err := rt.acts.StandingOrderSaveState(ctx, rt.st, false); err != nil {
+					log.Printf("market: standing order save state %s: %v", rt.orderID, err)
+					continue
+				}
+				rt.stateDirty = false
+			}
+			if ackSeq > 0 {
+				if err := rt.eng.ackStandingOrderEvents(rt.orderID, ackSeq); err != nil {
+					log.Printf("market: standing order ack inbox %s up to %d: %v", rt.orderID, ackSeq, err)
+				}
+			}
+			continue
+		}
+
+		action := rt.waitStandingWake(ctx, wakeCh, nowUnix)
 		switch action {
 		case "ctx_done":
 			return rt.st, ctx.Err()
@@ -159,18 +222,6 @@ func (rt *standingOrderRuntime) run(ctx context.Context, eventsCh <-chan standin
 			continue
 		case "break":
 			goto finish
-		}
-
-		nowUnix = time.Now().Unix()
-		rt.st.LastProcessedSeq++
-		rt.st.WaitingSeq = int(rt.st.LastProcessedSeq + 1)
-
-		done, retErr := rt.handleStandingEvent(ctx, ev, nowUnix)
-		if retErr != nil {
-			return rt.st, retErr
-		}
-		if done {
-			return rt.st, nil
 		}
 	}
 
@@ -181,25 +232,17 @@ finish:
 	return rt.st, nil
 }
 
-func (rt *standingOrderRuntime) nextStandingEvent(
+func (rt *standingOrderRuntime) waitStandingWake(
 	ctx context.Context,
-	eventsCh <-chan standingOrderEvent,
+	wakeCh <-chan struct{},
 	nowUnix int64,
-) (standingOrderEvent, string) {
-	select {
-	case ev, ok := <-eventsCh:
-		if !ok {
-			return standingOrderEvent{}, "ctx_done"
-		}
-		return ev, "event"
-	default:
-	}
-
+) string {
 	if rt.stateDirty {
 		if _, err := rt.acts.StandingOrderSaveState(ctx, rt.st, false); err != nil {
 			log.Printf("market: standing order save state %s: %v", rt.orderID, err)
+		} else {
+			rt.stateDirty = false
 		}
-		rt.stateDirty = false
 	}
 
 	remaining := time.Duration(rt.st.ExpiresAtUnix-nowUnix) * time.Second
@@ -208,33 +251,46 @@ func (rt *standingOrderRuntime) nextStandingEvent(
 	}
 	waitSlice := remaining
 	isRefreshWake := false
-	if rt.st.Status == "watching" && waitSlice > 20*time.Minute {
-		waitSlice = 20 * time.Minute
-		isRefreshWake = true
+	if rt.st.Status == "watching" {
+		if rt.announcePending {
+			backoff := rt.announceRetryBackoff()
+			if backoff < waitSlice {
+				waitSlice = backoff
+				isRefreshWake = true
+			}
+		} else if waitSlice > 20*time.Minute {
+			waitSlice = 20 * time.Minute
+			isRefreshWake = true
+		}
 	}
 	timer := time.NewTimer(waitSlice)
 	defer timer.Stop()
 
 	select {
 	case <-ctx.Done():
-		return standingOrderEvent{}, "ctx_done"
-	case ev, ok := <-eventsCh:
+		return "ctx_done"
+	case _, ok := <-wakeCh:
 		if !ok {
-			return standingOrderEvent{}, "ctx_done"
+			return "ctx_done"
 		}
-		return ev, "event"
+		return "continue"
 	case <-timer.C:
 		nowAfter := time.Now().Unix()
 		if isRefreshWake && nowAfter < rt.st.ExpiresAtUnix && rt.st.Status == "watching" {
 			rt.st.UpdatedAt = nowAfter
 			if _, err := rt.acts.StandingOrderRegisterAndAnnounce(ctx, rt.st); err != nil {
-				log.Printf("market: standing order refresh announce %s: %v", rt.orderID, err)
+				rt.announcePending = true
+				rt.announceRetries++
+				log.Printf("market: standing order refresh announce %s (retry %d): %v", rt.orderID, rt.announceRetries, err)
+			} else {
+				rt.announcePending = false
+				rt.announceRetries = 0
 			}
-			return standingOrderEvent{}, "continue"
+			return "continue"
 		}
 		rt.st.Status = "expired"
 		rt.st.UpdatedAt = nowAfter
-		return standingOrderEvent{}, "break"
+		return "break"
 	}
 }
 

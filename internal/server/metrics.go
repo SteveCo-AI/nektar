@@ -452,6 +452,16 @@ func (a *App) writeHubDomainMetrics(b *strings.Builder) {
 }
 
 func (a *App) handleVerifyBadge(w http.ResponseWriter, r *http.Request) {
+	if !a.allowVerifyIP(r) {
+		http.Error(w, "rate limit exceeded", http.StatusTooManyRequests)
+		return
+	}
+	releaseVerify, ok := a.acquireVerifySlot(r.Context())
+	if !ok {
+		http.Error(w, "verification capacity busy", http.StatusTooManyRequests)
+		return
+	}
+	defer releaseVerify()
 	tok := strings.TrimSpace(r.PathValue("token"))
 	ver, err := a.mem.VerifyReceipt(r.Context(), tok)
 	label := "nektar receipt"

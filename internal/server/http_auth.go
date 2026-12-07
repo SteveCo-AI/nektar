@@ -60,36 +60,145 @@ func resolvePaywallZeroConfLimits(chainMax, chainAgg uint64, chainAnc int, pol *
 	return zeroConfMax, zeroConfAgg, maxAnc
 }
 
+const (
+	maxPendingPairCodes  = 256
+	maxBrowserSessions   = 256
+	browserSessionPrefix = "nkt_sess_"
+	browserSessionTTL    = 7 * 24 * time.Hour
+)
+
+// ErrPairCodeCapacityReached is returned when 256 unexpired pairing codes are already active,
+// preventing flooding from evicting legitimate pending operator codes.
+var ErrPairCodeCapacityReached = errors.New("server: too many active pairing codes; retry shortly")
+
 // CreatePairCode mints a single-use 5-minute operator pairing code for `GET /pair?code=...`.
 // Must only be called from startup banner or operator-authenticated routes.
-func (a *App) CreatePairCode() string {
+func (a *App) CreatePairCode() (string, error) {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		panic("server: crypto/rand failed: " + err.Error())
+		return "", fmt.Errorf("server: crypto/rand failed: %w", err)
 	}
 	code := hex.EncodeToString(b[:])
 	clear(b[:])
-	tok := a.cfg.APIToken
-	if a.cfg.OperatorToken != "" {
-		tok = a.cfg.OperatorToken
-	}
 	now := time.Now()
 	key := oauthSecretKey(code)
 	a.pairMu.Lock()
+	defer a.pairMu.Unlock()
 	for k, v := range a.pairCodes {
 		if now.After(v.expires) {
 			delete(a.pairCodes, k)
 		}
 	}
-	for len(a.pairCodes) >= 256 {
-		for k := range a.pairCodes {
-			delete(a.pairCodes, k)
-			break
+	if len(a.pairCodes) >= maxPendingPairCodes {
+		return "", ErrPairCodeCapacityReached
+	}
+	a.pairCodes[key] = pairTicket{
+		isOperator: true,
+		createdAt:  now,
+		expires:    now.Add(5 * time.Minute),
+	}
+	return code, nil
+}
+
+func (a *App) authConfigured() bool {
+	return a.cfg.APIToken != "" ||
+		a.cfg.OperatorToken != "" ||
+		strings.TrimSpace(a.cfg.OperatorPubKey) != "" ||
+		len(a.cfg.AllowedAgentPubKeys) > 0
+}
+
+// brc104CallerAuth resolves verified BRC-104 mutual authentication (`bstore/auth104`) into a
+// typed CallerAuth without requiring any static bearer token.
+//   - Node's own BRC-100 wallet identity or pinned `OperatorPubKey` -> operator (`IsOperator: true`)
+//   - Explicitly listed `AllowedAgentPubKeys` -> agent-scoped (`IsOperator: false`)
+//   - Any other BRC-104 peer (e.g. market counterparty) -> unauthorized for private admin/tool routes.
+func (a *App) brc104CallerAuth(ctx context.Context) (CallerAuth, bool) {
+	who := brc104CallerFrom(ctx)
+	if who == nil {
+		return CallerAuth{}, false
+	}
+	pub := strings.ToLower(strings.TrimSpace(who.Hex))
+	if pub == "" {
+		return CallerAuth{}, false
+	}
+	if opPub := strings.TrimSpace(a.cfg.OperatorPubKey); opPub != "" && strings.EqualFold(pub, opPub) {
+		return CallerAuth{Authenticated: true, IsOperator: true}, true
+	}
+	if a.mem != nil && a.mem.Chain() != nil {
+		if selfPub := strings.TrimSpace(a.mem.Chain().IdentityPubHex()); selfPub != "" && strings.EqualFold(pub, selfPub) {
+			return CallerAuth{Authenticated: true, IsOperator: true}, true
 		}
 	}
-	a.pairCodes[key] = pairTicket{token: tok, expires: now.Add(5 * time.Minute)}
-	a.pairMu.Unlock()
-	return code
+	for _, allowed := range a.cfg.AllowedAgentPubKeys {
+		if s := strings.TrimSpace(allowed); s != "" && strings.EqualFold(pub, s) {
+			return CallerAuth{Authenticated: true, IsOperator: false}, true
+		}
+	}
+	return CallerAuth{}, false
+}
+
+func (a *App) createBrowserSession(isOperator bool) (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("server: crypto/rand failed: %w", err)
+	}
+	raw := browserSessionPrefix + base64.RawURLEncoding.EncodeToString(b[:])
+	clear(b[:])
+	key := oauthSecretKey(raw)
+	now := time.Now()
+
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	if a.sessions == nil {
+		a.sessions = make(map[string]browserSession)
+	}
+	for k, s := range a.sessions {
+		if now.After(s.expiresAt) {
+			delete(a.sessions, k)
+		}
+	}
+	for len(a.sessions) >= maxBrowserSessions {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, s := range a.sessions {
+			if oldestKey == "" || s.createdAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = s.createdAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(a.sessions, oldestKey)
+	}
+	a.sessions[key] = browserSession{
+		isOperator: isOperator,
+		createdAt:  now,
+		expiresAt:  now.Add(browserSessionTTL),
+	}
+	return raw, nil
+}
+
+func (a *App) matchBrowserSession(raw string, requireOperator bool) (matched bool, isOp bool) {
+	if !strings.HasPrefix(raw, browserSessionPrefix) {
+		return false, false
+	}
+	key := oauthSecretKey(raw)
+	now := time.Now()
+	a.sessMu.Lock()
+	defer a.sessMu.Unlock()
+	s, ok := a.sessions[key]
+	if !ok {
+		return false, false
+	}
+	if now.After(s.expiresAt) {
+		delete(a.sessions, key)
+		return false, false
+	}
+	if requireOperator && !s.isOperator {
+		return false, false
+	}
+	return true, s.isOperator
 }
 
 func (a *App) tokenMatches(got string, requireOperator bool) bool {
@@ -102,7 +211,25 @@ func (a *App) tokenMatches(got string, requireOperator bool) bool {
 	if !requireOperator && a.cfg.APIToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.APIToken)) == 1 {
 		return true
 	}
+	if strings.HasPrefix(got, browserSessionPrefix) {
+		ok, _ := a.matchBrowserSession(got, requireOperator)
+		return ok
+	}
 	return a.matchOAuthToken(got, requireOperator)
+}
+
+func (a *App) isOperatorToken(got string) bool {
+	if got == "" || strings.HasPrefix(got, "nkt_at_") {
+		return false
+	}
+	if strings.HasPrefix(got, browserSessionPrefix) {
+		ok, isOp := a.matchBrowserSession(got, true)
+		return ok && isOp
+	}
+	if a.cfg.OperatorToken != "" {
+		return subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.OperatorToken)) == 1
+	}
+	return a.cfg.APIToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.APIToken)) == 1
 }
 
 func (a *App) extractToken(r *http.Request) string {
@@ -124,9 +251,14 @@ func attachAgentContext(ctx context.Context, r *http.Request) context.Context {
 }
 
 func (a *App) withAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.cfg.APIToken == "" && a.cfg.OperatorToken == "" {
-			// Unauthenticated bare-metal loopback: local owner context.
+	return a.withBRC104Optional(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if brcAuth, ok := a.brc104CallerAuth(r.Context()); ok {
+			ctx := attachAgentContext(WithCallerAuth(r.Context(), brcAuth), r)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		if !a.authConfigured() {
+			// Unauthenticated bare-metal loopback (dev/testnet/memory): local owner context.
 			ctx := attachAgentContext(WithCallerAuth(r.Context(), CallerAuth{Authenticated: true, IsOperator: true}), r)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
@@ -138,19 +270,31 @@ func (a *App) withAuth(next http.Handler) http.Handler {
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "unauthorized",
-				"hint":  "Pass Authorization: Bearer <token> (see ~/.nektar/http-token or startup banner), or run 'nektar up --open' for a browser session.",
+				"hint":  "Authenticate via BRC-104 (POST /.well-known/auth), pass Authorization: Bearer <token> (see ~/.nektar/http-token), or run 'nektar up --open' for a browser session.",
 			})
 			return
 		}
-		isOp := !strings.HasPrefix(tok, "nkt_at_") && (a.cfg.OperatorToken == "" || a.tokenMatches(tok, true))
+		isOp := a.isOperatorToken(tok)
 		ctx := attachAgentContext(WithCallerAuth(r.Context(), CallerAuth{Authenticated: true, IsOperator: isOp}), r)
 		next.ServeHTTP(w, r.WithContext(ctx))
-	})
+	}))
 }
 
 func (a *App) withOperatorAuth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.cfg.OperatorToken == "" && a.cfg.APIToken == "" {
+	return a.withBRC104Optional(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if brcAuth, ok := a.brc104CallerAuth(r.Context()); ok {
+			if !brcAuth.IsOperator {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error": "operator authentication required",
+					"hint":  "This action requires the operator BRC-104 identity key or operator token.",
+				})
+				return
+			}
+			ctx := attachAgentContext(WithCallerAuth(r.Context(), brcAuth), r)
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
+		if !a.authConfigured() {
 			ctx := attachAgentContext(WithCallerAuth(r.Context(), CallerAuth{Authenticated: true, IsOperator: true}), r)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
@@ -162,23 +306,22 @@ func (a *App) withOperatorAuth(next http.Handler) http.Handler {
 			if a.matchOAuthToken(tok, false) {
 				writeJSON(w, http.StatusForbidden, map[string]string{
 					"error": "operator token required",
-					"hint":  "This action requires the operator token (OAuth mcp:tools tokens cannot perform operator actions). See ~/.nektar/operator-token or run 'nektar up --open'.",
+					"hint":  "This action requires the operator BRC-104 identity or operator token (OAuth mcp:tools tokens cannot perform operator actions). See ~/.nektar/operator-token or run 'nektar up --open'.",
 				})
 				return
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{
 				"error": "operator token required",
-				"hint":  "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session.",
+				"hint":  "Authenticate via BRC-104 operator identity or pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session.",
 			})
 			return
 		}
-		needOp := a.cfg.OperatorToken != ""
-		if !a.tokenMatches(tok, needOp) {
+		if !a.isOperatorToken(tok) {
 			code := http.StatusUnauthorized
-			hint := "Pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session."
-			if needOp && a.tokenMatches(tok, false) {
+			hint := "Authenticate via BRC-104 operator identity or pass Authorization: Bearer <operator-token> (see ~/.nektar/operator-token), or run 'nektar up --open' for a browser session."
+			if a.tokenMatches(tok, false) {
 				code = http.StatusForbidden
-				hint = "This action requires the operator token (not the agent HTTP token). See ~/.nektar/operator-token or run 'nektar up --open'."
+				hint = "This action requires the operator BRC-104 identity or operator token (not the agent HTTP token). See ~/.nektar/operator-token or run 'nektar up --open'."
 			}
 			writeJSON(w, code, map[string]string{
 				"error": "operator token required",
@@ -188,10 +331,32 @@ func (a *App) withOperatorAuth(next http.Handler) http.Handler {
 		}
 		ctx := attachAgentContext(WithCallerAuth(r.Context(), CallerAuth{Authenticated: true, IsOperator: true}), r)
 		next.ServeHTTP(w, r.WithContext(ctx))
+	}))
+}
+
+func (a *App) setBrowserSessionCookie(w http.ResponseWriter, r *http.Request, sessTok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     "nektar_session",
+		Value:    sessTok,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   isHTTPSRequest(r, a.cfg.PublicURL),
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(browserSessionTTL.Seconds()),
 	})
 }
 
 func (a *App) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	if brcAuth, ok := a.brc104CallerAuth(r.Context()); ok {
+		sessTok, err := a.createBrowserSession(brcAuth.IsOperator)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session creation failed"})
+			return
+		}
+		a.setBrowserSessionCookie(w, r, sessTok)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auth": "brc104", "isOperator": brcAuth.IsOperator})
+		return
+	}
 	var in struct {
 		Token string `json:"token"`
 	}
@@ -199,23 +364,24 @@ func (a *App) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if (a.cfg.APIToken != "" || a.cfg.OperatorToken != "") && !a.tokenMatches(in.Token, false) {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{
-			"error": "invalid token",
-			"hint":  "Paste the token from ~/.nektar/operator-token (or ~/.nektar/http-token), or run 'nektar up --open' for a fresh pairing link.",
-		})
+	isOp := true
+	if a.authConfigured() {
+		if !a.tokenMatches(in.Token, false) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{
+				"error": "invalid token",
+				"hint":  "Authenticate via BRC-104, paste the token from ~/.nektar/operator-token (or ~/.nektar/http-token), or run 'nektar up --open' for a fresh pairing link.",
+			})
+			return
+		}
+		isOp = a.isOperatorToken(in.Token)
+	}
+	sessTok, err := a.createBrowserSession(isOp)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session creation failed"})
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name:     "nektar_session",
-		Value:    in.Token,
-		Path:     "/",
-		HttpOnly: true,
-		Secure:   isHTTPSRequest(r, a.cfg.PublicURL),
-		SameSite: http.SameSiteLaxMode,
-		MaxAge:   86400 * 7,
-	})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	a.setBrowserSessionCookie(w, r, sessTok)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isOperator": isOp})
 }
 
 func (a *App) handlePair(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +403,7 @@ func (a *App) handlePair(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Confirm Pairing — nektar</title></head><body><form method="POST" action="/pair"><input type="hidden" name="code" value=%q><button type="submit">Open Nektar Dashboard</button></form></body></html>`, html.EscapeString(code))
 		return
 	}
-	if strings.TrimSpace(a.cfg.APIToken) == "" && strings.TrimSpace(a.cfg.OperatorToken) == "" {
+	if !a.authConfigured() {
 		http.Redirect(w, r, "/", http.StatusFound)
 		return
 	}
@@ -265,17 +431,12 @@ a{color:#f7991b}</style></head><body><div class="box">
 </div></body></html>`)
 		return
 	}
-	if tk.token != "" {
-		http.SetCookie(w, &http.Cookie{
-			Name:     "nektar_session",
-			Value:    tk.token,
-			Path:     "/",
-			HttpOnly: true,
-			Secure:   isHTTPSRequest(r, a.cfg.PublicURL),
-			SameSite: http.SameSiteStrictMode,
-			MaxAge:   86400 * 7,
-		})
+	sessTok, err := a.createBrowserSession(tk.isOperator)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "session creation failed"})
+		return
 	}
+	a.setBrowserSessionCookie(w, r, sessTok)
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
@@ -310,13 +471,14 @@ func (a *App) handleBRC104Handshake(w http.ResponseWriter, r *http.Request) {
 // withBRC104Optional mutually authenticates and signs responses via `bstore/auth104.Server`
 // whenever the caller presents BRC-104 headers (`x-bsv-auth-request-id`), while allowing
 // unauthenticated HTTP probes / legacy direct headers to pass through cleanly.
+// Safe to nest: if a caller is already verified in ctx, passes straight through.
 func (a *App) withBRC104Optional(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if a.auth104 == nil || r.Header.Get(brc104.HeaderRequestID) == "" {
+		if a.auth104 == nil || r.Header.Get(brc104.HeaderRequestID) == "" || brc104CallerFrom(r.Context()) != nil {
 			next.ServeHTTP(w, r)
 			return
 		}
-		const maxAuthBody = 1 << 20
+		const maxAuthBody = 4 << 20
 		a.auth104.Serve(w, r, maxAuthBody, func(ctx context.Context, req *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
 			if who != nil {
 				ctx = context.WithValue(ctx, brc104CallerCtxKey{}, who)
@@ -325,6 +487,11 @@ func (a *App) withBRC104Optional(next http.Handler) http.Handler {
 			cloned.Body = io.NopCloser(bytes.NewReader(body))
 			rec := newBRC104ReplyRecorder()
 			next.ServeHTTP(rec, cloned)
+			// Forward Set-Cookie directly onto w (bstore/auth104 only signs allowlisted BRC-104 headers).
+			for _, sc := range rec.headers.Values("Set-Cookie") {
+				w.Header().Add("Set-Cookie", sc)
+			}
+			rec.headers.Del("Set-Cookie")
 			return auth104.Reply{
 				Status:  rec.status,
 				Headers: rec.headers,

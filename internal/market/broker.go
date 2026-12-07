@@ -5,6 +5,7 @@ import (
 	crand "crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/netip"
@@ -849,10 +850,10 @@ func shortPub(s string) string {
 	return s[:10]
 }
 
-func randIDHex() string {
+func randIDHex() (string, error) {
 	var b [8]byte
 	if _, err := crand.Read(b[:]); err != nil {
-		panic("market: crypto/rand failed: " + err.Error())
+		return "", fmt.Errorf("market: crypto/rand failed: %w", err)
 	}
-	return hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:]), nil
 }

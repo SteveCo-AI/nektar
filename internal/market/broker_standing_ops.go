@@ -24,7 +24,11 @@ func (b *Broker) StartStandingOrder(ctx context.Context, in StandingOrderInput) 
 		return nil, err
 	}
 	if in.OrderID == "" {
-		in.OrderID = fmt.Sprintf("so-%s-%s", shortPub(b.PubHex()), randIDHex())
+		randSuffix, rErr := randIDHex()
+		if rErr != nil {
+			return nil, rErr
+		}
+		in.OrderID = fmt.Sprintf("so-%s-%s", shortPub(b.PubHex()), randSuffix)
 	}
 	if in.MaxSats == 0 {
 		in.MaxSats = 500
@@ -176,8 +180,12 @@ func (b *Broker) PublishWantForStandingOrderNMU(ctx context.Context, st Standing
 	if q == "" {
 		q = "standing order: " + strings.Join(domains, ",")
 	}
+	wantRand, rErr := randIDHex()
+	if rErr != nil {
+		return rErr
+	}
 	want := bstack.WantAd{
-		WantID:            fmt.Sprintf("sow-%s-%s", shortPub(st.OrderID), randIDHex()[:8]),
+		WantID:            fmt.Sprintf("sow-%s-%s", shortPub(st.OrderID), wantRand[:8]),
 		Pub:               b.PubHex(),
 		Net:               b.mem.Chain().Network(),
 		Domains:           domains,

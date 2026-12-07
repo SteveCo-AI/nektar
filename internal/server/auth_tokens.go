@@ -33,20 +33,53 @@ func IsNonLoopbackListen(listenAddr string) bool {
 	return !strings.HasPrefix(a, "127.0.0.1:") && !strings.HasPrefix(a, "localhost:") && !strings.HasPrefix(a, "[::1]:")
 }
 
+// EnvAPIToken returns the configured HTTP/API bearer token, honoring NEKTAR_API_TOKEN
+// and falling back to the documented NEKTAR_HTTP_TOKEN alias so operators never accidentally
+// leave auth disabled due to env-var naming drift.
+func EnvAPIToken() string {
+	if tok := strings.TrimSpace(os.Getenv("NEKTAR_API_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("NEKTAR_HTTP_TOKEN"))
+}
+
+// IsLoopbackURL reports whether raw parses to a loopback URL (localhost, 127.0.0.1, ::1).
+func IsLoopbackURL(raw string) bool {
+	return isLoopbackURL(raw)
+}
+
+// ShouldRequireAuth reports whether the server must require authentication (BRC-104 and/or bearer tokens).
+// Auth is mandatory in containers, on non-loopback binds, behind reverse proxies (non-loopback PublicURL
+// or NEKTAR_TRUST_PROXY=1), and on BSV mainnet even when bound to loopback.
+func ShouldRequireAuth(listenAddr, publicURL, network string) bool {
+	if IsContainerEnv() || IsNonLoopbackListen(listenAddr) {
+		return true
+	}
+	if strings.TrimSpace(publicURL) != "" && !isLoopbackURL(publicURL) {
+		return true
+	}
+	if os.Getenv("NEKTAR_TRUST_PROXY") == "1" {
+		return true
+	}
+	return core.NormalizeNetwork(network) == "main"
+}
+
 // ResolveOrGenerateTokens guarantees persistent mode-0600 http-token and operator-token
-// whenever Nektar runs in a container or binds beyond loopback without explicit env tokens.
-// Explicit env tokens always win.
-func ResolveOrGenerateTokens(dataDir, apiTok, opTok string, requireAuth bool) (httpToken, operatorToken string, generated bool) {
+// whenever auth is required without explicit env tokens. Explicit env tokens always win.
+// Returns an error instead of panicking on filesystem or CSPRNG failures.
+func ResolveOrGenerateTokens(dataDir, apiTok, opTok string, requireAuth bool) (httpToken, operatorToken string, generated bool, err error) {
 	httpToken = strings.TrimSpace(apiTok)
 	operatorToken = strings.TrimSpace(opTok)
 	if !requireAuth || dataDir == "" || dataDir == ":memory:" {
-		return httpToken, operatorToken, false
+		return httpToken, operatorToken, false, nil
 	}
-	_ = os.MkdirAll(dataDir, 0o700)
+	if mkErr := os.MkdirAll(dataDir, 0o700); mkErr != nil {
+		return "", "", false, fmt.Errorf("auth: mkdir %s: %w", dataDir, mkErr)
+	}
 	if httpToken == "" {
-		tok, created, err := ReadOrCreateTokenFile(filepath.Join(dataDir, "http-token"))
-		if err != nil {
-			panic("auth: persist http-token: " + err.Error())
+		tok, created, rErr := ReadOrCreateTokenFile(filepath.Join(dataDir, "http-token"))
+		if rErr != nil {
+			return "", "", false, fmt.Errorf("auth: persist http-token: %w", rErr)
 		}
 		httpToken = tok
 		if created {
@@ -54,16 +87,16 @@ func ResolveOrGenerateTokens(dataDir, apiTok, opTok string, requireAuth bool) (h
 		}
 	}
 	if operatorToken == "" {
-		tok, created, err := ReadOrCreateTokenFile(filepath.Join(dataDir, "operator-token"))
-		if err != nil {
-			panic("auth: persist operator-token: " + err.Error())
+		tok, created, rErr := ReadOrCreateTokenFile(filepath.Join(dataDir, "operator-token"))
+		if rErr != nil {
+			return "", "", false, fmt.Errorf("auth: persist operator-token: %w", rErr)
 		}
 		operatorToken = tok
 		if created {
 			generated = true
 		}
 	}
-	return httpToken, operatorToken, generated
+	return httpToken, operatorToken, generated, nil
 }
 
 // ReadOrCreateTokenFile atomically loads or creates a mode-0600 32-byte hex secret token file

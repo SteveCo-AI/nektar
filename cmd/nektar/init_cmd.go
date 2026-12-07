@@ -152,7 +152,7 @@ func cmdInit(args []string) error {
 	}
 
 	liveURL := core.DefaultDaemonURLForNetwork(rt.mem.Chain().Network())
-	apiTok, _, _ := server.ResolveOrGenerateTokens(rt.dataDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
+	apiTok, _, _, _ := server.ResolveOrGenerateTokens(rt.dataDir, server.EnvAPIToken(), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
 	var dockRes []dock.ApplyResult
 	if !*noDock {
 		exePath, _ := os.Executable()
@@ -269,7 +269,7 @@ func cmdSwitchNetwork(args []string) error {
 
 	spec := core.SpecForNetwork(targetNet)
 	targetURL := core.DefaultDaemonURLForNetwork(targetNet)
-	tok, _, _ := server.ResolveOrGenerateTokens(targetDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
+	tok, _, _, _ := server.ResolveOrGenerateTokens(targetDir, server.EnvAPIToken(), os.Getenv("NEKTAR_OPERATOR_TOKEN"), false)
 
 	var daemonInfo *server.DaemonInfo
 	if info, ok := server.DetectLiveDaemon(targetDir); ok && info != nil {

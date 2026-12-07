@@ -82,12 +82,12 @@ func (b *Broker) signPurchaseRequest(req *PurchaseRequest) {
 	}
 }
 
-func randNonceHex() string {
+func randNonceHex() (string, error) {
 	var b [16]byte
 	if _, err := crand.Read(b[:]); err != nil {
-		panic("market: crypto/rand failed: " + err.Error())
+		return "", fmt.Errorf("market: crypto/rand failed: %w", err)
 	}
-	return hex.EncodeToString(b[:])
+	return hex.EncodeToString(b[:]), nil
 }
 
 func (b *Broker) pruneBboxExpectedLocked(now int64) {
@@ -251,9 +251,13 @@ func (b *Broker) sendBboxCarrierMessage(ctx context.Context, in bboxSendInput) e
 		return fmt.Errorf("market: bbox proto wallet: %w", err)
 	}
 
+	nonceHex, err := randNonceHex()
+	if err != nil {
+		return err
+	}
 	innerRaw, err := json.Marshal(bboxInnerPayload{
 		DealID:  in.DealID,
-		Nonce:   randNonceHex(),
+		Nonce:   nonceHex,
 		Payload: json.RawMessage(in.BodyRaw),
 	})
 	if err != nil {

@@ -350,7 +350,7 @@ func (a *App) renderOAuthAuthorizeForm(w http.ResponseWriter, r *http.Request, a
 	}
 	tokenField := `<p style="color:#4cc26b">✓ Authenticated via active Nektar session</p>`
 	if !ar.sessAuthed {
-		tokenField = `<label style="font-size:12.5px;color:#a89a8e">Nektar access token (NEKTAR_HTTP_TOKEN)</label><input type="password" name="token" required placeholder="paste token from startup banner">`
+		tokenField = `<label style="font-size:12.5px;color:#a89a8e">Nektar access token (NEKTAR_API_TOKEN / NEKTAR_HTTP_TOKEN)</label><input type="password" name="token" required placeholder="paste token from startup banner">`
 	}
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Authorize %s — nektar</title>
 <style>body{background:#120e0c;color:#ece7e4;font:15px/1.5 system-ui,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;padding:16px}
@@ -385,7 +385,7 @@ func (a *App) handleOAuthAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request", "error_description": "unknown client_id, redirect_uri, or missing PKCE S256"})
 		return
 	}
-	authRequired := a.cfg.APIToken != "" || a.cfg.OperatorToken != ""
+	authRequired := a.authConfigured()
 	ar.sessAuthed = !authRequired || a.tokenMatches(a.extractToken(r), false)
 
 	if r.Method == http.MethodGet {

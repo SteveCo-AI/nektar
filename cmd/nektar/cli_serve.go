@@ -392,12 +392,14 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 	defer startPeriodicReconciliationFloor(ctx, st.rt, st.isTxSettled)()
 
 	app, err := server.NewApp(st.rt.mem, st.rt.mkt, server.Config{
-		ListenAddr:        st.opts.addr,
-		PublicURL:         st.pubURL,
-		DataDir:           st.rt.dataDir,
-		APIToken:          st.apiTok,
-		OperatorToken:     st.opTok,
-		ToolProfile:       envOr("NEKTAR_TOOL_PROFILE", "agent"),
+		ListenAddr:          st.opts.addr,
+		PublicURL:           st.pubURL,
+		DataDir:             st.rt.dataDir,
+		APIToken:            st.apiTok,
+		OperatorToken:       st.opTok,
+		OperatorPubKey:      strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")),
+		AllowedAgentPubKeys: parseCSVEnv("NEKTAR_ALLOWED_AGENT_PUBKEYS"),
+		ToolProfile:         envOr("NEKTAR_TOOL_PROFILE", "agent"),
 		ToolPrices:        parseToolPricesEnv(os.Getenv("NEKTAR_TOOL_PRICES")),
 		OpenAIUpstream:    os.Getenv("NEKTAR_OPENAI_UPSTREAM"),
 		AnthropicUpstream: os.Getenv("NEKTAR_ANTHROPIC_UPSTREAM"),
@@ -535,8 +537,12 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 	watchdog, backupMgr, stopSubsystems := startServeSubsystems(ctx, rt, &appRef)
 	defer stopSubsystems()
 
-	requireAuth := server.IsContainerEnv() || server.IsNonLoopbackListen(opts.addr)
-	apiTok, opTok, genTokens := server.ResolveOrGenerateTokens(rt.dataDir, os.Getenv("NEKTAR_API_TOKEN"), os.Getenv("NEKTAR_OPERATOR_TOKEN"), requireAuth)
+	pubURL := resolveServePublicURL(opts.publicURL)
+	requireAuth := server.ShouldRequireAuth(opts.addr, pubURL, rt.mem.Chain().Network())
+	apiTok, opTok, genTokens, tokErr := server.ResolveOrGenerateTokens(rt.dataDir, server.EnvAPIToken(), os.Getenv("NEKTAR_OPERATOR_TOKEN"), requireAuth)
+	if tokErr != nil {
+		return tokErr
+	}
 	wfDataDir := rt.dataDir
 	if opts.ephemeral {
 		wfDataDir = ""
@@ -557,7 +563,7 @@ func cmdServeWithContext(parentCtx context.Context, args []string) error {
 		appRef:      &appRef,
 		isTxSettled: isTxSettled,
 		localBase:   fmt.Sprintf("http://127.0.0.1:%d", portNum),
-		pubURL:      resolveServePublicURL(opts.publicURL),
+		pubURL:      pubURL,
 		apiTok:      apiTok,
 		opTok:       opTok,
 		genTokens:   genTokens,
@@ -617,8 +623,12 @@ func isStderrInteractiveTTY() bool {
 
 func printServeBanner(rt *runtimeBundle, app *server.App, b bannerArgs) {
 	pairCode := ""
-	if (b.apiTok != "" || b.opTok != "") && isStderrInteractiveTTY() {
-		pairCode = app.CreatePairCode()
+	if (b.apiTok != "" || b.opTok != "" || strings.TrimSpace(os.Getenv("NEKTAR_OPERATOR_PUBKEY")) != "") && isStderrInteractiveTTY() {
+		if code, pErr := app.CreatePairCode(); pErr == nil {
+			pairCode = code
+		} else {
+			log.Printf("serve: create startup pair code: %v", pErr)
+		}
 	}
 	feeAddr, _ := rt.mem.Chain().FundAddress()
 	bannerURL := b.actualURL

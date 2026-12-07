@@ -624,7 +624,11 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 	if len(wantDomains) > bstack.MaxDomains {
 		wantDomains = wantDomains[:bstack.MaxDomains]
 	}
-	wantID := fmt.Sprintf("want-%s-%s", shortPub(b.PubHex()), randIDHex())
+	randSuffix, rErr := randIDHex()
+	if rErr != nil {
+		return nil, rErr
+	}
+	wantID := fmt.Sprintf("want-%s-%s", shortPub(b.PubHex()), randSuffix)
 	reqZK := req.RequireZK || req.ZKOnChain
 	if !reqZK && b.engine != nil && b.engine.Policy() != nil && b.engine.Policy().AutonomyConfig().RequireZK {
 		reqZK = true

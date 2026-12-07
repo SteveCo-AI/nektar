@@ -36,10 +36,12 @@ linters:
     - noctx         # outbound HTTP / exec without context.Context
     - contextcheck  # broken context propagation across calls
 
-    # Static analysis & structural idioms
-    - staticcheck   # SA*/ST* checks
-    - gocritic      # perf, diagnostic, and style smells (hugeParam, rangeValCopy, etc.)
-    - revive        # structural rules (early-return, argument-limit, etc.)
+    # Static analysis, security & structural idioms
+    - govet       # go vet checks (also in default: standard; listed explicitly for clarity)
+    - staticcheck # SA*/ST* checks
+    - gosec       # security SAST (enforced at 0 issues on changed code via CI ratchet)
+    - gocritic    # perf, diagnostic, and style smells (hugeParam, rangeValCopy, etc.)
+    - revive      # structural rules (early-return, argument-limit, etc.)
 
     # Architectural boundaries (AST-aware complements to CI fitness checks)
     - depguard      # forbidden imports & package layering
@@ -89,13 +91,15 @@ linters:
           arguments: [4]
     depguard:
       rules:
-        no-restatedev:
+        no-sidecar-workflows:
           list-mode: lax
           files:
             - "$all"
           deny:
             - pkg: github.com/restatedev/sdk-go
-              desc: "Nektar uses pure-Go embedded cschleiden/go-workflows (RT-9)."
+              desc: "Nektar uses pure-Go single-SQLite execution (no Restate sidecar)."
+            - pkg: github.com/cschleiden/go-workflows
+              desc: "Nektar uses pure-Go single-SQLite execution (no go-workflows coroutine SDK)."
         core-leaf:
           list-mode: lax
           files:
@@ -134,4 +138,5 @@ linters:
           - forbidigo
           - bodyclose
           - revive
+          - gosec
 

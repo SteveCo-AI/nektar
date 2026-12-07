@@ -244,7 +244,11 @@ func (b *Broker) reserveSkillPaymentAtomic(man sandbox.SkillManifest, req CallTE
 	if kill {
 		return "", errors.New("market: operator kill switch is engaged")
 	}
-	opID := "box-call:" + man.Name + ":" + randNonceHex()
+	opNonce, rErr := randNonceHex()
+	if rErr != nil {
+		return "", rErr
+	}
+	opID := "box-call:" + man.Name + ":" + opNonce
 	if _, err := b.mem.DB().ReserveSpendAtomic(opID, 1, man.CallPriceSats, maxDeal, maxDay); err != nil {
 		return "", fmt.Errorf("market: box call spend reservation denied: %w", err)
 	}
@@ -296,7 +300,10 @@ func (b *Broker) unsealSkillIntoEnclave(
 	p unsealSkillParams,
 ) (sandbox.SkillManifest, string, []byte, error) {
 	hc, baseURL, prov, vault, catMan, req := p.hc, p.baseURL, p.prov, p.vault, p.catMan, p.req
-	nonce := randNonceHex()
+	nonce, rErr := randNonceHex()
+	if rErr != nil {
+		return sandbox.SkillManifest{}, "", nil, rErr
+	}
 	rd := tee.UnsealReportData(vault.EphemeralPubHex(), catMan.WasmSHA256, nonce)
 	rawQuote, _, err := prov.GetRawQuote(rd)
 	if err != nil {

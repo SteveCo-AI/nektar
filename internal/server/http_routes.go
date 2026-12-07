@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -28,8 +29,8 @@ func (a *App) buildMux() http.Handler {
 	})
 	mux.Handle("/mcp", a.withAuth(a.withMCPPaywall(mcpHandler)))
 
-	// 2. Auth session & 1-click pairing (/v1/auth/session, /pair).
-	mux.HandleFunc("POST /v1/auth/session", a.handleAuthSession)
+	// 2. Auth session (supports BRC-104 mutual auth or bearer login) & 1-click pairing (/v1/auth/session, /pair).
+	mux.Handle("POST /v1/auth/session", a.withBRC104Optional(http.HandlerFunc(a.handleAuthSession)))
 	mux.HandleFunc("GET /pair", a.handlePair)
 	mux.HandleFunc("POST /pair", a.handlePair)
 
@@ -70,8 +71,9 @@ func (a *App) buildMux() http.Handler {
 func (a *App) withMaxBodyGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		// Long-lived SSE & streaming LLM proxy routes clear any server-level ReadTimeout deadline.
-		if p == "/events" || strings.HasPrefix(p, "/v1/market/feeds/") || strings.HasPrefix(p, "/v1/proxy/") || p == "/mcp" || strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		// Only explicit long-lived SSE / streaming proxy / MCP routes clear the server-level ReadTimeout
+		// (never clear ReadTimeout based on an untrusted Accept: text/event-stream header on ordinary routes).
+		if p == "/events" || strings.HasPrefix(p, "/v1/market/feeds/") || strings.HasPrefix(p, "/v1/proxy/") || p == "/mcp" {
 			_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 			if strings.HasPrefix(p, "/v1/proxy/") {
 				next.ServeHTTP(w, r)
@@ -80,10 +82,13 @@ func (a *App) withMaxBodyGuard(next http.Handler) http.Handler {
 		}
 		if r.Body != nil && r.Body != http.NoBody {
 			maxBytes := int64(8 << 20) // 8 MiB default hard HTTP body ceiling
-			if p == "/v1/capsules/inspect" || p == "/v1/capsules/import" ||
+			switch {
+			case p == "/v1/capsules/inspect" || p == "/v1/capsules/import" ||
 				p == "/v1/memories/inspect-capsule" || p == "/v1/memories/import" ||
-				strings.HasPrefix(p, "/chirp/v1/uploads/") {
+				strings.HasPrefix(p, "/chirp/v1/uploads/"):
 				maxBytes = 68 << 20 // 68 MiB for 64 MiB .nkt capsule / CHIRP uploads
+			case (strings.HasPrefix(p, "/v1/repos/") || strings.HasPrefix(p, "/v1/memories/")) && strings.HasSuffix(p, "/commit"):
+				maxBytes = 12 << 20 // matches handleRepoCommit 12 MiB JSON+base64 ceiling
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 		}
@@ -279,9 +284,9 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/recall", a.withAuth(a.withPaywall("recall", http.HandlerFunc(a.handleRecall))))
 	mux.Handle("POST /v1/answer", a.withAuth(a.withPaywall("groundedAnswer", http.HandlerFunc(a.handleAnswer))))
 	mux.Handle("GET /v1/lineage/{shard}/{seq}", a.withAuth(http.HandlerFunc(a.handleLineage)))
-	mux.HandleFunc("GET /v1/verify", a.handleVerifyReceipt)
-	mux.HandleFunc("POST /v1/verify", a.handleVerifyReceipt)
-	mux.HandleFunc("GET /v1/verify/{token}", a.handleVerifyReceipt)
+	mux.Handle("GET /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
+	mux.Handle("POST /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
+	mux.Handle("GET /v1/verify/{token}", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
 	mux.HandleFunc("OPTIONS /v1/verify/{token}", a.handleVerifyReceipt)
 	mux.HandleFunc("GET /v1/widgets/provenance.js", a.handleProvenanceEmbedJS)
 	mux.HandleFunc("HEAD /v1/widgets/provenance.js", a.handleProvenanceEmbedJS)
@@ -308,8 +313,16 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handlePolicyPreset)))
 	mux.Handle("DELETE /v1/policies/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleRevokePolicy)))
 	mux.Handle("POST /v1/auth/pair-code", a.withOperatorAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		authReq := strings.TrimSpace(a.cfg.APIToken) != "" || strings.TrimSpace(a.cfg.OperatorToken) != ""
-		writeJSON(w, http.StatusOK, map[string]any{"code": a.CreatePairCode(), "authRequired": authReq})
+		code, err := a.CreatePairCode()
+		if err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, ErrPairCodeCapacityReached) {
+				status = http.StatusTooManyRequests
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"code": code, "authRequired": a.authConfigured()})
 	})))
 	mux.Handle("POST /v1/automation/kill", a.withOperatorAuth(http.HandlerFunc(a.handleAutomationKill)))
 	mux.Handle("POST /v1/autonomy/backup", a.withOperatorAuth(http.HandlerFunc(a.handleAutonomyBackup)))

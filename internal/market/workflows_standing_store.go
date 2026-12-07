@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -18,7 +19,113 @@ const (
 	standingOrderIdxPrefix   = "standing_order_idx_v1:"
 	standingOrderStatePrefix = "standing_order_state_v1:"
 	standingOrderInboxPrefix = "standing_order_inbox_v1:"
+	maxStandingInboxEvents   = 512
 )
+
+type standingOrderInbox struct {
+	NextSeq int64                `json:"nextSeq"`
+	Events  []standingOrderEvent `json:"events,omitempty"`
+}
+
+// enqueueStandingOrderEvent durably appends ev to nektar.sqlite before waking the standing-order
+// goroutine so offers, steers, and cancels survive crashes and restarts. Control events
+// ("steer", "cancel") are never evicted by offer floods.
+func (e *Engine) enqueueStandingOrderEvent(orderID string, ev standingOrderEvent) (int64, error) {
+	if e == nil || e.mem == nil || e.mem.DB() == nil || orderID == "" {
+		return 0, errors.New("market: standing order inbox unavailable")
+	}
+	e.standingInboxMu.Lock()
+	defer e.standingInboxMu.Unlock()
+
+	var box standingOrderInbox
+	_, err := e.mem.DB().GetJSON(standingOrderInboxPrefix+orderID, &box)
+	if err != nil {
+		return 0, fmt.Errorf("market: read standing order inbox %s: %w", orderID, err)
+	}
+	if box.NextSeq == 0 {
+		var st StandingOrderState
+		if ok, sErr := e.mem.DB().GetJSON(standingOrderStatePrefix+orderID, &st); sErr == nil && ok && st.LastProcessedSeq > box.NextSeq {
+			box.NextSeq = st.LastProcessedSeq
+		}
+	}
+	box.NextSeq++
+	ev.Seq = box.NextSeq
+	box.Events = append(box.Events, ev)
+	for len(box.Events) > maxStandingInboxEvents {
+		dropIdx := -1
+		for i := range box.Events {
+			if box.Events[i].Kind == "offer" {
+				dropIdx = i
+				break
+			}
+		}
+		if dropIdx < 0 {
+			dropIdx = 0
+		}
+		box.Events = append(box.Events[:dropIdx], box.Events[dropIdx+1:]...)
+	}
+	if err := e.mem.DB().SetJSON(standingOrderInboxPrefix+orderID, box); err != nil {
+		return 0, fmt.Errorf("market: persist standing order inbox %s: %w", orderID, err)
+	}
+	return ev.Seq, nil
+}
+
+// peekStandingOrderEvents returns all un-acked durable inbox events with Seq > afterSeq.
+func (e *Engine) peekStandingOrderEvents(orderID string, afterSeq int64) ([]standingOrderEvent, error) {
+	if e == nil || e.mem == nil || e.mem.DB() == nil || orderID == "" {
+		return nil, nil
+	}
+	e.standingInboxMu.Lock()
+	defer e.standingInboxMu.Unlock()
+
+	var box standingOrderInbox
+	ok, err := e.mem.DB().GetJSON(standingOrderInboxPrefix+orderID, &box)
+	if err != nil {
+		return nil, fmt.Errorf("market: peek standing order inbox %s: %w", orderID, err)
+	}
+	if !ok || len(box.Events) == 0 {
+		return nil, nil
+	}
+	out := make([]standingOrderEvent, 0, len(box.Events))
+	for _, ev := range box.Events {
+		if ev.Seq > afterSeq {
+			out = append(out, ev)
+		}
+	}
+	return out, nil
+}
+
+// ackStandingOrderEvents removes processed events (Seq <= upToSeq) while preserving NextSeq.
+func (e *Engine) ackStandingOrderEvents(orderID string, upToSeq int64) error {
+	if e == nil || e.mem == nil || e.mem.DB() == nil || orderID == "" || upToSeq <= 0 {
+		return nil
+	}
+	e.standingInboxMu.Lock()
+	defer e.standingInboxMu.Unlock()
+
+	var box standingOrderInbox
+	ok, err := e.mem.DB().GetJSON(standingOrderInboxPrefix+orderID, &box)
+	if err != nil {
+		return fmt.Errorf("market: read standing order inbox for ack %s: %w", orderID, err)
+	}
+	if !ok {
+		return nil
+	}
+	kept := box.Events[:0]
+	for _, ev := range box.Events {
+		if ev.Seq > upToSeq {
+			kept = append(kept, ev)
+		}
+	}
+	if len(kept) == len(box.Events) {
+		return nil
+	}
+	box.Events = kept
+	if err := e.mem.DB().SetJSON(standingOrderInboxPrefix+orderID, box); err != nil {
+		return fmt.Errorf("market: ack standing order inbox %s: %w", orderID, err)
+	}
+	return nil
+}
 
 // StandingOrderInput starts a durable, crash-proof, live-steerable StandingOrderWorkflow keyed by orderID.
 type StandingOrderInput struct {

@@ -61,7 +61,10 @@ func (p *Port) Send(ctx context.Context, args nwallet.SendArgs) (*nwallet.SendRe
 			return nil, err
 		}
 	case args.ToIdentityKey != "":
-		preB64, sufB64 := randomBRC29Nonce()
+		preB64, sufB64, rErr := randomBRC29Nonce()
+		if rErr != nil {
+			return nil, rErr
+		}
 		if s := strings.TrimSpace(args.DerivationPrefix); s != "" {
 			preB64 = s
 		}
@@ -386,13 +389,13 @@ func (p *Port) persistClientPendingBRC29(toIdentityKey string, sats uint64, desc
 	return recPath
 }
 
-func randomBRC29Nonce() (string, string) {
+func randomBRC29Nonce() (string, string, error) {
 	var pre, suf [16]byte
 	if _, err := rand.Read(pre[:]); err != nil {
-		panic("chain: crypto/rand failed: " + err.Error())
+		return "", "", fmt.Errorf("chain: crypto/rand failed: %w", err)
 	}
 	if _, err := rand.Read(suf[:]); err != nil {
-		panic("chain: crypto/rand failed: " + err.Error())
+		return "", "", fmt.Errorf("chain: crypto/rand failed: %w", err)
 	}
-	return base64.StdEncoding.EncodeToString(pre[:]), base64.StdEncoding.EncodeToString(suf[:])
+	return base64.StdEncoding.EncodeToString(pre[:]), base64.StdEncoding.EncodeToString(suf[:]), nil
 }

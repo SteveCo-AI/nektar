@@ -302,7 +302,7 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleJoinHost)))
 	mux.Handle("DELETE /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleLeaveHost)))
 	mux.HandleFunc("POST /v1/faucet", a.handlePublicFaucet)
-	mux.HandleFunc("POST /v1/postage/sponsor", a.handlePostageSponsor)
+	mux.Handle("POST /v1/postage/sponsor", a.withBRC104Optional(http.HandlerFunc(a.handlePostageSponsor)))
 	mux.Handle("GET /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handleListPolicies)))
 	mux.Handle("POST /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handlePolicyPreset)))
 	mux.Handle("DELETE /v1/policies/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleRevokePolicy)))

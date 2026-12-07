@@ -2,6 +2,7 @@ package tee
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -12,16 +13,24 @@ import (
 	"strings"
 	"sync"
 
-	dsecp "github.com/decred/dcrd/dcrec/secp256k1/v4"
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
+const teeUnsealOriginator = "nektar"
+
 var (
 	magicEncryptedWasm = []byte("NKTWASM1")
-	magicECIESWrap     = []byte("NKTECIES")
 	// RemitOPReturnTag is the 4-byte protocol tag embedded in atomic OP_FALSE OP_RETURN BRC-29 remittances.
 	RemitOPReturnTag = []byte("nkr1")
+	// TEEUnsealProtocol is the BRC-43 / BRC-78 protocol identifier ([2, "nektar tee unseal"])
+	// mutually binding Seller identity and Enclave ephemeral identity during K_wasm unsealing.
+	TEEUnsealProtocol = sdkwallet.Protocol{
+		SecurityLevel: sdkwallet.SecurityLevelEveryAppAndCounterparty,
+		Protocol:      "nektar tee unseal",
+	}
 )
 
 // EncryptWasmAESGCM encrypts raw .wasm bytes under a 32-byte key using AES-256-GCM bound to wasmSHA256.
@@ -90,102 +99,6 @@ func DecryptWasmAESGCM(key32 []byte, wasmSHA256 string, blob []byte) ([]byte, er
 	return plain, nil
 }
 
-// WrapKeyECIES wraps a secret payload to recipientPubHex (33-byte compressed secp256k1) using
-// ephemeral ECDH + domain-separated SHA-256 KDF + AES-256-GCM.
-func WrapKeyECIES(recipientPubHex string, plaintext []byte, aadLabel string) ([]byte, error) {
-	pubBytes, err := hex.DecodeString(strings.ToLower(strings.TrimSpace(recipientPubHex)))
-	if err != nil || len(pubBytes) != 33 {
-		return nil, errors.New("tee: recipientPubHex must be 33-byte compressed pubkey hex")
-	}
-	recPub, err := dsecp.ParsePubKey(pubBytes)
-	if err != nil {
-		return nil, fmt.Errorf("tee: parse recipient pubkey: %w", err)
-	}
-	var ephemSeed [32]byte
-	if _, err := rand.Read(ephemSeed[:]); err != nil {
-		return nil, err
-	}
-	defer core.Zero32Array(&ephemSeed)
-	ephemPriv := dsecp.PrivKeyFromBytes(ephemSeed[:])
-	defer ephemPriv.Zero()
-
-	shared, err := core.FastECDHSharedFromPub(ephemPriv, recPub)
-	if err != nil {
-		return nil, fmt.Errorf("tee: ECIES ECDH: %w", err)
-	}
-	defer core.ZeroBytes(shared[:])
-
-	ephemPubBytes := ephemPriv.PubKey().SerializeCompressed()
-	symKey := deriveECIESKey(shared[:], ephemPubBytes, pubBytes, aadLabel)
-	defer core.Zero32Array(&symKey)
-
-	blk, err := aes.NewCipher(symKey[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return nil, err
-	}
-	var nonce [12]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
-		return nil, err
-	}
-	ct := gcm.Seal(nil, nonce[:], plaintext, []byte(aadLabel))
-	out := make([]byte, 0, len(magicECIESWrap)+33+12+len(ct))
-	out = append(out, magicECIESWrap...)
-	out = append(out, ephemPubBytes...)
-	out = append(out, nonce[:]...)
-	out = append(out, ct...)
-	return out, nil
-}
-
-func unwrapKeyECIES(priv *dsecp.PrivateKey, packet []byte, aadLabel string) ([]byte, error) {
-	hdrLen := len(magicECIESWrap) + 33 + 12
-	if priv == nil || len(packet) < hdrLen+16 || !bytes.Equal(packet[:len(magicECIESWrap)], magicECIESWrap) {
-		return nil, errors.New("tee: invalid NKTECIES envelope")
-	}
-	ephemPubBytes := packet[len(magicECIESWrap) : len(magicECIESWrap)+33]
-	nonce := packet[len(magicECIESWrap)+33 : hdrLen]
-	ct := packet[hdrLen:]
-
-	ephemPub, err := dsecp.ParsePubKey(ephemPubBytes)
-	if err != nil {
-		return nil, fmt.Errorf("tee: parse ephemeral pubkey: %w", err)
-	}
-	shared, err := core.FastECDHSharedFromPub(priv, ephemPub)
-	if err != nil {
-		return nil, fmt.Errorf("tee: ECIES unwrap ECDH: %w", err)
-	}
-	defer core.ZeroBytes(shared[:])
-
-	recPubBytes := priv.PubKey().SerializeCompressed()
-	symKey := deriveECIESKey(shared[:], ephemPubBytes, recPubBytes, aadLabel)
-	defer core.Zero32Array(&symKey)
-
-	blk, err := aes.NewCipher(symKey[:])
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(blk)
-	if err != nil {
-		return nil, err
-	}
-	return gcm.Open(nil, nonce, ct, []byte(aadLabel))
-}
-
-func deriveECIESKey(shared, ephemPub, recPub []byte, aad string) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte("nektar/ecies/v1|"))
-	_, _ = h.Write(shared)
-	_, _ = h.Write(ephemPub)
-	_, _ = h.Write(recPub)
-	_, _ = h.Write([]byte(aad))
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
-}
-
 // CachedSkillBundle holds a verified manifest, commit hash, and decrypted .wasm module in enclave RAM.
 type CachedSkillBundle struct {
 	SkillName    string
@@ -195,31 +108,46 @@ type CachedSkillBundle struct {
 	ManifestJSON []byte
 }
 
-// EnclaveVault holds an ephemeral in-RAM-only ECDH keypair and decrypted WASM modules inside an
+// EnclaveVault holds an ephemeral in-RAM-only BRC-100 ProtoWallet and decrypted WASM modules inside an
 // AMD SEV-SNP enclave. Plaintext keys and .wasm bytes NEVER touch disk and are zeroed on Close().
 type EnclaveVault struct {
-	mu      sync.RWMutex
-	priv    *dsecp.PrivateKey
-	pubHex  string
-	modules map[string][]byte            // lower(wasmSHA256) -> plaintext .wasm in encrypted RAM
-	bundles map[string]CachedSkillBundle // lower(skillName + "@" + version) & lower(skillName) -> bundle
-	closed  bool
+	mu          sync.RWMutex
+	priv        *ec.PrivateKey
+	protoWallet *sdkwallet.ProtoWallet
+	pubHex      string
+	modules     map[string][]byte            // lower(wasmSHA256) -> plaintext .wasm in encrypted RAM
+	bundles     map[string]CachedSkillBundle // lower(skillName + "@" + version) & lower(skillName) -> bundle
+	closed      bool
 }
 
-// NewEnclaveVault generates a fresh ephemeral in-RAM secp256k1 keypair for SEV-SNP key unsealing.
+// NewEnclaveVault generates a fresh ephemeral in-RAM secp256k1 keypair & BRC-100 ProtoWallet for SEV-SNP key unsealing.
 func NewEnclaveVault() (*EnclaveVault, error) {
 	var seed [32]byte
 	if _, err := rand.Read(seed[:]); err != nil {
 		return nil, fmt.Errorf("tee: generate enclave ephemeral seed: %w", err)
 	}
 	defer core.Zero32Array(&seed)
-	priv := dsecp.PrivKeyFromBytes(seed[:])
-	pubHex := strings.ToLower(hex.EncodeToString(priv.PubKey().SerializeCompressed()))
+	priv, pub := ec.PrivateKeyFromBytes(seed[:])
+	if priv == nil || pub == nil {
+		return nil, errors.New("tee: failed to derive enclave ephemeral keypair")
+	}
+	pw, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: priv,
+	})
+	if err != nil {
+		if priv.D != nil {
+			priv.D.SetInt64(0)
+		}
+		return nil, fmt.Errorf("tee: init enclave BRC-100 ProtoWallet: %w", err)
+	}
+	pubHex := strings.ToLower(hex.EncodeToString(pub.Compressed()))
 	return &EnclaveVault{
-		priv:    priv,
-		pubHex:  pubHex,
-		modules: make(map[string][]byte),
-		bundles: make(map[string]CachedSkillBundle),
+		priv:        priv,
+		protoWallet: pw,
+		pubHex:      pubHex,
+		modules:     make(map[string][]byte),
+		bundles:     make(map[string]CachedSkillBundle),
 	}, nil
 }
 
@@ -250,20 +178,34 @@ const (
 	maxEnclaveVaultModuleBytes = 128 << 20 // 128 MiB total in-RAM unsealed WASM cap
 )
 
-// UnsealAndCache unwraps wrappedKey via the enclave's ephemeral RAM key, decrypts encryptedWasm,
-// verifies its SHA-256, zeroes the transient AES key, and caches the .wasm in enclave RAM.
-func (v *EnclaveVault) UnsealAndCache(wasmSHA256 string, wrappedKey, encryptedWasm []byte) ([]byte, error) {
+// UnsealAndCache unwraps wrappedKey via BRC-78 / BRC-100 Decrypt ([2, "nektar tee unseal"]) authenticating
+// sellerPubHex, decrypts encryptedWasm, verifies its SHA-256, zeroes the transient AES key, and caches the .wasm in enclave RAM.
+func (v *EnclaveVault) UnsealAndCache(ctx context.Context, sellerPubHex, wasmSHA256 string, wrappedKey, encryptedWasm []byte) ([]byte, error) {
 	normHash := strings.ToLower(strings.TrimSpace(wasmSHA256))
+	sellerPub, _, err := core.ParseStrictCompressedPubKey(strings.TrimSpace(sellerPubHex))
+	if err != nil {
+		return nil, fmt.Errorf("tee: invalid sellerPubHex: %w", err)
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed || v.priv == nil {
+	if v.closed || v.protoWallet == nil {
 		return nil, errors.New("tee: enclave vault is closed")
 	}
-	aad := "nektar/tee-unseal-key/v2:" + normHash
-	kWasm, err := unwrapKeyECIES(v.priv, wrappedKey, aad)
-	if err != nil {
-		return nil, fmt.Errorf("tee: unwrap wasm key: %w", err)
+	decRes, err := v.protoWallet.Decrypt(ctx, sdkwallet.DecryptArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID:   TEEUnsealProtocol,
+			KeyID:        normHash,
+			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: sellerPub},
+		},
+		Ciphertext: wrappedKey,
+	}, teeUnsealOriginator)
+	if err != nil || decRes == nil {
+		if err != nil {
+			return nil, fmt.Errorf("tee: BRC-78 unwrap wasm key: %w", err)
+		}
+		return nil, errors.New("tee: empty BRC-78 unwrap result")
 	}
+	kWasm := decRes.Plaintext
 	defer clear(kWasm)
 
 	plainWasm, err := DecryptWasmAESGCM(kWasm, normHash, encryptedWasm)
@@ -299,13 +241,34 @@ func (v *EnclaveVault) UnsealAndCache(wasmSHA256 string, wrappedKey, encryptedWa
 	return append([]byte(nil), plainWasm...), nil
 }
 
-// WrapWasmKeyForEnclave wraps a 32-byte K_wasm for a verified enclave's ephemeral pubkey.
-func WrapWasmKeyForEnclave(enclavePubHex, wasmSHA256 string, kWasm32 []byte) ([]byte, error) {
+// WrapWasmKeyForEnclave wraps a 32-byte K_wasm for a verified enclave's ephemeral pubkey using BRC-78 / BRC-100 Encrypt.
+func WrapWasmKeyForEnclave(ctx context.Context, sellerWallet sdkwallet.Interface, enclavePubHex, wasmSHA256 string, kWasm32 []byte) ([]byte, error) {
+	if sellerWallet == nil {
+		return nil, errors.New("tee: seller BRC-100 wallet required")
+	}
 	if len(kWasm32) != 32 {
 		return nil, errors.New("tee: kWasm32 must be 32 bytes")
 	}
-	aad := "nektar/tee-unseal-key/v2:" + strings.ToLower(strings.TrimSpace(wasmSHA256))
-	return WrapKeyECIES(enclavePubHex, kWasm32, aad)
+	enclavePub, _, err := core.ParseStrictCompressedPubKey(strings.TrimSpace(enclavePubHex))
+	if err != nil {
+		return nil, fmt.Errorf("tee: invalid enclavePubHex: %w", err)
+	}
+	normHash := strings.ToLower(strings.TrimSpace(wasmSHA256))
+	encRes, err := sellerWallet.Encrypt(ctx, sdkwallet.EncryptArgs{
+		EncryptionArgs: sdkwallet.EncryptionArgs{
+			ProtocolID:   TEEUnsealProtocol,
+			KeyID:        normHash,
+			Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: enclavePub},
+		},
+		Plaintext: kWasm32,
+	}, teeUnsealOriginator)
+	if err != nil || encRes == nil || len(encRes.Ciphertext) == 0 {
+		if err != nil {
+			return nil, err
+		}
+		return nil, errors.New("tee: empty BRC-78 encrypt result")
+	}
+	return encRes.Ciphertext, nil
 }
 
 // StoreBundleMetadata indexes a verified skill manifest in enclave RAM so subsequent calls
@@ -384,9 +347,12 @@ func (v *EnclaveVault) Close() {
 	}
 	v.closed = true
 	if v.priv != nil {
-		v.priv.Zero()
+		if v.priv.D != nil {
+			v.priv.D.SetInt64(0)
+		}
 		v.priv = nil
 	}
+	v.protoWallet = nil
 	for k, mod := range v.modules {
 		clear(mod)
 		delete(v.modules, k)

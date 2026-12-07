@@ -166,7 +166,11 @@ func (m *CarrierTreeManager) fundCarrierTree(ctx context.Context, fundLock *scri
 		}
 		return nil, nil, 0, fmt.Errorf("discovery: build M=%d funding tree: %w", count, err)
 	}
-	if _, bErr := m.port.Broadcast(ctx, fundTx, feeSats, spendSats); bErr != nil {
+	bcastCtx := ctx
+	if bstack.IsBackgroundTreeRefill(ctx) && m.port.Network() != "memory" && m.port.Network() != "regtest" {
+		bcastCtx = nwallet.WithAsyncBroadcast(ctx)
+	}
+	if _, bErr := m.port.Broadcast(bcastCtx, fundTx, feeSats, spendSats); bErr != nil {
 		return nil, nil, 0, fmt.Errorf("discovery: broadcast M=%d funding tree: %w", count, bErr)
 	}
 	var mp *transaction.MerklePath

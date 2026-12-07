@@ -501,7 +501,6 @@ func (e *Engine) buyerBroadcastBRC29Payment(rctx context.Context, dealID string,
 			}
 		}
 	}
-	db := e.mem.DB()
 	buyMeta := nwallet.ActionBuyKnowledge(chosen.OfferID, chosen.PriceSats)
 	if len(chosen.RoyaltySplits) > 0 && e.mem.Chain().Engine() != nil {
 		return e.buyerBroadcastMultiPayeeBRC29(rctx, dealID, chosen, chosenJSON, buyMeta.Description, now)

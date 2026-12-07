@@ -156,22 +156,19 @@ func NewChirpHost(ctx context.Context, dir, baseURL string, walletIfc auth104.Wa
 }
 
 // LoadOrCreateHostProtoWallet loads or atomically creates a persistent mode-0600 secp256k1 identity
-// key at keyPath and wraps it in a BRC-100 *sdkwallet.ProtoWallet (ephemeral in-RAM if keyPath is empty).
-func LoadOrCreateHostProtoWallet(keyPath string) (*sdkwallet.ProtoWallet, error) {
+// key at keyPath and wraps it in a BRC-100 *sdkwallet.CompletedProtoWallet (ephemeral in-RAM if keyPath is empty).
+func LoadOrCreateHostProtoWallet(keyPath string) (*sdkwallet.CompletedProtoWallet, error) {
 	if strings.TrimSpace(keyPath) == "" {
 		priv, err := ec.NewPrivateKey()
 		if err != nil {
 			return nil, err
 		}
-		return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-			Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-			PrivateKey: priv,
-		})
+		return sdkwallet.NewCompletedProtoWallet(priv)
 	}
 	return loadOrCreateChirpHostWallet(keyPath)
 }
 
-func loadOrCreateChirpHostWallet(keyPath string) (*sdkwallet.ProtoWallet, error) {
+func loadOrCreateChirpHostWallet(keyPath string) (*sdkwallet.CompletedProtoWallet, error) {
 	var priv *ec.PrivateKey
 	if raw, err := os.ReadFile(keyPath); err == nil {
 		if kb, dErr := hex.DecodeString(strings.TrimSpace(string(raw))); dErr == nil && len(kb) == 32 {
@@ -187,10 +184,7 @@ func loadOrCreateChirpHostWallet(keyPath string) (*sdkwallet.ProtoWallet, error)
 		_ = os.WriteFile(keyPath, []byte(hex.EncodeToString(priv.Serialize())), 0o600)
 		_ = core.HardenSecretFileACL(keyPath)
 	}
-	return sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
-		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
-		PrivateKey: priv,
-	})
+	return sdkwallet.NewCompletedProtoWallet(priv)
 }
 
 // SetDenyList wires a hot-reloaded operator takedown denylist (`HTTP 451`) onto ChirpHost.

@@ -189,8 +189,26 @@ type CarrierPostage struct {
 	// Bounded single-worker async Merkle-proof refresh (max 1 goroutine, 15s cooldown, drained on Close).
 	proofInFlight   atomic.Bool
 	lastProofPollNs atomic.Int64
+	activeRemaining atomic.Uint32
 	stopCh          chan struct{}
 	bgWG            sync.WaitGroup
+}
+
+type bgTreeRefillCtxKey struct{}
+
+// WithBackgroundTreeRefill marks ctx as an Ahead background carrier funding-tree pre-mint so
+// callers can route broadcast through async txpipe while keeping SpendGuard 100% synchronous.
+func WithBackgroundTreeRefill(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bgTreeRefillCtxKey{}, true)
+}
+
+// IsBackgroundTreeRefill reports whether ctx originates from a background Ahead carrier-tree refill.
+func IsBackgroundTreeRefill(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bgTreeRefillCtxKey{}).(bool)
+	return v
 }
 
 // NewCarrierPostage opens a CarrierPostage allocator backed by bcommon/producer.Trees.
@@ -235,6 +253,7 @@ func NewCarrierPostage(cfg CarrierPostageConfig) *CarrierPostage {
 		if loaded, ok := cfg.LoadState(); ok {
 			if treeMeetsMinSats(loaded.Current, sats) {
 				p.state.cur = loaded.Current
+				p.activeRemaining.Store(loaded.Current.Remaining())
 			}
 			p.state.history = loaded.History
 			for _, h := range loaded.Held {
@@ -518,10 +537,13 @@ func (p *CarrierPostage) spendSlotLocked(ctx context.Context, protoWallet sdkwal
 	}
 	if cur := p.state.Current(); cur != nil {
 		cur.Next = vout + 1
+		p.activeRemaining.Store(cur.Remaining())
 		if cur.Count > 0 && p.trees.Ahead >= cur.Count {
 			p.trees.Ahead = max(uint32(1), cur.Count/4)
 		}
 		p.state.history = producer.Index(p.state.history, cur)
+	} else {
+		p.activeRemaining.Store(0)
 	}
 	p.scheduleCursorSaveLocked()
 	return treeTx, vout, nil
@@ -531,6 +553,9 @@ func (p *CarrierPostage) makeFundCallback(fundLock *script.Script) func(context.
 	return func(fCtx context.Context, count int) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
 		if p.cfg.Fund == nil {
 			return nil, nil, 0, errors.New("bstack: carrier postage Fund callback not configured")
+		}
+		if p.activeRemaining.Load() > 0 {
+			fCtx = WithBackgroundTreeRefill(fCtx)
 		}
 		tx, mp, h, fErr := p.cfg.Fund(fCtx, fundLock, count)
 		if fErr != nil {

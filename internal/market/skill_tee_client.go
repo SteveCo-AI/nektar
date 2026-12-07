@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/brc104"
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	lru "github.com/hashicorp/golang-lru/v2"
 
@@ -314,12 +315,30 @@ func (b *Broker) unsealSkillIntoEnclave(
 	if err != nil {
 		return sandbox.SkillManifest{}, "", nil, err
 	}
-	uReq, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/boxes/unseal", bytes.NewReader(unsealReqBody))
-	if err != nil {
-		return sandbox.SkillManifest{}, "", nil, err
+	var (
+		uResp *http.Response
+	)
+	if b.mem != nil && b.mem.Chain() != nil && b.mem.Chain().WalletInterface() != nil {
+		uResp, _, err = discovery.FetchWithBRC104And105Detailed(
+			ctx,
+			b.mem.Chain(),
+			hc,
+			nil,
+			nil,
+			"box_unseal:"+req.Skill,
+			http.MethodPost,
+			baseURL+"/v1/boxes/unseal",
+			map[string]string{"Content-Type": "application/json"},
+			unsealReqBody,
+		)
+	} else {
+		uReq, rErr := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/v1/boxes/unseal", bytes.NewReader(unsealReqBody))
+		if rErr != nil {
+			return sandbox.SkillManifest{}, "", nil, rErr
+		}
+		uReq.Header.Set("Content-Type", "application/json")
+		uResp, err = hc.Do(uReq)
 	}
-	uReq.Header.Set("Content-Type", "application/json")
-	uResp, err := hc.Do(uReq)
 	if err != nil {
 		return sandbox.SkillManifest{}, "", nil, fmt.Errorf("market: POST /v1/skills/unseal failed: %w", err)
 	}
@@ -346,7 +365,20 @@ func (b *Broker) unsealSkillIntoEnclave(
 	if err := verifyPinningConstraints(parsed.Manifest, parsed.CommitHash, req.Version, req.CommitHash); err != nil {
 		return sandbox.SkillManifest{}, "", nil, err
 	}
-	plainWasm, err := vault.UnsealAndCache(parsed.Manifest.WasmSHA256, wrappedKey, encWasm)
+	sellerIdentity := strings.ToLower(strings.TrimSpace(uResp.Header.Get(brc104.HeaderIdentityKey)))
+	if sellerIdentity == "" {
+		sellerIdentity = strings.ToLower(strings.TrimSpace(parsed.SellerIdentityPubHex))
+	}
+	if sellerIdentity == "" {
+		sellerIdentity = strings.ToLower(strings.TrimSpace(parsed.Manifest.SellerPubHex))
+	}
+	if sellerIdentity == "" {
+		sellerIdentity = strings.ToLower(strings.TrimSpace(parsed.Manifest.AuthorPubHex))
+	}
+	if wantSeller := strings.TrimSpace(parsed.Manifest.SellerPubHex); wantSeller != "" && !strings.EqualFold(sellerIdentity, wantSeller) {
+		return sandbox.SkillManifest{}, "", nil, fmt.Errorf("market: /v1/boxes/unseal seller identity %s does not match manifest sellerPub %s", sellerIdentity, wantSeller)
+	}
+	plainWasm, err := vault.UnsealAndCache(ctx, sellerIdentity, parsed.Manifest.WasmSHA256, wrappedKey, encWasm)
 	if err != nil {
 		return sandbox.SkillManifest{}, "", nil, err
 	}

@@ -88,6 +88,7 @@ type Engine struct {
 	svc     *chainSync
 	fuel    *FuelKeeper
 	monitor *Monitor
+	txPipe  *txPipeBatcher
 
 	utxoMu       sync.Mutex
 	keyMu        sync.RWMutex
@@ -207,6 +208,7 @@ func OpenContext(ctx context.Context, cfg Config) (*Engine, error) {
 	}
 	e.fuel = newFuelKeeper(e)
 	e.monitor = newMonitor(e)
+	e.initTxPipe()
 
 	if cfg.Dir != "" && !cfg.InMemoryStore {
 		if n, mErr := e.migrateLegacyWalletJSON(ctx, cfg.Dir, cfg.Profile); mErr != nil {
@@ -401,6 +403,9 @@ func (e *Engine) CloseContext(ctx context.Context) error {
 
 	stopCtx, stopCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer stopCancel()
+	if e.txPipe != nil {
+		e.txPipe.Close(stopCtx)
+	}
 	if e.readDB != nil && e.readDB != e.sqlDB {
 		_ = e.readDB.Close()
 	}

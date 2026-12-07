@@ -211,7 +211,49 @@ func (e *Engine) broadcastGuarded(ctx context.Context, tx *transaction.Transacti
 	return tx.MerklePath, h, nil
 }
 
+// BatchBroadcaster is an optional extension implemented by Broadcasters that support multi-tx
+// batch submission (e.g. ARC POST /v1/txs) for independent parent-sealed txpipe waves.
+type BatchBroadcaster interface {
+	BroadcastBatch(ctx context.Context, txs []*transaction.Transaction) error
+}
+
+func (e *Engine) initTxPipe() {
+	if e == nil || e.cfg.Broadcast != nil || e.cfg.Broadcaster == nil {
+		return
+	}
+	var sendBatch func(ctx context.Context, batch []txPipeItem) error
+	if bb, ok := e.cfg.Broadcaster.(BatchBroadcaster); ok {
+		sendBatch = func(ctx context.Context, batch []txPipeItem) error {
+			txs := make([]*transaction.Transaction, 0, len(batch))
+			for _, it := range batch {
+				if it.tx != nil {
+					txs = append(txs, it.tx)
+				}
+			}
+			if len(txs) == 0 {
+				return nil
+			}
+			return bb.BroadcastBatch(ctx, txs)
+		}
+	}
+	e.txPipe = newTxPipeBatcher(txPipeConfig{
+		SendBatch: sendBatch,
+		SendSingle: func(ctx context.Context, tx *transaction.Transaction) error {
+			return e.cfg.Broadcaster.Broadcast(ctx, tx)
+		},
+		OnFail: func(ctx context.Context, txid string, err error) {
+			e.logf("wallet: txpipe async broadcast %s failed: %v", txid, err)
+			if mErr := e.MarkSubmissionUnknown(ctx, txid); mErr != nil {
+				e.logf("wallet: mark submission unknown %s: %v", txid, mErr)
+			}
+		},
+	})
+}
+
 func (e *Engine) dispatchAsyncBroadcast(txid string, tx *transaction.Transaction) {
+	if e.txPipe != nil && e.txPipe.Submit(txid, tx) {
+		return
+	}
 	select {
 	case outgoingBroadcastSem <- struct{}{}:
 		go func() {

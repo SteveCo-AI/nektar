@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/clients/authhttp"
 	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
@@ -84,12 +86,19 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 	chirpTS := httptest.NewServer(chirpMux)
 	defer chirpTS.Close()
 
-	// Pre-generate 50 distinct attacker identity pubkeys.
+	// Pre-generate 50 distinct attacker BRC-104 wallets & identity pubkeys.
 	attackerPubs := make([]string, 50)
+	attackerWallets := make([]*sdkwallet.ProtoWallet, 50)
 	for i := range 50 {
 		priv, kErr := ec.NewPrivateKey()
 		require.NoError(t, kErr)
 		attackerPubs[i] = hex.EncodeToString(priv.PubKey().Compressed())
+		pw, wErr := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+			Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+			PrivateKey: priv,
+		})
+		require.NoError(t, wErr)
+		attackerWallets[i] = pw
 	}
 
 	var status500Count atomic.Int64
@@ -116,17 +125,22 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 				chal := resp0.Header.Get("X-Nektar-PoW-Challenge")
 				_ = resp0.Body.Close()
 
-				// (b) Try invalid non-nk\x02 fundingScriptHex (P2PKH cash-drain attempt!) -> MUST fail 400!
+				// (b) Try invalid non-nk\x02 fundingScriptHex (P2PKH cash-drain attempt!) over BRC-104 -> MUST fail 400!
+				af := authhttp.New(attackerWallets[idx], authhttp.WithHttpClient(hubSrv.ts.Client()), authhttp.WithoutLogging())
 				badBody, _ := json.Marshal(map[string]any{
 					"pubKey":           attackerPubs[idx],
 					"fundingScriptHex": "76a91400112233445566778899aabbccddeeff0011223388ac",
 				})
 				solBad, _ := core.SolvePoW(chal)
-				reqBad, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(badBody))
-				reqBad.Header.Set("Content-Type", "application/json")
-				reqBad.Header.Set("X-Nektar-PoW", solBad)
-				reqBad.Header.Set("X-Forwarded-For", fakeIP)
-				if rBad, bErr := http.DefaultClient.Do(reqBad); bErr == nil {
+				if rBad, bErr := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
+					Method: http.MethodPost,
+					Headers: map[string]string{
+						"Content-Type":    "application/json",
+						"X-Nektar-PoW":    solBad,
+						"X-Forwarded-For": fakeIP,
+					},
+					Body: badBody,
+				}); bErr == nil && rBad != nil {
 					if rBad.StatusCode == http.StatusOK {
 						t.Errorf("attacker %d bypassed nk\\x02 lock script check!", idx)
 					}
@@ -136,15 +150,52 @@ func TestGauntlet1_SybilDrainDiskFloodSSRFAndOverlaySpam(t *testing.T) {
 					_ = rBad.Body.Close()
 				}
 
-				// (c) Solve PoW and try to drain Hub wallet below ReserveFloor!
+				// (b2) Unauthenticated PoW-solved attempt (idx==0) -> MUST fail 401 Unauthorized,
+				// and cross-pubkey cooldown griefing (idx==1) -> MUST fail 403 Forbidden!
+				if idx == 0 && chal != "" {
+					solUnauth, _ := core.SolvePoW(chal)
+					reqUnauth, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(body))
+					reqUnauth.Header.Set("Content-Type", "application/json")
+					reqUnauth.Header.Set("X-Nektar-PoW", solUnauth)
+					if rUnauth, uErr := http.DefaultClient.Do(reqUnauth); uErr == nil {
+						if rUnauth.StatusCode != http.StatusUnauthorized {
+							t.Errorf("expected 401 Unauthorized without BRC-104 on /v1/postage/sponsor, got %d", rUnauth.StatusCode)
+						}
+						_ = rUnauth.Body.Close()
+					}
+				}
+				if idx == 1 && chal != "" {
+					solSpoof, _ := core.SolvePoW(chal)
+					spoofBody, _ := json.Marshal(map[string]any{"pubKey": attackerPubs[0]})
+					if rSpoof, sErr := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
+						Method: http.MethodPost,
+						Headers: map[string]string{
+							"Content-Type":    "application/json",
+							"X-Nektar-PoW":    solSpoof,
+							"X-Forwarded-For": fakeIP,
+						},
+						Body: spoofBody,
+					}); sErr == nil && rSpoof != nil {
+						if rSpoof.StatusCode != http.StatusForbidden {
+							t.Errorf("expected 403 Forbidden when spoofing victim pubKey on /v1/postage/sponsor, got %d", rSpoof.StatusCode)
+						}
+						_ = rSpoof.Body.Close()
+					}
+				}
+
+				// (c) Solve PoW with real BRC-104 identity and try to drain Hub wallet below ReserveFloor!
 				if chal != "" {
 					sol, sErr := core.SolvePoW(chal)
 					if sErr == nil {
-						req1, _ := http.NewRequestWithContext(ctx, http.MethodPost, hubSrv.ts.URL+"/v1/postage/sponsor", bytes.NewReader(body))
-						req1.Header.Set("Content-Type", "application/json")
-						req1.Header.Set("X-Nektar-PoW", sol)
-						req1.Header.Set("X-Forwarded-For", fakeIP)
-						if r1, e1 := http.DefaultClient.Do(req1); e1 == nil {
+						if r1, e1 := af.Fetch(ctx, hubSrv.ts.URL+"/v1/postage/sponsor", &authhttp.SimplifiedFetchRequestOptions{
+							Method: http.MethodPost,
+							Headers: map[string]string{
+								"Content-Type":    "application/json",
+								"X-Nektar-PoW":    sol,
+								"X-Forwarded-For": fakeIP,
+							},
+							Body: body,
+						}); e1 == nil && r1 != nil {
 							raw1, _ := io.ReadAll(r1.Body)
 							_ = r1.Body.Close()
 							if r1.StatusCode == http.StatusInternalServerError {

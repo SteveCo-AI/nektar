@@ -754,6 +754,40 @@ func (b *Broker) MountDirectPurchaseRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/market/purchase", func(w http.ResponseWriter, r *http.Request) {
 		b.ServePurchaseHTTP(w, r, nil)
 	})
+	mux.HandleFunc("POST /v1/market/direct-quote", func(w http.ResponseWriter, r *http.Request) {
+		var req DirectQuoteRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(DirectQuoteResponse{OK: false, Error: err.Error()})
+			return
+		}
+		resp, err := b.HandleDirectQuote(r.Context(), req)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(DirectQuoteResponse{OK: false, Error: err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+	mux.HandleFunc("POST /v1/credits/open", func(w http.ResponseWriter, r *http.Request) {
+		var req CreditTabOpenRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(CreditTabOpenResponse{OK: false, Error: err.Error()})
+			return
+		}
+		resp, err := b.HandleOpenCreditTab(r.Context(), req)
+		w.Header().Set("Content-Type", "application/json")
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(CreditTabOpenResponse{OK: false, TabID: req.TabID, Error: err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	})
 	mux.HandleFunc("POST /v1/market/receipt-countersig", func(w http.ResponseWriter, r *http.Request) {
 		if aSrv := b.peerAuth104Server(); aSrv != nil && r.Header.Get(brc104.HeaderRequestID) != "" {
 			aSrv.Serve(w, r, 256<<10, func(ctx context.Context, _ *http.Request, body []byte, who *auth104.Caller) auth104.Reply {

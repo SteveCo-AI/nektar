@@ -365,6 +365,7 @@ func NewNode(cfg Config) (*Node, error) {
 		}
 		pw, wErr := bstack.LoadOrCreateHostProtoWallet(keyPath)
 		if wErr != nil {
+			modCancel()
 			_ = oes.Close()
 			return cleanOnErr(fmt.Errorf("hub: init BRC-104 host wallet: %w", wErr))
 		}

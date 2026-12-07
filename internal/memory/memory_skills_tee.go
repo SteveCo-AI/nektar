@@ -94,11 +94,12 @@ func (r UnsealTEESkillRequest) TargetName() string {
 	return strings.TrimSpace(r.Skill)
 }
 
-// UnsealTEESkillResponse carries the ECIES-wrapped K_wasm and encrypted .wasm blob to a verified SEV-SNP enclave.
+// UnsealTEESkillResponse carries the BRC-78 wrapped K_wasm and encrypted .wasm blob to a verified SEV-SNP enclave.
 type UnsealTEESkillResponse struct {
 	OK                     bool                  `json:"ok"`
 	Skill                  string                `json:"skill"`
 	CommitHash             string                `json:"commitHash"`
+	SellerIdentityPubHex   string                `json:"sellerIdentityPub,omitempty"`
 	Manifest               sandbox.SkillManifest `json:"manifest"`
 	WrappedKeyB64          string                `json:"wrappedKeyB64"`
 	EncryptedWasmB64       string                `json:"encryptedWasmB64"`
@@ -650,7 +651,10 @@ func (s *Service) UnsealTEESkillForEnclave(ctx context.Context, req UnsealTEESki
 	}
 	defer clear(kWasm[:])
 
-	wrappedKey, err := tee.WrapWasmKeyForEnclave(req.EnclavePubHex, entry.Manifest.WasmSHA256, kWasm[:])
+	if s.port == nil || s.port.WalletInterface() == nil {
+		return nil, errors.New("memory: seller BRC-100 wallet required to unseal TEE box")
+	}
+	wrappedKey, err := tee.WrapWasmKeyForEnclave(ctx, s.port.WalletInterface(), req.EnclavePubHex, entry.Manifest.WasmSHA256, kWasm[:])
 	if err != nil {
 		return nil, fmt.Errorf("%w: wrap key for enclave: %w", tee.ErrAttestationRejected, err)
 	}
@@ -659,6 +663,7 @@ func (s *Service) UnsealTEESkillForEnclave(ctx context.Context, req UnsealTEESki
 		OK:                     true,
 		Skill:                  entry.Name,
 		CommitHash:             entry.CommitHash,
+		SellerIdentityPubHex:   strings.ToLower(strings.TrimSpace(s.port.IdentityPubHex())),
 		Manifest:               entry.Manifest,
 		WrappedKeyB64:          base64.StdEncoding.EncodeToString(wrappedKey),
 		EncryptedWasmB64:       base64.StdEncoding.EncodeToString(encWasm),

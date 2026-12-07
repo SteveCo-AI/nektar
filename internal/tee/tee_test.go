@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"testing"
 
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
 	"github.com/stretchr/testify/require"
 
 	"github.com/kryptokrates/nektar/internal/sandbox"
@@ -114,8 +116,22 @@ func TestSEVSNPQuoteVerification_BlocksDebugMigrateMAAndBadMeasurement(t *testin
 }
 
 func TestEnclaveVault_SealUnsealAndRAMZeroingOnClose(t *testing.T) {
+	ctx := context.Background()
 	vault, err := NewEnclaveVault()
 	require.NoError(t, err)
+
+	sellerPriv, err := ec.NewPrivateKey()
+	require.NoError(t, err)
+	sellerPubHex := hex.EncodeToString(sellerPriv.PubKey().Compressed())
+	sellerWallet, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{
+		Type:       sdkwallet.ProtoWalletArgsTypePrivateKey,
+		PrivateKey: sellerPriv,
+	})
+	require.NoError(t, err)
+
+	impostorPriv, err := ec.NewPrivateKey()
+	require.NoError(t, err)
+	impostorPubHex := hex.EncodeToString(impostorPriv.PubKey().Compressed())
 
 	wasmPlain := sandbox.DemoDecisionSkillWasm()
 	sum := sha256.Sum256(wasmPlain)
@@ -129,10 +145,14 @@ func TestEnclaveVault_SealUnsealAndRAMZeroingOnClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(encWasm), "\x00asm")
 
-	wrappedKey, err := WrapWasmKeyForEnclave(vault.EphemeralPubHex(), wasmHash, kWasm[:])
+	wrappedKey, err := WrapWasmKeyForEnclave(ctx, sellerWallet, vault.EphemeralPubHex(), wasmHash, kWasm[:])
 	require.NoError(t, err)
 
-	unsealed, err := vault.UnsealAndCache(wasmHash, wrappedKey, encWasm)
+	// Spoofed/impostor seller identity MUST fail BRC-78 counterparty authentication!
+	_, err = vault.UnsealAndCache(ctx, impostorPubHex, wasmHash, wrappedKey, encWasm)
+	require.Error(t, err)
+
+	unsealed, err := vault.UnsealAndCache(ctx, sellerPubHex, wasmHash, wrappedKey, encWasm)
 	require.NoError(t, err)
 	require.Equal(t, wasmPlain, unsealed)
 
@@ -144,6 +164,6 @@ func TestEnclaveVault_SealUnsealAndRAMZeroingOnClose(t *testing.T) {
 	vault.Close()
 	_, ok = vault.GetWasm(wasmHash)
 	require.False(t, ok)
-	_, err = vault.UnsealAndCache(wasmHash, wrappedKey, encWasm)
+	_, err = vault.UnsealAndCache(ctx, sellerPubHex, wasmHash, wrappedKey, encWasm)
 	require.Error(t, err)
 }

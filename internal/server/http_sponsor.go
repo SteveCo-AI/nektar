@@ -229,7 +229,12 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		if err := core.VerifyPoWSolution(core.ProcessHMACSalt(), "postage-sponsor", reqBits, r.Header.Get("X-Nektar-PoW"), now); err != nil {
 			chal := core.IssuePoWChallenge(core.ProcessHMACSalt(), "postage-sponsor", reqBits, now)
 			w.Header().Set("X-Nektar-PoW-Challenge", chal)
-			writeJSON(w, http.StatusPaymentRequired, map[string]any{
+			status := http.StatusPaymentRequired
+			if brc104CallerFrom(r.Context()) != nil {
+				// Return 429 inside BRC-104 sessions so AuthFetch does not interpret a PoW challenge as a BRC-105 payment gate.
+				status = http.StatusTooManyRequests
+			}
+			writeJSON(w, status, map[string]any{
 				"error":        "pow_challenge_required",
 				"powChallenge": chal,
 				"powBits":      reqBits,
@@ -238,6 +243,15 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	who := brc104CallerFrom(r.Context())
+	if who == nil || strings.TrimSpace(who.Hex) == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error": "BRC-104 mutual authentication is required to claim sponsored postage",
+		})
+		return
+	}
+	callerPubHex := strings.ToLower(strings.TrimSpace(who.Hex))
 
 	var in struct {
 		PubKey           string `json:"pubKey"`
@@ -248,6 +262,12 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if strings.TrimSpace(in.PubKey) != "" && !strings.EqualFold(strings.TrimSpace(in.PubKey), callerPubHex) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "pubKey does not match BRC-104 authenticated caller",
+		})
+		return
+	}
 	slotCount := in.Count
 	if slotCount <= 0 {
 		slotCount = 1
@@ -255,9 +275,9 @@ func (a *App) handlePostageSponsor(w http.ResponseWriter, r *http.Request) {
 	if slotCount > 4 {
 		slotCount = 4
 	}
-	idPub, err := guard.ParsePubKeyHex(strings.TrimSpace(in.PubKey))
+	idPub, err := guard.ParsePubKeyHex(callerPubHex)
 	if err != nil || idPub == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 66-hex compressed pubKey is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 66-hex compressed BRC-104 caller pubKey is required"})
 		return
 	}
 	var fundLock *script.Script

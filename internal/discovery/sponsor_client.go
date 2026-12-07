@@ -90,26 +90,13 @@ func (s *Service) requestSponsoredPostageOnce(
 	endpoint string,
 	reqPayload []byte,
 ) (*transaction.Transaction, *transaction.MerklePath, uint32, error) {
+	if s.mem == nil || s.mem.Chain() == nil || s.mem.Chain().WalletInterface() == nil {
+		return nil, nil, 0, errors.New("discovery: BRC-100 wallet required for BRC-104 sponsored postage")
+	}
 	sCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	doPost := func(powHeader string) (*http.Response, error) {
-		req, err := http.NewRequestWithContext(sCtx, http.MethodPost, endpoint, bytes.NewReader(reqPayload))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if powHeader != "" {
-			req.Header.Set("X-Nektar-PoW", powHeader)
-		}
-		return s.httpClient.Do(req)
-	}
-
-	resp, err := doPost("")
-	if err != nil {
-		return nil, nil, 0, err
-	}
-	if resp.StatusCode == http.StatusPaymentRequired {
+	extractChallenge := func(resp *http.Response) string {
 		chal := strings.TrimSpace(resp.Header.Get("X-Nektar-PoW-Challenge"))
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 		_ = resp.Body.Close()
@@ -121,16 +108,72 @@ func (s *Service) requestSponsoredPostageOnce(
 				chal = strings.TrimSpace(cObj.PoWChallenge)
 			}
 		}
+		return chal
+	}
+
+	doAuthPost := func(powHeader string) (*http.Response, error) {
+		hdrs := map[string]string{"Content-Type": "application/json"}
+		if powHeader != "" {
+			hdrs["X-Nektar-PoW"] = powHeader
+		}
+		resp, _, err := FetchWithBRC104And105Detailed(
+			sCtx,
+			s.mem.Chain(),
+			s.httpClient,
+			nil,
+			nil,
+			"postage_sponsor",
+			http.MethodPost,
+			endpoint,
+			hdrs,
+			reqPayload,
+		)
+		return resp, err
+	}
+
+	// Step 1: Cheap unauthenticated PoW probe (avoids burning a BRC-104 handshake before solving PoW).
+	probeReq, err := http.NewRequestWithContext(sCtx, http.MethodPost, endpoint, bytes.NewReader(reqPayload))
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	probeReq.Header.Set("Content-Type", "application/json")
+	probeResp, err := s.httpClient.Do(probeReq)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	powSol := ""
+	switch probeResp.StatusCode {
+	case http.StatusPaymentRequired, http.StatusTooManyRequests:
+		chal := extractChallenge(probeResp)
 		if chal == "" {
-			return nil, nil, 0, fmt.Errorf("sponsor %s returned 402 without X-Nektar-PoW-Challenge", endpoint)
+			return nil, nil, 0, fmt.Errorf("sponsor %s returned %d without X-Nektar-PoW-Challenge", endpoint, probeResp.StatusCode)
 		}
 		sol, pErr := core.SolvePoW(chal)
 		if pErr != nil {
 			return nil, nil, 0, fmt.Errorf("solve sponsor PoW: %w", pErr)
 		}
-		resp, err = doPost(sol)
-		if err != nil {
-			return nil, nil, 0, err
+		powSol = sol
+	default:
+		_ = probeResp.Body.Close()
+	}
+
+	// Step 2: Mutually authenticated BRC-104 request proving ownership of the 0-sat caller's identity key.
+	resp, err := doAuthPost(powSol)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		if chal := extractChallenge(resp); chal != "" {
+			sol, pErr := core.SolvePoW(chal)
+			if pErr != nil {
+				return nil, nil, 0, fmt.Errorf("solve escalated sponsor PoW: %w", pErr)
+			}
+			resp, err = doAuthPost(sol)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+		} else {
+			return nil, nil, 0, fmt.Errorf("sponsor %s rate limited (HTTP 429)", endpoint)
 		}
 	}
 	defer resp.Body.Close()

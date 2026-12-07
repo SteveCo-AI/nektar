@@ -680,7 +680,9 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 	now := time.Now().Unix()
 	if dealID != "" && e.mem != nil && e.mem.DB() != nil {
 		if existing, gErr := e.mem.DB().GetDeal(dealID); gErr == nil && existing.Status == "settled" { //nolint:contextcheck // store.DB has no ctx
-			_ = e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)) //nolint:contextcheck // store.DB has no ctx
+			if fErr := e.mem.DB().FulfillObligation(ObligationID(dealID, ObligationDeliverPurchase)); fErr != nil { //nolint:contextcheck // store.DB has no ctx
+				log.Printf("market: fulfill deliver obligation for settled deal %s: %v", dealID, fErr)
+			}
 			return buyerDeliverResult{NowUnix: now}, nil
 		}
 	}

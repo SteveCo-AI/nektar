@@ -589,7 +589,9 @@ func (b *Broker) openNewBuyerCreditTab(
 		}
 		if deferredNoSend {
 			if eng := b.mem.Chain().Engine(); eng != nil {
-				_ = eng.MarkSubmissionUnknown(ctx, payTxID)
+				if mErr := eng.MarkSubmissionUnknown(ctx, payTxID); mErr != nil {
+					log.Printf("market: mark credit tab funding tx %s unknown: %v", payTxID, mErr)
+				}
 			}
 		}
 		return nil, nil

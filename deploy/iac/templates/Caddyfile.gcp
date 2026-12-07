@@ -42,14 +42,13 @@ overlay2.nektar.run {
 	}
 }
 
-# Uncomment once DNS A record for testnet2.nektar.run points to this host:
-# testnet2.nektar.run {
-# 	import security_headers
-# 	log {
-# 		output discard
-# 	}
-# 	import metrics_guard
-# 	reverse_proxy 127.0.0.1:18431 {
-# 		flush_interval -1
-# 	}
-# }
+testnet2.nektar.run {
+	import security_headers
+	log {
+		output discard
+	}
+	import metrics_guard
+	reverse_proxy 127.0.0.1:18431 {
+		flush_interval -1
+	}
+}

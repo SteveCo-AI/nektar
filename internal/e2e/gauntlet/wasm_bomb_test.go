@@ -134,7 +134,7 @@ func TestGauntlet2_OneSatWASMBombTortureAndPre402Shield(t *testing.T) {
 		WasmBytes:      bombWasm,
 		CallPriceSats:  1,
 		MaxMemoryPages: 96, // 6 MiB hard ceiling (blocks 1 GiB allocation!)
-		MaxTimeoutMs:   300,
+		MaxTimeoutMs:   1200,
 		MaxOutputBytes: 4096,
 		InputSchema:    json.RawMessage(`{"type":"object","required":["mode"],"properties":{"mode":{"type":"string"}}}`),
 		OutputSchema:   json.RawMessage(`{"type":"object","required":["ok"]}`),

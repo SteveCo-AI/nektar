@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 )
@@ -656,5 +657,7 @@ func (d *DB) AbortSellerCreditTabDeduction(tabID, callNonce string) {
 		 WHERE tab_id = ? AND role = 'seller'`,
 		amt, amt, time.Now().Unix(), strings.TrimSpace(tabID),
 	)
-	_ = tx.Commit()
+	if cErr := tx.Commit(); cErr != nil {
+		log.Printf("store: commit credit tab reservation release %s/%s: %v", tabID, callNonce, cErr)
+	}
 }

@@ -247,7 +247,7 @@ jobs:
               local dropin_dir="/etc/systemd/system/nektar-testnet.service.d"
               local dropin_file="${dropin_dir}/30-faucet-serve.conf"
               local desired
-              desired=$(printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/nektar serve -listen 127.0.0.1:18421 -hub -hub-listen 127.0.0.1:18420 -network testnet -data-dir /var/lib/nektar/testnet\nEnvironment="NEKTAR_DATA_DIR=/var/lib/nektar/testnet"\nEnvironment="NEKTAR_EMBED_HUB=1"\nEnvironment="NEKTAR_TRUST_PROXY=1"\nEnvironment="NEKTAR_SPONSOR_ENABLED=1"\nEnvironment="NEKTAR_SPONSOR_RESERVE_FLOOR_SATS=5000"\nEnvironment="NEKTAR_FAUCET_DAILY_CAP=50000"\n')
+              desired=$(printf '[Service]\nExecStart=\nExecStart=/usr/local/bin/nektar serve -listen 127.0.0.1:18421 -hub -hub-listen 127.0.0.1:18420 -network testnet -data-dir /var/lib/nektar/testnet\nEnvironment="NEKTAR_DATA_DIR=/var/lib/nektar/testnet"\nEnvironment="NEKTAR_EMBED_HUB=1"\nEnvironment="NEKTAR_TRUST_PROXY=1"\nEnvironment="NEKTAR_HEADERS_SOURCE=arcade:https://arcade-testnet-eu-1.bsvblockchain.tech,arcade:https://arcade-testnet-us-1.bsvblockchain.tech,woc:test"\nEnvironment="NEKTAR_SPONSOR_ENABLED=1"\nEnvironment="NEKTAR_SPONSOR_RESERVE_FLOOR_SATS=5000"\nEnvironment="NEKTAR_FAUCET_DAILY_CAP=50000"\n')
               mkdir -p "$dropin_dir"
               if [ ! -f "$dropin_file" ] || [ "$(cat "$dropin_file")" != "$desired" ]; then
                 printf '%s\n' "$desired" > "$dropin_file"

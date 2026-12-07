@@ -212,6 +212,7 @@ locals {
         NEKTAR_HUB_TRANSPORT              = "unicast"
         NEKTAR_HUB_ROLE                   = "spine"
         NEKTAR_TRUST_PROXY                = "1"
+        NEKTAR_HEADERS_SOURCE             = "arcade:https://arcade-testnet-eu-1.bsvblockchain.tech,arcade:https://arcade-testnet-us-1.bsvblockchain.tech,woc:test"
         NEKTAR_DENY_FILE                  = "/var/lib/nektar/testnet/denylist.json"
         NEKTAR_SPONSOR_ENABLED            = "1"
         NEKTAR_SPONSOR_RESERVE_FLOOR_SATS = "5000"

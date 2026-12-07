@@ -37,6 +37,11 @@ func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method
 	if info == nil || !core.IsLoopbackEndpointURL(info.URL) {
 		return nil, fmt.Errorf("refusing non-loopback daemon URL in daemon.json")
 	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+	}
 	var rdr io.Reader
 	if body != nil {
 		b, _ := json.Marshal(body)
@@ -65,7 +70,7 @@ func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	resp, err := (&http.Client{}).Do(req) //nolint:gosec // info.URL is verified loopback by core.IsLoopbackEndpointURL above
 	if err != nil {
 		return nil, err
 	}
@@ -89,8 +94,28 @@ func callLiveAPIWithContext(ctx context.Context, info *server.DaemonInfo, method
 	return out, nil
 }
 
+func defaultToolTimeout(tool string) time.Duration {
+	switch tool {
+	case "buyCapsule", "want", "callBox", "runPipeline", "proveZK", "importCapsule", "ingest":
+		return 5 * time.Minute
+	case "sellCapsule", "sell", "anchor", "publishBox", "peers", "handle":
+		return 60 * time.Second
+	default:
+		return 20 * time.Second
+	}
+}
+
+func callLiveToolWithTimeout(info *server.DaemonInfo, tool string, args any, timeout time.Duration) (any, error) {
+	if timeout <= 0 {
+		timeout = defaultToolTimeout(tool)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	return callLiveAPIWithContext(ctx, info, http.MethodPost, "/v1/tools/"+tool, args)
+}
+
 func callLiveTool(info *server.DaemonInfo, tool string, args any) (any, error) {
-	return callLiveAPI(info, http.MethodPost, "/v1/tools/"+tool, args)
+	return callLiveToolWithTimeout(info, tool, args, defaultToolTimeout(tool))
 }
 
 func cmdDoctor(args []string) error {
@@ -438,6 +463,7 @@ func cmdBuy(args []string) error {
 	zkOnChain := fs.Bool("zk-onchain", false, "Require Gear 2 L1 BSV miner-verified BN254 Groth16 + BuyGated settlement")
 	zkMinUnits := fs.Uint("zk-min-units", 0, "Optional minimum ZK-proven unit count")
 	fromHandle := fs.String("from", "", "Optional seller LightBSV handle (<handle>@domain) to resolve & discover hubs from")
+	timeout := fs.Duration("timeout", 5*time.Minute, "Maximum time to wait for deal settlement (e.g. 5m)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	posArgs, err := parseInterspersedFlags(fs, args)
 	if err != nil {
@@ -469,7 +495,8 @@ func cmdBuy(args []string) error {
 			}
 		}
 	}
-	out, err := callLiveTool(info, "buyCapsule", map[string]any{
+	startedAt := time.Now().Add(-2 * time.Second).Unix()
+	out, err := callLiveToolWithTimeout(info, "buyCapsule", map[string]any{
 		"domains":          strings.Split(*domains, ","),
 		"question":         q,
 		"maxSats":          *maxSats,
@@ -480,11 +507,55 @@ func cmdBuy(args []string) error {
 		"requireZk":        *requireZK || *zkOnChain,
 		"zkOnChain":        *zkOnChain,
 		"zkMinUnits":       uint32(*zkMinUnits),
-	})
+	}, *timeout)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w%s", err, summarizeRecentBuyerDealAfterTimeout(info, startedAt))
+		}
 		return err
 	}
 	return printJSON(out)
+}
+
+func summarizeRecentBuyerDealAfterTimeout(info *server.DaemonInfo, sinceUnix int64) string {
+	res, err := callLiveToolWithTimeout(info, "deals", map[string]any{}, 5*time.Second)
+	if err != nil {
+		return " (CLI wait timed out; the deal may still be settling server-side — check `nektar status` or the dashboard)"
+	}
+	m, ok := res.(map[string]any)
+	if !ok {
+		return " (CLI wait timed out; check `nektar status` or the dashboard for server-side deal progress)"
+	}
+	rawDeals, ok := m["deals"].([]any)
+	if !ok {
+		return " (CLI wait timed out; check `nektar status` or the dashboard for server-side deal progress)"
+	}
+	for _, item := range rawDeals {
+		d, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := d["role"].(string)
+		if role != "buyer" {
+			continue
+		}
+		if updatedAt, _ := d["updatedAt"].(float64); updatedAt > 0 && int64(updatedAt) < sinceUnix {
+			continue
+		}
+		dealID, _ := d["dealId"].(string)
+		status, _ := d["status"].(string)
+		txid, _ := d["paymentTxId"].(string)
+		if txid == "" {
+			txid, _ = d["paymentTxid"].(string)
+		}
+		if dealID != "" {
+			if txid != "" {
+				return fmt.Sprintf(" (deal %s is %s server-side; paymentTxid=%s — inspect via dashboard or `nektar recall`)", dealID, status, txid)
+			}
+			return fmt.Sprintf(" (deal %s is %s server-side — inspect via dashboard or `nektar status`)", dealID, status)
+		}
+	}
+	return " (CLI wait timed out; the deal may still be settling server-side — check `nektar status` or the dashboard)"
 }
 
 func cmdImport(args []string) error {

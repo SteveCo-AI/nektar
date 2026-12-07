@@ -117,7 +117,8 @@ type Broker struct {
 	stopCancel context.CancelFunc
 	wg         sync.WaitGroup
 
-	sseConnected atomic.Int64
+	sseConnected       atomic.Int64
+	postageWarmRunning atomic.Bool
 	sseConnCh    chan struct{}
 	lookupWakeCh chan struct{}
 	bboxWakeCh   chan struct{}
@@ -541,6 +542,12 @@ func (b *Broker) Start(ctx context.Context) {
 	b.wg.Go(func() {
 		b.runOutboxDeliveryRecoveryLoop(runCtx)
 	})
+	if b.mem != nil && b.mem.Chain() != nil {
+		netName := b.mem.Chain().Network()
+		if (netName == "testnet" || netName == "main") && b.mem.Chain().BalanceSats() >= 250 {
+			b.triggerWarmPostageAsync(runCtx)
+		}
+	}
 	b.wg.Add(4)
 	go func() {
 		defer b.wg.Done()
@@ -657,12 +664,25 @@ func (b *Broker) syncLocalEngineAskers(runCtx context.Context, elected []string)
 	b.mu.Unlock()
 }
 
+func (b *Broker) triggerWarmPostageAsync(runCtx context.Context) {
+	if b == nil || runCtx.Err() != nil {
+		return
+	}
+	if !b.postageWarmRunning.CompareAndSwap(false, true) {
+		return
+	}
+	b.wg.Go(func() {
+		defer b.postageWarmRunning.Store(false)
+		b.WarmPostageTrees(runCtx)
+	})
+}
+
 func (b *Broker) runEventBusCoordinator(runCtx context.Context) {
 	if b.mem == nil || b.mem.EventBus() == nil {
 		<-runCtx.Done()
 		return
 	}
-	sub := b.mem.EventBus().Subscribe([]string{"system:discovery", "chain:tx_mined"}, 32)
+	sub := b.mem.EventBus().Subscribe([]string{"system:discovery", "chain:tx_mined", "wallet:funded", "wallet:sync"}, 32)
 	if sub == nil {
 		<-runCtx.Done()
 		return
@@ -683,6 +703,8 @@ func (b *Broker) runEventBusCoordinator(runCtx context.Context) {
 				b.syncLocalEngineAskers(runCtx, elected)
 			case "chain:tx_mined":
 				b.PollPendingConfirmations(runCtx)
+			case "wallet:funded", "wallet:sync":
+				b.triggerWarmPostageAsync(runCtx)
 			}
 		}
 	}

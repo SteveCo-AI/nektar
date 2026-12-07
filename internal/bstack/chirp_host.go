@@ -32,9 +32,9 @@ import (
 
 const (
 	defaultUploadSessionLife     = 30 * time.Minute
-	maxUploadSessionsGlobal      = 64
-	maxUploadSessionsPerIdentity = 4
-	maxUploadSessionsPerSubnet   = 8
+	maxUploadSessionsGlobal      = 256
+	maxUploadSessionsPerIdentity = 8
+	maxUploadSessionsPerSubnet   = 24
 	maxUploadObjectsSession      = 1 << 14
 	defaultMaxUnclaimedBytes     = 512 << 20 // 512 MiB staged pool cap on embedded hub
 	DefaultBstoreFreeTierBytes   = 64 << 10  // 64 KiB free tier for small capsules
@@ -116,9 +116,15 @@ func NewChirpHost(ctx context.Context, dir, baseURL string, walletIfc auth104.Wa
 
 	authSrv, err := auth104.New(ctx, auth104.Config{
 		Wallet:     walletIfc,
-		Handshakes: auth104.Budget{Rate: 50, Burst: 100},
-		PerAddress: auth104.Budget{Rate: 50, Burst: 100},
+		Handshakes: auth104.Budget{Rate: 200, Burst: 400},
+		PerAddress: auth104.Budget{Rate: 100, Burst: 200},
 		Responses:  auth104.Budget{Rate: 250, Burst: 500},
+		ClientAddr: func(r *http.Request) string {
+			if addr, ok := core.ExtractTrustedClientAddr(r, core.TrustedProxiesFromEnv()); ok {
+				return addr.String()
+			}
+			return r.RemoteAddr
+		},
 	})
 	if err != nil {
 		if ownsTemp {
@@ -411,8 +417,12 @@ func (h *ChirpHost) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 		}
 		h.mu.Lock()
 		orphans := h.sweepExpiredUploadsLocked(now)
-		var ownerOpen, subnetOpen int
+		var openGlobal, ownerOpen, subnetOpen int
 		for _, active := range h.uploads {
+			if len(active.committed) > 0 {
+				continue
+			}
+			openGlobal++
 			if active.owner == ownerLower {
 				ownerOpen++
 			}
@@ -420,12 +430,12 @@ func (h *ChirpHost) handleUploadCreate(w http.ResponseWriter, r *http.Request) {
 				subnetOpen++
 			}
 		}
-		if len(h.uploads) >= maxUploadSessionsGlobal || ownerOpen >= maxUploadSessionsPerIdentity || subnetOpen >= maxUploadSessionsPerSubnet {
+		if openGlobal >= maxUploadSessionsGlobal || ownerOpen >= maxUploadSessionsPerIdentity || subnetOpen >= maxUploadSessionsPerSubnet {
 			h.mu.Unlock()
 			for _, obj := range orphans {
 				_ = h.store.DeleteObject(obj)
 			}
-			return auth104.Error(http.StatusTooManyRequests, "ERR_RATE_LIMITED", "upload session quota exceeded for identity or subnet")
+			return auth104.Error(http.StatusTooManyRequests, "ERR_RATE_LIMITED", "upload session quota exceeded for identity or subnet", "Retry-After", "2")
 		}
 		if q.MaxUnclaimedBytes > 0 && h.totalUnclaimed >= q.MaxUnclaimedBytes {
 			h.mu.Unlock()
@@ -616,6 +626,7 @@ func (h *ChirpHost) uploadCommit(r *http.Request, id string, body []byte, who *a
 	}
 	sess.committed[root] = true
 	h.holdings[root] = closureSet
+	delete(h.uploads, id)
 	h.mu.Unlock()
 	_ = h.persistHeldRoot(root, closureSet)
 
@@ -905,7 +916,8 @@ func UploadChirpClosure(
 			timeout = baseHTTP.Timeout
 		}
 	}
-	tap := &heldpay.Tap{Next: nextRT}
+	tap429 := &chirp429Tap{next: nextRT}
+	tap := &heldpay.Tap{Next: tap429}
 	hpClient := &http.Client{Transport: tap, Timeout: timeout, CheckRedirect: checkRedir}
 	af := authhttp.New(walletIfc, authhttp.WithHttpClient(hpClient), authhttp.WithoutLogging())
 
@@ -924,18 +936,18 @@ func UploadChirpClosure(
 		"logicalLength":    logicalLen,
 	})
 	uploadsBase := origin + "/chirp/v1/uploads"
-	openResp, err := af.Fetch(ctx, uploadsBase, &authhttp.SimplifiedFetchRequestOptions{
-		Method:  http.MethodPost,
-		Headers: map[string]string{"content-type": "application/json"},
-		Body:    openBody,
+	openStatus, openRaw, err := fetchChirpWithRetry(ctx, af, tap429, chirpFetchReq{
+		url:         uploadsBase,
+		method:      http.MethodPost,
+		contentType: "application/json",
+		body:        openBody,
+		maxRead:     64 << 10,
 	})
 	if err != nil {
 		return fmt.Errorf("bstore: open upload session at %s: %w", origin, err)
 	}
-	openRaw, _ := io.ReadAll(io.LimitReader(openResp.Body, 64<<10))
-	_ = openResp.Body.Close()
-	if openResp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("bstore: open upload session HTTP %d at %s: %s", openResp.StatusCode, origin, strings.TrimSpace(string(openRaw)))
+	if openStatus != http.StatusCreated {
+		return fmt.Errorf("bstore: open upload session HTTP %d at %s: %s", openStatus, origin, strings.TrimSpace(string(openRaw)))
 	}
 	var opened struct {
 		UploadID string `json:"uploadId"`
@@ -960,18 +972,18 @@ func UploadChirpClosure(
 			return fmt.Errorf("bstore: load local object %x: %w", h[:8], gErr)
 		}
 		putURL := sessBase + "/objects/" + chirp.Identifier(h)
-		putResp, pErr := af.Fetch(uCtx, putURL, &authhttp.SimplifiedFetchRequestOptions{
-			Method:  http.MethodPut,
-			Headers: map[string]string{"content-type": "application/octet-stream"},
-			Body:    data,
+		putStatus, putMsg, pErr := fetchChirpWithRetry(uCtx, af, tap429, chirpFetchReq{
+			url:         putURL,
+			method:      http.MethodPut,
+			contentType: "application/octet-stream",
+			body:        data,
+			maxRead:     16 << 10,
 		})
 		if pErr != nil {
 			return fmt.Errorf("bstore: PUT object %x: %w", h[:8], pErr)
 		}
-		putMsg, _ := io.ReadAll(io.LimitReader(putResp.Body, 16<<10))
-		_ = putResp.Body.Close()
-		if putResp.StatusCode != http.StatusCreated && putResp.StatusCode != http.StatusNoContent {
-			return fmt.Errorf("bstore: PUT object %x HTTP %d: %s", h[:8], putResp.StatusCode, strings.TrimSpace(string(putMsg)))
+		if putStatus != http.StatusCreated && putStatus != http.StatusNoContent {
+			return fmt.Errorf("bstore: PUT object %x HTTP %d: %s", h[:8], putStatus, strings.TrimSpace(string(putMsg)))
 		}
 		return nil
 	}
@@ -1023,20 +1035,176 @@ func UploadChirpClosure(
 	commitBody, _ := json.Marshal(map[string]string{
 		"rootIdentifier": chirp.Identifier(rootHash),
 	})
-	commitResp, err := af.Fetch(ctx, sessBase+"/commit", &authhttp.SimplifiedFetchRequestOptions{
-		Method:  http.MethodPost,
-		Headers: map[string]string{"content-type": "application/json"},
-		Body:    commitBody,
+	commitStatus, commitMsg, err := fetchChirpWithRetry(ctx, af, tap429, chirpFetchReq{
+		url:         sessBase + "/commit",
+		method:      http.MethodPost,
+		contentType: "application/json",
+		body:        commitBody,
+		maxRead:     64 << 10,
 	})
 	if err != nil {
 		return fmt.Errorf("bstore: commit closure %x: %w", rootHash[:8], err)
 	}
-	commitMsg, _ := io.ReadAll(io.LimitReader(commitResp.Body, 64<<10))
-	_ = commitResp.Body.Close()
-	if commitResp.StatusCode != http.StatusCreated && commitResp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("bstore: commit closure %x HTTP %d: %s", rootHash[:8], commitResp.StatusCode, strings.TrimSpace(string(commitMsg)))
+	if commitStatus != http.StatusCreated && commitStatus != http.StatusAccepted {
+		return fmt.Errorf("bstore: commit closure %x HTTP %d: %s", rootHash[:8], commitStatus, strings.TrimSpace(string(commitMsg)))
 	}
 	return nil
+}
+
+type chirp429Record struct {
+	status       int
+	retryAfter   string
+	powChallenge string
+}
+
+type chirp429Tap struct {
+	next http.RoundTripper
+	mu   sync.Mutex
+	seen map[string]chirp429Record
+}
+
+func chirp429Key(method, rawURL string) string {
+	return strings.ToUpper(strings.TrimSpace(method)) + " " + strings.TrimSpace(rawURL)
+}
+
+func (t *chirp429Tap) clear(method, rawURL string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	delete(t.seen, chirp429Key(method, rawURL))
+	t.mu.Unlock()
+}
+
+func (t *chirp429Tap) take(method, rawURL string) (chirp429Record, bool) {
+	if t == nil {
+		return chirp429Record{}, false
+	}
+	k := chirp429Key(method, rawURL)
+	t.mu.Lock()
+	rec, ok := t.seen[k]
+	delete(t.seen, k)
+	t.mu.Unlock()
+	return rec, ok
+}
+
+func (t *chirp429Tap) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt := t.next
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	resp, err := rt.RoundTrip(req)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests && req != nil && req.URL != nil {
+		k := chirp429Key(req.Method, req.URL.String())
+		t.mu.Lock()
+		if t.seen == nil {
+			t.seen = make(map[string]chirp429Record, 8)
+		}
+		t.seen[k] = chirp429Record{
+			status:       resp.StatusCode,
+			retryAfter:   strings.TrimSpace(resp.Header.Get("Retry-After")),
+			powChallenge: strings.TrimSpace(resp.Header.Get("X-Nektar-PoW-Challenge")),
+		}
+		t.mu.Unlock()
+	}
+	return resp, err
+}
+
+func chirpRetryDelay(retryAfter string, attempt int) time.Duration {
+	if raw := strings.TrimSpace(retryAfter); raw != "" {
+		if sec, err := strconv.Atoi(raw); err == nil && sec > 0 {
+			return min(time.Duration(sec)*time.Second, 5*time.Second)
+		}
+	}
+	switch attempt {
+	case 0:
+		return 500 * time.Millisecond
+	case 1:
+		return 1500 * time.Millisecond
+	default:
+		return 3 * time.Second
+	}
+}
+
+type chirpFetchReq struct {
+	url         string
+	method      string
+	contentType string
+	body        []byte
+	maxRead     int64
+}
+
+func resolveChirp429Retry(ctx context.Context, headers map[string]string, retryAfter, powChal string, attempt int) (retry bool, err error) {
+	if powChal != "" {
+		if sol, sErr := core.SolvePoW(powChal); sErr == nil && sol != "" {
+			headers["x-nektar-pow"] = sol
+			return true, nil
+		}
+		return false, nil
+	}
+	if waitErr := waitChirpRetry(ctx, chirpRetryDelay(retryAfter, attempt)); waitErr != nil {
+		return false, waitErr
+	}
+	return true, nil
+}
+
+func fetchChirpWithRetry(
+	ctx context.Context,
+	af *authhttp.AuthFetch,
+	tap429 *chirp429Tap,
+	req chirpFetchReq,
+) (int, []byte, error) {
+	const maxAttempts = 4
+	headers := map[string]string{"content-type": req.contentType}
+	var lastStatus int
+	var lastBody []byte
+	for attempt := range maxAttempts {
+		tap429.clear(req.method, req.url)
+		resp, err := af.Fetch(ctx, req.url, &authhttp.SimplifiedFetchRequestOptions{
+			Method:  req.method,
+			Headers: headers,
+			Body:    req.body,
+		})
+		if err != nil {
+			rec, ok := tap429.take(req.method, req.url)
+			if !ok || rec.status != http.StatusTooManyRequests || attempt == maxAttempts-1 {
+				return 0, nil, err
+			}
+			retry, rErr := resolveChirp429Retry(ctx, headers, rec.retryAfter, rec.powChallenge, attempt)
+			if rErr != nil {
+				return 0, nil, rErr
+			}
+			if !retry {
+				return 0, nil, err
+			}
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, req.maxRead))
+		_ = resp.Body.Close()
+		lastStatus, lastBody = resp.StatusCode, raw
+		if resp.StatusCode != http.StatusTooManyRequests || attempt == maxAttempts-1 {
+			return resp.StatusCode, raw, nil
+		}
+		retry, rErr := resolveChirp429Retry(ctx, headers, resp.Header.Get("Retry-After"), strings.TrimSpace(resp.Header.Get("X-Nektar-PoW-Challenge")), attempt)
+		if rErr != nil {
+			return 0, nil, rErr
+		}
+		if !retry {
+			return resp.StatusCode, raw, nil
+		}
+	}
+	return lastStatus, lastBody, nil
+}
+
+func waitChirpRetry(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func detectChirpRootFromHashes(objStore ObjectStore, hashes [][32]byte) [32]byte {

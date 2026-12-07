@@ -3,13 +3,18 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/server"
 )
 
 func TestVerifyMissingJSONFailsClosed(t *testing.T) {
@@ -152,5 +157,69 @@ func TestProveDraftVerifyHintAndAmbiguityOutputPath(t *testing.T) {
 	}
 	if !strings.Contains(string(outBytes), "nektar verify --offline-structural "+draftOut) {
 		t.Fatalf("expected draft prove to print --offline-structural verify hint, got:\n%s", string(outBytes))
+	}
+}
+
+func TestBuyToolTimeoutAndRecoverySummary(t *testing.T) {
+	if got := defaultToolTimeout("buyCapsule"); got != 5*time.Minute {
+		t.Fatalf("expected defaultToolTimeout(buyCapsule)=5m, got %v", got)
+	}
+	if got := defaultToolTimeout("want"); got != 5*time.Minute {
+		t.Fatalf("expected defaultToolTimeout(want)=5m, got %v", got)
+	}
+	if got := defaultToolTimeout("status"); got != 20*time.Second {
+		t.Fatalf("expected defaultToolTimeout(status)=20s, got %v", got)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/health":
+			_, _ = w.Write([]byte(`{"ok":true,"network":"testnet"}`))
+		case "/v1/tools/buyCapsule":
+			time.Sleep(250 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"ok":true,"mode":"instant_fill","dealId":"deal-42","status":"settled"}`))
+		case "/v1/tools/deals":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"deals": []map[string]any{
+					{
+						"dealId":      "deal-42",
+						"role":        "buyer",
+						"status":      "settled",
+						"paymentTxId": "b74ccf14abc",
+						"updatedAt":   time.Now().Unix(),
+					},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	dir := t.TempDir()
+	t.Setenv("NEKTAR_DATA_DIR", dir)
+	t.Setenv("NEKTAR_ISOLATED_DAEMON", "1")
+	if err := server.WriteDaemonInfo(dir, server.DaemonInfo{
+		URL:     ts.URL,
+		Network: "testnet",
+		DataDir: dir,
+		PID:     os.Getpid(),
+	}); err != nil {
+		t.Fatalf("WriteDaemonInfo: %v", err)
+	}
+
+	// 1. Short -timeout must report DeadlineExceeded AND surface server-side deal recovery details.
+	err := cmdBuy([]string{"-data-dir", dir, "-timeout", "50ms", "ARC 409 retry fix"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got: %v", err)
+	}
+	if !strings.Contains(err.Error(), "deal-42") || !strings.Contains(err.Error(), "settled") || !strings.Contains(err.Error(), "b74ccf14abc") {
+		t.Fatalf("expected timeout error to surface server-side deal summary, got: %v", err)
+	}
+
+	// 2. Sufficient -timeout must complete cleanly without false timeout.
+	if err := cmdBuy([]string{"-data-dir", dir, "-timeout", "2s", "ARC 409 retry fix"}); err != nil {
+		t.Fatalf("expected cmdBuy with 2s timeout to succeed, got: %v", err)
 	}
 }

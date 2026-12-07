@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
+	"github.com/lightwebinc/bstore/auth104"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/contracts"
@@ -370,7 +371,71 @@ func (a *App) handleMarketQuery(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleMarketSubscribe activates a time-windowed NMU-1 `subscription` Shard Feed (and Grade S update SLA) over BRC-105 HTTP 402.
+const (
+	feedStreamTicketTTLSec = 60
+	maxActiveFeedTickets   = 8192
+)
+
+type feedStreamTicket struct {
+	subID     string
+	shard     string
+	buyerPub  string
+	expiresAt int64
+}
+
+func (a *App) mintFeedStreamTicket(subID, shard, buyerPub string, nowUnix int64) (string, int64) {
+	var raw [24]byte
+	_, _ = rand.Read(raw[:])
+	tok := hex.EncodeToString(raw[:])
+	key := oauthSecretKey(tok)
+	exp := nowUnix + feedStreamTicketTTLSec
+
+	a.feedTicketMu.Lock()
+	defer a.feedTicketMu.Unlock()
+	if a.feedTickets == nil {
+		a.feedTickets = make(map[string]feedStreamTicket)
+	}
+	if len(a.feedTickets) >= maxActiveFeedTickets {
+		for k, v := range a.feedTickets {
+			if nowUnix > v.expiresAt {
+				delete(a.feedTickets, k)
+			}
+		}
+		for len(a.feedTickets) >= maxActiveFeedTickets {
+			for k := range a.feedTickets {
+				delete(a.feedTickets, k)
+				break
+			}
+		}
+	}
+	a.feedTickets[key] = feedStreamTicket{
+		subID:     subID,
+		shard:     shard,
+		buyerPub:  strings.ToLower(strings.TrimSpace(buyerPub)),
+		expiresAt: exp,
+	}
+	return tok, exp
+}
+
+func (a *App) consumeFeedStreamTicket(rawTok, wantShard string, nowUnix int64) (feedStreamTicket, bool) {
+	tok := strings.TrimSpace(rawTok)
+	if tok == "" {
+		return feedStreamTicket{}, false
+	}
+	key := oauthSecretKey(tok)
+	a.feedTicketMu.Lock()
+	tkt, ok := a.feedTickets[key]
+	if ok {
+		delete(a.feedTickets, key)
+	}
+	a.feedTicketMu.Unlock()
+	if !ok || nowUnix > tkt.expiresAt || tkt.shard != wantShard {
+		return feedStreamTicket{}, false
+	}
+	return tkt, true
+}
+
+// handleMarketSubscribe activates a time-windowed NMU-1 `subscription` Shard Feed (and Grade S update SLA) over BRC-104 + BRC-105 HTTP 402.
 func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Shard       string `json:"shard"`
@@ -387,8 +452,16 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	buyerPub := strings.ToLower(strings.TrimSpace(in.BuyerPub))
+	if who := brc104CallerFrom(r.Context()); who != nil && strings.TrimSpace(who.Hex) != "" {
+		callerPub := strings.ToLower(strings.TrimSpace(who.Hex))
+		if buyerPub != "" && !strings.EqualFold(buyerPub, callerPub) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "buyerPub does not match BRC-104 authenticated caller"})
+			return
+		}
+		buyerPub = callerPub
+	}
 	if _, _, err := core.ParseStrictCompressedPubKey(buyerPub); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 33-byte compressed hex buyerPub is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid 33-byte compressed hex buyerPub (or BRC-104 authentication) is required"})
 		return
 	}
 	listing, err := a.mem.DB().GetSellListing(shard) //nolint:contextcheck // store.DB has no ctx
@@ -478,7 +551,7 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		log.Printf("server: record subscription economics event %s: %v", subID, err)
 	}
 	a.BroadcastDashboardEvent("subscription_created")
-	writeJSON(w, http.StatusOK, map[string]any{
+	respBody := map[string]any{
 		"ok":               true,
 		"subId":            subID,
 		"shard":            shard,
@@ -492,40 +565,85 @@ func (a *App) handleMarketSubscribe(w http.ResponseWriter, r *http.Request) {
 		"dealReceipt":      dr,
 		"dealReceiptToken": drTok,
 		"advisoryNote":     nmu.AdvisoryNMUNote,
+	}
+	if brc104CallerFrom(r.Context()) != nil {
+		tkt, tExp := a.mintFeedStreamTicket(subID, shard, buyerPub, now)
+		respBody["streamTicket"] = tkt
+		respBody["ticketExpiresAt"] = tExp
+	}
+	writeJSON(w, http.StatusOK, respBody)
+}
+
+// handleMarketFeedTicket (`POST /v1/market/feeds/{shard}/ticket`) mutually authenticates the subscriber
+// over BRC-104 (`bstore/auth104`) and mints a 60s single-use Bearer stream ticket for `GET /v1/market/feeds/{shard}`.
+func (a *App) handleMarketFeedTicket(w http.ResponseWriter, r *http.Request) {
+	if a.auth104 == nil {
+		auth104.Write(w, auth104.Error(http.StatusServiceUnavailable, "ERR_AUTH_UNAVAILABLE", "BRC-104 authentication is unavailable on this node"))
+		return
+	}
+	shard := strings.TrimSpace(r.PathValue("shard"))
+	a.auth104.Serve(w, r, 4<<10, func(_ context.Context, _ *http.Request, body []byte, who *auth104.Caller) auth104.Reply {
+		if who == nil || strings.TrimSpace(who.Hex) == "" {
+			return auth104.Error(http.StatusUnauthorized, "ERR_AUTH_REQUIRED", "feed stream tickets require BRC-104 authentication")
+		}
+		var in struct {
+			SubID string `json:"subId"`
+		}
+		if len(bytes.TrimSpace(body)) > 0 {
+			if err := json.Unmarshal(body, &in); err != nil {
+				return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "invalid JSON body")
+			}
+		}
+		subID := strings.TrimSpace(in.SubID)
+		if shard == "" || subID == "" {
+			return auth104.Error(http.StatusBadRequest, "ERR_BAD_REQUEST", "shard and subId are required")
+		}
+		sub, err := a.mem.DB().GetShardSubscription(subID) //nolint:contextcheck // store.DB has no ctx
+		if err != nil {
+			return auth104.Error(http.StatusInternalServerError, "ERR_INTERNAL", err.Error())
+		}
+		if sub == nil || !sub.Active || sub.Shard != shard || !strings.EqualFold(sub.BuyerPub, who.Hex) {
+			return auth104.Error(http.StatusForbidden, "ERR_FORBIDDEN", "subscription not found or not owned by BRC-104 caller")
+		}
+		now := time.Now().Unix()
+		if now >= sub.ExpiresAt {
+			return auth104.Error(http.StatusForbidden, "ERR_EXPIRED", "subscription expired")
+		}
+		tkt, exp := a.mintFeedStreamTicket(sub.SubID, shard, sub.BuyerPub, now)
+		return auth104.JSON(http.StatusOK, map[string]any{
+			"ok":        true,
+			"ticket":    tkt,
+			"expiresAt": exp,
+		})
 	})
 }
 
 func (a *App) authenticateFeedRequest(w http.ResponseWriter, r *http.Request) (*store.ShardSubscription, *store.SellListing, http.Flusher, bool) {
 	shard := strings.TrimSpace(r.PathValue("shard"))
-	subID := strings.TrimSpace(r.Header.Get(nmu.HeaderSubID))
-	pubHex := strings.ToLower(strings.TrimSpace(r.Header.Get(nmu.HeaderPub)))
-	sigHex := strings.TrimSpace(r.Header.Get(nmu.HeaderSig))
-	tsStr := strings.TrimSpace(r.Header.Get(nmu.HeaderTS))
-	nonce := strings.TrimSpace(r.Header.Get(nmu.HeaderNonce))
-	tsUnix, tsErr := strconv.ParseInt(tsStr, 10, 64)
+	authHdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	rawTicket := ""
+	if len(authHdr) > 7 && strings.EqualFold(authHdr[:7], "Bearer ") {
+		rawTicket = strings.TrimSpace(authHdr[7:])
+	}
 	now := time.Now().Unix()
-	if shard == "" || subID == "" || pubHex == "" || sigHex == "" || nonce == "" || tsErr != nil {
+	if shard == "" || rawTicket == "" {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
-			"error": "missing subscriber auth headers (X-Nektar-Sub-ID, X-Nektar-Pub, X-Nektar-Sig, X-Nektar-Ts, X-Nektar-Nonce)",
+			"error": "missing BRC-104 feed stream ticket (exchange via POST /v1/market/feeds/{shard}/ticket and pass Authorization: Bearer <ticket>)",
 		})
 		return nil, nil, nil, false
 	}
-	aud := strings.ToLower(strings.TrimSpace(r.Host))
-	if err := nmu.VerifyFeedAuth(pubHex, sigHex, shard, subID, tsUnix, now, nonce, aud); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
-		return nil, nil, nil, false
-	}
-	if !a.feedNonces.Claim(pubHex, nonce, now) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": nmu.ErrFeedAuthReplay.Error()})
+	tkt, ok := a.consumeFeedStreamTicket(rawTicket, shard, now)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid, expired, or already-used feed stream ticket"})
 		return nil, nil, nil, false
 	}
 
-	sub, err := a.mem.DB().GetShardSubscription(subID) //nolint:contextcheck // store.DB has no ctx
+	sub, err := a.mem.DB().GetShardSubscription(tkt.subID) //nolint:contextcheck // store.DB has no ctx
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return nil, nil, nil, false
 	}
-	if sub == nil || !sub.Active || sub.Shard != shard || !strings.EqualFold(sub.BuyerPub, pubHex) {
+	if sub == nil || !sub.Active || sub.Shard != shard || !strings.EqualFold(sub.BuyerPub, tkt.buyerPub) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "subscription not found or unauthorized"})
 		return nil, nil, nil, false
 	}

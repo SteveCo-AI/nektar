@@ -14,6 +14,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/go-sdk/auth/brc104"
+
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/policy"
 )
@@ -307,6 +309,7 @@ func (a *App) checkBrowserMutationCSRF(w http.ResponseWriter, r *http.Request) b
 		r.Header.Get("Authorization") == "" &&
 		r.Header.Get("X-Nektar-Token") == "" &&
 		r.Header.Get("X-BSV-Payment") == "" &&
+		r.Header.Get(brc104.HeaderRequestID) == "" &&
 		p != "/pair" && p != "/mcp" && p != "/a2a" &&
 		!strings.HasPrefix(p, "/v1/proxy/") && !strings.HasPrefix(p, "/oauth/") {
 		if strings.TrimSpace(r.Header.Get("X-Nektar-CSRF")) != "1" {

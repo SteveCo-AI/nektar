@@ -26,7 +26,6 @@ import (
 	"github.com/kryptokrates/nektar/internal/hub"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
-	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/telemetry"
@@ -101,7 +100,8 @@ type App struct {
 	feedMu       sync.Mutex
 	feedSubs     map[string]map[chan shardFeedFrame]struct{}
 	feedSubCount int
-	feedNonces   nmu.FeedNonceCache
+	feedTicketMu sync.Mutex
+	feedTickets  map[string]feedStreamTicket
 
 	rcpVerdictCache   *ttlCache[string, cachedReceiptVerdict]
 	skillExecMemCache *ttlCache[string, cachedSkillExecEntry]
@@ -309,6 +309,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		}(),
 		evSubs:          make(map[chan []byte]struct{}),
 		feedSubs:        make(map[string]map[chan shardFeedFrame]struct{}),
+		feedTickets:     make(map[string]feedStreamTicket),
 		rcpVerdictCache:   newTTLCache[string, cachedReceiptVerdict](512),
 		skillExecMemCache: newTTLCache[string, cachedSkillExecEntry](4096),
 		stateCache:        newTTLCache[stateCacheKey, map[string]any](8),

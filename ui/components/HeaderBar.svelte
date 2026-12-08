@@ -10,8 +10,10 @@
     live: boolean
     undockedCount: number
     brc100?: Brc100WalletState
+    brcBusy?: boolean
     theme: ResolvedTheme
     onToggleTheme: () => void
+    onToggleBrc100: () => void
     onSelectLens: (next: StageLens) => void
     onToggleSheet: (next: UtilitySheet) => void
     onOpenPalette: () => void
@@ -24,8 +26,10 @@
     live,
     undockedCount,
     brc100,
+    brcBusy = false,
     theme,
     onToggleTheme,
+    onToggleBrc100,
     onSelectLens,
     onToggleSheet,
     onOpenPalette
@@ -34,6 +38,15 @@
   const walletConnected = $derived(Boolean(brc100?.connected))
   const networkMatched = $derived(Boolean(brc100?.connected && brc100?.networkMatched))
   const readOnlySats = $derived(brc100?.readOnlySats ?? 0)
+  const brcTitle = $derived.by(() => {
+    if (walletConnected && networkMatched) {
+      return `BRC-100 connected (${brc100?.provider ?? 'BSV Desktop'} · ${fmtCompactSats(readOnlySats)}s) — click to disconnect`
+    }
+    if (walletConnected) {
+      return 'BRC-100 network mismatch — click to disconnect'
+    }
+    return 'BRC-100 disconnected — click to connect'
+  })
 
   const tabs = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
     const base: Array<{ id: StageLens; label: string }> = [
@@ -42,7 +55,6 @@
     ]
     if (marketEnabled) base.push({ id: 'market', label: 'Market' })
     base.push({ id: 'verify', label: 'Verify' })
-    base.push({ id: 'metrics', label: 'Metrics' })
     return base
   })
 </script>
@@ -85,26 +97,31 @@
     <div class="utils">
       <button
         type="button"
-        class="brc-btn mono num"
-        class:on={sheet === 'wallet'}
+        class="brc-orb-btn"
         class:connected={walletConnected && networkMatched}
         class:mismatch={walletConnected && !networkMatched}
-        onclick={() => onToggleSheet(sheet === 'wallet' ? 'none' : 'wallet')}
-        aria-label={walletConnected ? 'BRC-100 Wallet connected' : 'Connect BRC-100 Wallet'}
-        title={walletConnected
-          ? `BRC-100 (${brc100?.provider ?? 'BSV Desktop'}) · Balance`
-          : 'Connect BRC-100 Wallet to sign'}
+        class:busy={brcBusy}
+        disabled={brcBusy}
+        onclick={onToggleBrc100}
+        aria-pressed={walletConnected}
+        aria-label={brcTitle}
+        title={brcTitle}
       >
-        <span class="brc-dot" aria-hidden="true"></span>
-        {#if walletConnected && networkMatched}
-          <span>BRC-100</span>
-          <span class="brc-sep">·</span>
-          <span class="brc-sats">{fmtCompactSats(readOnlySats)}s</span>
-        {:else if walletConnected}
-          <span>BRC-100 · Mismatch</span>
-        {:else}
-          <span>Connect BRC-100</span>
-        {/if}
+        <span class="brc-orb" aria-hidden="true"></span>
+      </button>
+
+      <button
+        type="button"
+        class="ico-btn"
+        class:on={lens === 'metrics'}
+        onclick={() => onSelectLens(lens === 'metrics' ? 'memories' : 'metrics')}
+        aria-pressed={lens === 'metrics'}
+        aria-label="Metrics & telemetry"
+        title="Metrics & telemetry"
+      >
+        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+          <path d="M5.5 19v-5.5M12 19V5M18.5 19v-9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+        </svg>
       </button>
 
       <button
@@ -116,8 +133,10 @@
         title={undockedCount > 0 ? `Connected AI apps (${undockedCount} available)` : 'Connected AI apps'}
       >
         <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-          <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <rect x="4" y="4" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
         </svg>
         {#if undockedCount > 0}
           <span class="ico-dot" aria-hidden="true"></span>
@@ -133,8 +152,10 @@
         title="Settings"
       >
         <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-          <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          <path d="M4 6.5h4M12 6.5h8M4 12h10M18 12h2M4 17.5h6M14 17.5h6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          <circle cx="10" cy="6.5" r="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <circle cx="16" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <circle cx="12" cy="17.5" r="2" fill="none" stroke="currentColor" stroke-width="1.7" />
         </svg>
       </button>
 
@@ -266,59 +287,64 @@
     flex-shrink: 0;
   }
 
-  .brc-btn {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    height: 30px;
-    padding: 0 0.65rem;
+  .brc-orb-btn {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    display: grid;
+    place-items: center;
     background: transparent;
-    border: 1px solid var(--amber-line);
-    border-radius: 7px;
-    color: var(--amber);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    white-space: nowrap;
-    flex-shrink: 0;
-    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
-  }
-  .brc-btn:hover,
-  .brc-btn.on {
-    background: var(--amber-soft);
-  }
-  .brc-btn.connected {
-    border-color: var(--line2);
-    color: var(--ink2);
-  }
-  .brc-btn.connected:hover,
-  .brc-btn.connected.on {
-    background: var(--surf);
-    color: var(--ink);
-    border-color: var(--ok-line);
-  }
-  .brc-btn.mismatch {
-    border-color: var(--bad-line);
-    color: var(--bad);
-  }
-  .brc-dot {
-    width: 6px;
-    height: 6px;
+    border: 1px solid transparent;
     border-radius: 50%;
-    background: var(--amber);
+    cursor: pointer;
     flex-shrink: 0;
+    transition: background-color 140ms var(--ease), transform 140ms var(--ease), opacity 140ms var(--ease);
   }
-  .brc-btn.connected .brc-dot {
+  .brc-orb-btn:hover {
+    background: var(--surf);
+  }
+  .brc-orb-btn:disabled {
+    cursor: wait;
+    opacity: 0.55;
+  }
+  .brc-orb {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: transparent;
+    border: 2px solid var(--mut2);
+    transition: background-color 150ms var(--ease), border-color 150ms var(--ease), box-shadow 150ms var(--ease), transform 150ms var(--ease);
+  }
+  .brc-orb-btn:hover .brc-orb {
+    border-color: var(--ok);
+    box-shadow: 0 0 0 4px var(--ok-soft);
+  }
+  .brc-orb-btn.connected .brc-orb {
     background: var(--ok);
+    border-color: var(--ok);
+    box-shadow: 0 0 0 3px var(--ok-soft);
   }
-  .brc-btn.mismatch .brc-dot {
+  .brc-orb-btn.connected:hover .brc-orb {
+    box-shadow: 0 0 0 4px var(--bad-soft);
+    transform: scale(0.92);
+  }
+  .brc-orb-btn.mismatch .brc-orb {
     background: var(--bad);
+    border-color: var(--bad);
+    box-shadow: 0 0 0 3px var(--bad-soft);
   }
-  .brc-sep {
-    color: var(--mut2);
+  .brc-orb-btn.busy .brc-orb {
+    animation: orb-pulse 900ms ease-in-out infinite;
   }
-  .brc-sats {
-    color: var(--ink);
+  @keyframes orb-pulse {
+    0%, 100% {
+      transform: scale(1);
+      opacity: 1;
+    }
+    50% {
+      transform: scale(0.8);
+      opacity: 0.45;
+    }
   }
   .ico-btn {
     position: relative;

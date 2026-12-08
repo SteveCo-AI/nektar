@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte'
   import type { DockClient, MarketTapeEvent, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
   import { fmtSats } from './lib/format'
-  import { fetchAuthMode, operatorFetch, registerOperatorPrompter, unlockLoopbackBrc100, type AuthModeInfo } from './lib/api'
+  import { fetchAuthMode, operatorFetch, operatorJSON, registerOperatorPrompter, unlockLoopbackBrc100, type AuthModeInfo } from './lib/api'
   import {
     applyTheme,
     initTheme,
@@ -47,6 +47,7 @@
   let notebookFilter = $state('')
   let hashVerifyToken = $state('')
   let paletteOpen = $state(false)
+  let brcBusy = $state(false)
   let incomingCapsule = $state<File | null>(null)
   let incomingReceiptFile = $state<File | null>(null)
   let incomingFiles = $state<File[]>([])
@@ -155,6 +156,48 @@
     if (raw.startsWith('nektarr1.') || raw.startsWith('nektarx1.')) {
       hashVerifyToken = raw
       lens = 'verify'
+    }
+  }
+
+  async function toggleBrc100() {
+    if (brcBusy || !s) return
+    brcBusy = true
+    try {
+      const brc = s.treasury.brc100
+      if (brc?.connected) {
+        const r = await operatorJSON<{ ok?: boolean; error?: string }>(
+          'POST',
+          '/v1/wallet/brc100/disconnect',
+          {},
+          'Disconnect BRC-100 Wallet'
+        )
+        if (!r) return
+        if (!r.ok || r.data.ok === false) {
+          showToast(r.data.error ?? 'Disconnect failed', true)
+          return
+        }
+        showToast('BRC-100 disconnected · browsing read-only')
+        await load()
+        return
+      }
+      const provider = brc?.provider && brc.provider !== 'Embedded BRC-100' ? brc.provider : 'BSV Desktop'
+      const endpoint = brc?.endpoint || 'http://127.0.0.1:3321'
+      const r = await operatorJSON<{ ok?: boolean; brc100?: { provider?: string }; error?: string }>(
+        'POST',
+        '/v1/wallet/brc100/connect',
+        { provider, endpoint },
+        'Connect BRC-100 Wallet'
+      )
+      if (!r) return
+      if (!r.ok || !r.data.ok) {
+        showToast(r.data.error ?? 'Could not connect BRC-100 Wallet', true)
+        sheet = 'wallet'
+        return
+      }
+      showToast(`BRC-100 connected (${r.data.brc100?.provider || provider})`)
+      await load()
+    } finally {
+      brcBusy = false
     }
   }
 
@@ -362,8 +405,10 @@
       {live}
       {undockedCount}
       brc100={s.treasury.brc100}
+      {brcBusy}
       theme={resolvedTheme}
       onToggleTheme={toggleTheme}
+      onToggleBrc100={() => void toggleBrc100()}
       onSelectLens={(next) => {
         lens = next
         sheet = 'none'
@@ -469,6 +514,7 @@
               sheet = 'none'
               lens = 'metrics'
             }}
+            onOpenWallet={() => (sheet = 'wallet')}
           />
         {/if}
       </div>

@@ -24,9 +24,10 @@
     onToast: (msg: string, isErr?: boolean) => void
     onConfirm: (title: string, detail: string) => Promise<boolean>
     onOpenMetrics?: () => void
+    onOpenWallet?: () => void
   }
 
-  let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm, onOpenMetrics }: Props = $props()
+  let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm, onOpenMetrics, onOpenWallet }: Props = $props()
 
   let confirmMain = $state(false)
   let switchBusy = $state(false)
@@ -470,9 +471,14 @@
           {/if}
         </span>
       </div>
-      <p class="xs mut">
-        Signing keys stay inside the isolated wallet boundary (embedded SQLite BRC-100 or loopback <code class="mono">{brc100?.endpoint ?? 'http://127.0.0.1:3321'}</code>).
-      </p>
+      <div class="row-hd">
+        <span class="xs mut">
+          Signing keys stay inside the isolated wallet boundary (embedded SQLite BRC-100 or loopback <code class="mono">{brc100?.endpoint ?? 'http://127.0.0.1:3321'}</code>).
+        </span>
+        {#if onOpenWallet}
+          <button type="button" class="link-acc" onclick={onOpenWallet}>Wallet &amp; limits →</button>
+        {/if}
+      </div>
     </div>
 
     {#if zk?.gear1Plonk}

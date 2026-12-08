@@ -47,18 +47,6 @@ export function prettyMemoryName(name: string): string {
     .trim()
 }
 
-export function isInternalTopicId(t: string): boolean {
-  const s = (t || '').toLowerCase()
-  return (
-    s.startsWith('tm_') ||
-    s.startsWith('ls_') ||
-    s.startsWith('dom_') ||
-    s.startsWith('ont_') ||
-    s.startsWith('feed_') ||
-    s.startsWith('cluster:')
-  )
-}
-
 export function decodeInline(b64?: string): string {
   if (!b64) return ''
   try {
@@ -98,18 +86,4 @@ export function agoMs(ms: number | null | undefined): string {
 export function agoUnix(unixSec: number | null | undefined): string {
   if (!unixSec) return ''
   return agoMs(unixSec * 1000)
-}
-
-export function sparklinePath(amounts: number[], w = 220, h = 44): { line: string; fill: string } {
-  if (!amounts.length) return { line: '', fill: '' }
-  const cum = amounts
-    .slice()
-    .reverse()
-    .reduce<number[]>((acc, v, i) => [...acc, (acc[i - 1] ?? 0) + v], [])
-  const max = Math.max(...cum, 1)
-  const pts = cum.map(
-    (v, i) => [cum.length === 1 ? w / 2 : (i / (cum.length - 1)) * w, h - 4 - (v / max) * (h - 10)] as const
-  )
-  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ')
-  return { line, fill: `${line} L${w},${h} L0,${h} Z` }
 }

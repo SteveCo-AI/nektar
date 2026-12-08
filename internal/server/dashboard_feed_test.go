@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -82,5 +86,87 @@ func TestDashboardFeedDecryptsLocalCLKAForOperatorOnly(t *testing.T) {
 	steps, _ := loopMap["steps"].([]map[string]any)
 	if len(steps) != 4 || steps[0]["name"] != "remember" || steps[3]["name"] != "verify" {
 		t.Fatalf("expected 4-step memory loop (remember..verify), got: %+v", loopMap)
+	}
+}
+
+func TestDashboardFeedEndpointFiltersShardAndCommitHash(t *testing.T) {
+	ctx := context.Background()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	port, err := chain.Open(ctx, chain.Config{Network: "memory", DataDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem, err := memory.New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), memory.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mkt := market.NewEngine(mem, nil)
+	app, err := NewApp(mem, mkt, Config{ToolProfile: "memory", MarketDisabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	res, err := app.mem.Remember(ctx, memory.RememberInput{
+		Shard: "default",
+		Text:  "Customer #4821 approved for $500 refund under policy v2.3",
+	})
+	if err != nil {
+		t.Fatalf("Remember default: %v", err)
+	}
+	// Flood another shard beyond the 60-entry global cap to simulate background repo indexing.
+	for i := range 70 {
+		if _, err := app.mem.Remember(ctx, memory.RememberInput{
+			Shard: "code-big",
+			Text:  fmt.Sprintf("symbol func_%d in internal/pkg.go", i),
+		}); err != nil {
+			t.Fatalf("Remember code-big %d: %v", i, err)
+		}
+	}
+
+	ts := httptest.NewServer(app.Handler())
+	defer ts.Close()
+
+	// 1. Filtering by ?memory=default must still find default#1 even with 70 newer entries in code-big.
+	resp, err := http.Get(ts.URL + "/v1/feed?memory=default")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/feed?memory=default failed: resp=%v err=%v", resp, err)
+	}
+	var out struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode feed: %v", err)
+	}
+	resp.Body.Close()
+	if len(out.Entries) != 1 || !strings.Contains(fmt.Sprint(out.Entries[0]["text"]), "Customer #4821") {
+		t.Fatalf("expected 1 default entry with Customer #4821, got: %+v", out.Entries)
+	}
+
+	// 2. Searching by commit hash prefix across all memories must locate default#1.
+	prefix := res.CommitHash
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	if prefix == "" {
+		t.Fatalf("expected non-empty commitHash on RememberResult")
+	}
+	resp2, err := http.Get(ts.URL + "/v1/feed?q=" + prefix)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/feed?q=%s failed: resp=%v err=%v", prefix, resp2, err)
+	}
+	var out2 struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.NewDecoder(resp2.Body).Decode(&out2); err != nil {
+		t.Fatalf("decode feed2: %v", err)
+	}
+	resp2.Body.Close()
+	if len(out2.Entries) == 0 || out2.Entries[0]["shard"] != "default" {
+		t.Fatalf("expected commit prefix %q to match default#1, got: %+v", prefix, out2.Entries)
 	}
 }

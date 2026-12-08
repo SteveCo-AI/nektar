@@ -1,4 +1,4 @@
-import type { MarketTapeEvent, NavTab, State } from './types'
+import type { MarketTapeEvent, StageLens, State, UtilitySheet } from './types'
 import { operatorFetch, postJSON } from './api'
 
 export function createAppEventSource(handlers: {
@@ -52,12 +52,12 @@ export interface AppCommandItem {
 }
 
 export async function forgetMemoryAction(shard: string, seq: number, deps: AppActionDeps): Promise<void> {
-  const ok = await deps.askConfirm('Forget memory entry', `Erase local plaintext of ${shard} (#${seq})? Its on-chain hash stays intact.`)
+  const ok = await deps.askConfirm('Forget memory', `Remove local text for this entry? Its time-stamp stays intact.`)
   if (!ok) return
   const r = await postJSON('/v1/tools/forget', { shard, seq })
   if (!r.ok) deps.showToast(r.data.error ?? `Forget failed (${r.status})`, true)
   else {
-    deps.showToast(`Removed local entry from ${shard}`)
+    deps.showToast('Local copy removed')
     await deps.load()
   }
 }
@@ -67,56 +67,40 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
     'POST',
     `/v1/automation/approvals/${id}`,
     { approve },
-    approve ? 'Approve pending market deal' : 'Deny pending market deal'
+    approve ? 'Approve pending trade' : 'Deny pending trade'
   )
   if (!r) return
   if (!r.ok) {
     const j = (await r.json().catch(() => ({}))) as { error?: string }
     deps.showToast(j.error ?? `Decision rejected (${r.status})`, true)
   } else {
-    deps.showToast(approve ? 'Deal approved' : 'Deal denied')
+    deps.showToast(approve ? 'Approved' : 'Denied')
     await deps.load()
   }
 }
 
 export function buildAppCommands(ctx: {
   s: State | null
-  focusMarket: (mode: 'buy' | 'sell' | 'box') => void
-  setTab: (t: NavTab) => void
-  openMemoriesTab: (listTab: 'memories' | 'receipts') => void
-  openWalletReceive: () => void
-  openSettingsSection: (sub: 'general' | 'embeddings' | 'hubs') => void
-  openMemoryRepo: (repo: string) => void
+  marketEnabled: boolean
+  selectLens: (l: StageLens) => void
+  openSheet: (sh: UtilitySheet) => void
+  selectNotebook: (repo: string) => void
 }): AppCommandItem[] {
-  const { s } = ctx
-  const marketOn = Boolean(s?.marketEnabled)
+  const { s, marketEnabled } = ctx
   const items: AppCommandItem[] = [
-    { id: 'memories', label: 'Memories · Audit trail & remember', hint: 'Workspace', run: () => ctx.openMemoriesTab('memories') },
-    { id: 'receipts', label: 'Receipts · Grounded answers & verify', hint: 'Workspace', run: () => ctx.openMemoriesTab('receipts') },
-    { id: 'apps', label: 'Connect · AI apps, MCP & proxy', hint: 'Claude, Cursor, Codex…', run: () => ctx.setTab('apps') },
-    ...(marketOn
-      ? [
-          { id: 'buy', label: 'Buy a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('buy') },
-          { id: 'sell', label: 'Sell a verified Capsule', hint: 'Market', run: () => ctx.focusMarket('sell') },
-          { id: 'box', label: 'Run a pay-per-call WASM Box', hint: 'Market', run: () => ctx.focusMarket('box') }
-        ]
-      : []),
-    { id: 'wallet', label: marketOn ? 'Wallet & Spending Guardrails' : 'Wallet & Anchor Fee Guard', hint: 'Fuel', run: () => ctx.setTab('wallet') },
-    { id: 'deposit', label: 'Deposit / Receive BSV (QR, address, TxID)', hint: 'Wallet', run: ctx.openWalletReceive },
-    { id: 'embeddings', label: 'Semantic Recall (Ollama / Embeddings)', hint: 'Settings', run: () => ctx.openSettingsSection('embeddings') },
-    {
-      id: 'hubs',
-      label: marketOn ? 'Discovery Hubs & Diagnostics' : 'Developer Diagnostics',
-      hint: 'Settings',
-      run: () => ctx.openSettingsSection('hubs')
-    },
-    { id: 'settings', label: 'Settings, Network Switchboard & Backups', hint: 'Settings', run: () => ctx.openSettingsSection('general') },
-    { id: 'docs', label: 'CLI & MCP Reference Docs ↗', hint: 'nektar.run', run: () => window.open('https://nektar.run/docs/', '_blank', 'noreferrer') },
-    ...(s?.repos ?? []).map((r) => ({
-      id: `repo:${r.repo}`,
-      label: `Open Memory: ${r.repo}`,
-      hint: `${r.commitCount} rev`,
-      run: () => ctx.openMemoryRepo(r.repo)
+    { id: 'l-remember', label: 'Remember · Saved memories', hint: 'Pipeline', run: () => ctx.selectLens('remember') },
+    { id: 'l-anchor', label: 'Anchor · Sealed batches', hint: 'Pipeline', run: () => ctx.selectLens('anchor') },
+    { id: 'l-prove', label: 'Prove · Ask & proof cards', hint: 'Pipeline', run: () => ctx.selectLens('prove') },
+    { id: 'l-verify', label: 'Verify · Check a proof file', hint: 'Pipeline', run: () => ctx.selectLens('verify') },
+    ...(marketEnabled ? [{ id: 'l-market', label: 'Market · Requests, listings & deals', hint: 'Pipeline', run: () => ctx.selectLens('market') }] : []),
+    { id: 'sh-apps', label: 'Connected AI apps', hint: 'Sheet', run: () => ctx.openSheet('apps') },
+    { id: 'sh-wallet', label: 'Wallet & safety limits', hint: 'Sheet', run: () => ctx.openSheet('wallet') },
+    { id: 'sh-settings', label: 'Settings & network', hint: 'Sheet', run: () => ctx.openSheet('settings') },
+    ...(s?.repos ?? []).slice(0, 12).map((r) => ({
+      id: `nb:${r.repo}`,
+      label: `Filter notebook: ${r.repo}`,
+      hint: `${r.fragmentCount || r.commitCount} items`,
+      run: () => ctx.selectNotebook(r.repo)
     }))
   ]
   return items

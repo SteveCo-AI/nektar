@@ -7,13 +7,21 @@
     data: VerifyReceiptPayload
     token?: string
     verifyUrl?: string
-    compact?: boolean
-    onOpenSource?: (shard: string, path?: string) => void
-    onDismiss?: () => void
+    borderless?: boolean
+    stampAnimate?: boolean
+    onOpenSource?: (shard: string, seq?: number) => void
     onToast?: (msg: string, isErr?: boolean) => void
   }
 
-  let { data, token = '', verifyUrl = '', compact = false, onOpenSource, onDismiss, onToast }: Props = $props()
+  let {
+    data,
+    token = '',
+    verifyUrl = '',
+    borderless = false,
+    stampAnimate = false,
+    onOpenSource,
+    onToast
+  }: Props = $props()
 
   let xray = $state(false)
   let pinnedCite = $state<number | null>(null)
@@ -25,9 +33,7 @@
   const isBox = $derived(data.kind === 'box' || (token || data.receiptToken || '').startsWith('nektarx1.'))
   const effectiveToken = $derived(token || data.receiptToken || data.receipt?.token || '')
   const effectiveUrl = $derived(
-    effectiveToken
-      ? `/verify#${encodeURIComponent(effectiveToken)}`
-      : (verifyUrl || data.receipt?.verifyUrl || '')
+    effectiveToken ? `/verify#${encodeURIComponent(effectiveToken)}` : verifyUrl || data.receipt?.verifyUrl || ''
   )
 
   const verdictColor = $derived(
@@ -38,18 +44,32 @@
     Boolean((data.citationsMined ?? 0) > 0 || (data.sources ?? []).some((s) => Boolean(s.anchorTxid)))
   )
 
-  const verdictLabel = $derived(
+  const stampTitle = $derived(
     isBox
       ? data.verdict === 'green'
-        ? 'Box receipt · Verified'
-        : 'Box receipt · Failed'
+        ? 'Verified tool result'
+        : 'Verification failed'
       : data.verdict === 'green'
-        ? 'Memory receipt · Block anchored'
+        ? 'Verified & unaltered'
         : data.verdict === 'amber'
           ? hasBroadcastAnchor
-            ? 'Memory receipt · Broadcast (SPV ancestry)'
-            : 'Memory receipt · Signed draft'
-          : 'Memory receipt · Failed'
+            ? 'Time-stamped (confirming)'
+            : 'Signed locally'
+          : 'Not valid'
+  )
+
+  const stampDetail = $derived(
+    isBox
+      ? data.verdict === 'green'
+        ? 'Signed output matches its verified input.'
+        : data.reason || 'Tool check failed.'
+      : data.verdict === 'green'
+        ? 'Recorded, unaltered, and sealed in time.'
+        : data.verdict === 'amber'
+          ? hasBroadcastAnchor
+            ? 'Signed and broadcast, awaiting block seal.'
+            : 'Signed locally and unaltered, waiting for next seal.'
+          : data.reason || 'Proof failed verification or was superseded.'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
@@ -88,56 +108,46 @@
         res = await proveReceiptBundle({ token: effectiveToken, allowUnanchored: true })
       }
       if (!res.ok || !res.bundle) {
-        onToast?.(res.error ?? 'Could not export .receipt.json', true)
+        onToast?.(res.error ?? 'Could not export proof file', true)
         return
       }
-      downloadReceiptBundle(res.bundle, `receipt-${shortSha(effectiveToken.replace(/^nektar[rx]1\./, ''))}`)
-      onToast?.('Downloaded standalone .receipt.json')
+      const fname = downloadReceiptBundle(res.bundle, `receipt-${shortSha(effectiveToken.replace(/^nektar[rx]1\./, ''))}`)
+      onToast?.(`Downloaded ${fname}`)
     } finally {
       exporting = false
     }
   }
 </script>
 
-<div class="xray-card" class:compact>
-  <div class="x-head">
-    <span class="status {verdictColor}">
-      <span class="sdot"></span>
-      {verdictLabel}
-    </span>
-    <div class="x-actions">
-      {#if !isBox && segments.some((s) => s.verified)}
-        <label class="xray-toggle">
-          <input type="checkbox" bind:checked={xray} />
-          <span>Dim AI phrasing</span>
-        </label>
+<div class="xray" class:borderless>
+  <div class="stamp {verdictColor}" class:stamp-in={stampAnimate}>
+    <div class="stamp-ico" aria-hidden="true">
+      {#if verdictColor === 'ok'}
+        <svg viewBox="0 0 24 24" width="16" height="16">
+          <path d="M5 13l4 4L19 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      {:else if verdictColor === 'amber'}
+        <svg viewBox="0 0 24 24" width="16" height="16">
+          <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" />
+          <path d="M12 8v4l2.5 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        </svg>
+      {:else}
+        <svg viewBox="0 0 24 24" width="16" height="16">
+          <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+        </svg>
       {/if}
-      {#if effectiveToken && !isBox}
-        <button type="button" class="link-btn accent" disabled={exporting} onclick={() => void exportBundle()}>
-          {exporting ? 'Exporting…' : 'Download .receipt.json'}
-        </button>
-      {/if}
-      {#if effectiveToken}
-        <button type="button" class="link-btn" onclick={() => copy(effectiveToken, 'Receipt token')}>
-          Copy token
-        </button>
-      {/if}
-      {#if effectiveUrl}
-        <a class="link-btn" href={effectiveUrl} target="_blank" rel="noreferrer">Open /verify ↗</a>
-      {/if}
-      {#if onDismiss}
-        <button type="button" class="link-btn" onclick={onDismiss} aria-label="Dismiss receipt">✕</button>
-      {/if}
+    </div>
+    <div class="stamp-txt">
+      <strong>{stampTitle}</strong>
+      <span>{stampDetail}</span>
     </div>
   </div>
 
   {#if isBox}
-    <div class="box-summary">
+    <div class="box-out-wrap">
       <div class="box-title">
-        <strong>{data.receipt?.box || data.receipt?.skill || 'WASM Box'}</strong>
+        <strong>{data.receipt?.box || data.receipt?.skill || 'Tool'}</strong>
         {#if data.receipt?.version}<span class="mut">v{data.receipt.version}</span>{/if}
-        {#if data.receipt?.executionMode}<span class="mut">· {data.receipt.executionMode}</span>{/if}
-        {#if data.receipt?.paidSats}<span class="num mut">· {data.receipt.paidSats} sats</span>{/if}
       </div>
       {#if data.receipt?.output}
         <pre class="box-out mono">{data.receipt.output}</pre>
@@ -153,7 +163,11 @@
             class:active={activeCite === seg.sourceIndex}
             onmouseenter={() => (hoveredCite = seg.sourceIndex ?? null)}
             onmouseleave={() => (hoveredCite = null)}
-            onclick={() => (pinnedCite = pinnedCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null))}
+            onclick={() => {
+              pinnedCite = pinnedCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null)
+              const src = sources.find((s) => s.index === seg.sourceIndex)
+              if (src && onOpenSource) onOpenSource(src.shard, src.seq)
+            }}
           >
             {seg.text}
           </button>
@@ -162,75 +176,68 @@
         {/if}
       {/each}
     </p>
-  {:else if data.reason}
+  {:else if data.reason && verdictColor !== 'bad'}
     <p class="reason">{data.reason}</p>
   {/if}
 
-  {#if sources.length > 0}
-    {#snippet sourceBody(src: CitedSource)}
-      <div class="src-top">
-        <span class="src-left">
-          <span class="src-mem">{prettyMemoryName(src.shard)}</span>
-          {#if src.path}
-            <span class="src-path mono">{src.path}</span>
-          {/if}
-        </span>
-        <span class="src-meta">
-          {#if src.author || src.authorHandle}{src.author || src.authorHandle} · {/if}
-          {src.settled ? 'BSV Anchored ✓' : 'Local Memory'}
-          {#if onOpenSource}<span class="src-open">Open →</span>{/if}
-        </span>
-      </div>
-      {#if src.snippet}
-        <p class="src-snip">{src.snippet}</p>
-      {/if}
-    {/snippet}
+  <div class="act-bar">
+    {#if effectiveToken && !isBox}
+      <button type="button" class="act-pri" disabled={exporting} onclick={() => void exportBundle()}>
+        {exporting ? 'Exporting…' : 'Download proof'}
+      </button>
+    {/if}
+    {#if !isBox && segments.some((s) => s.verified)}
+      <label class="xray-chk">
+        <input type="checkbox" bind:checked={xray} />
+        <span>Highlight proven words</span>
+      </label>
+    {/if}
+    {#if effectiveToken}
+      <button type="button" class="act-link" onclick={() => copy(effectiveToken, 'Proof code')}>Copy code</button>
+    {/if}
+    {#if effectiveUrl}
+      <a class="act-link" href={effectiveUrl} target="_blank" rel="noreferrer">Open link ↗</a>
+    {/if}
+  </div>
 
+  {#if sources.length > 0}
     <div class="sources" role="list">
-      <div class="src-head">
-        Cited from {sources.length === 1 ? 'Memory' : `${sources.length} Memories`}
-      </div>
+      <div class="src-head">Cited memories</div>
       {#each sources as src (src.index)}
-        {#if onOpenSource}
-          <button
-            type="button"
-            class="src-row clickable"
-            class:glow={activeCite === src.index}
-            onmouseenter={() => (hoveredCite = src.index)}
-            onmouseleave={() => (hoveredCite = null)}
-            onclick={() => onOpenSource?.(src.shard, src.path)}
-          >
-            {@render sourceBody(src)}
-          </button>
-        {:else}
-          <div
-            class="src-row"
-            class:glow={activeCite === src.index}
-            onmouseenter={() => (hoveredCite = src.index)}
-            onmouseleave={() => (hoveredCite = null)}
-            role="listitem"
-          >
-            {@render sourceBody(src)}
+        <button
+          type="button"
+          class="src-row"
+          class:glow={activeCite === src.index}
+          onmouseenter={() => (hoveredCite = src.index)}
+          onmouseleave={() => (hoveredCite = null)}
+          onclick={() => onOpenSource?.(src.shard, src.seq)}
+        >
+          <div class="src-top">
+            <span class="src-name">{prettyMemoryName(src.shard)}</span>
+            <span class="src-state" class:ok={src.settled}>{src.settled ? 'Sealed' : 'Local'} →</span>
           </div>
-        {/if}
+          {#if src.snippet}
+            <p class="src-snip">{src.snippet}</p>
+          {/if}
+        </button>
       {/each}
     </div>
   {/if}
 
   <div class="x-foot">
     <p class="honesty">
-      {data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.'}
+      {data.truthNote || 'Confirms recorded and unaltered, never objective truth.'}
     </p>
-    <button type="button" class="proof-toggle" onclick={() => (showProof = !showProof)}>
-      {showProof ? 'Hide cryptographic proof ▾' : 'Cryptographic proof ▸'}
+    <button type="button" class="tech-btn" onclick={() => (showProof = !showProof)}>
+      {showProof ? 'Hide details ▾' : 'Technical details ▸'}
     </button>
   </div>
 
   {#if showProof}
-    <dl class="proof-kv mono">
+    <dl class="tech-kv mono">
       {#if effectiveToken}
-        <dt>Receipt</dt>
-        <dd>{shortHash(effectiveToken, 24, 14)}</dd>
+        <dt>Proof code</dt>
+        <dd>{shortHash(effectiveToken, 20, 12)}</dd>
       {/if}
       {#if data.reason}
         <dt>Check</dt>
@@ -238,100 +245,114 @@
       {/if}
       {#if data.citationsChecked !== undefined}
         <dt>Citations</dt>
-        <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} anchored</dd>
+        <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} sealed</dd>
       {/if}
       {#if data.receipt?.inputSha256}
         <dt>Input hash</dt>
-        <dd>{shortHash(data.receipt.inputSha256, 16, 10)}</dd>
+        <dd>{shortHash(data.receipt.inputSha256, 14, 8)}</dd>
       {/if}
       {#if data.receipt?.outputSha256}
         <dt>Output hash</dt>
-        <dd>{shortHash(data.receipt.outputSha256, 16, 10)}</dd>
+        <dd>{shortHash(data.receipt.outputSha256, 14, 8)}</dd>
       {/if}
       {#if data.receipt?.paymentTxId}
         <dt>Payment TX</dt>
-        <dd>{shortHash(data.receipt.paymentTxId, 16, 10)}</dd>
-      {/if}
-      {#if data.receipt?.commitHash}
-        <dt>Box commit</dt>
-        <dd>{shortHash(data.receipt.commitHash, 16, 10)}</dd>
+        <dd>{shortHash(data.receipt.paymentTxId, 14, 8)}</dd>
       {/if}
     </dl>
   {/if}
 </div>
 
 <style>
-  .xray-card {
+  .xray {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    padding: 1rem;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    padding: 1rem 1.15rem;
+  }
+  .xray.borderless {
+    padding: 0;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+  }
+
+  .stamp {
+    display: flex;
+    align-items: center;
+    gap: 0.7rem;
+    padding: 0.7rem 0.85rem;
+    border-radius: var(--radius);
+    border: 1px solid var(--line);
+    background: var(--surf);
+  }
+  .stamp.ok {
+    border-color: var(--ok-line);
+    background: var(--ok-soft);
+  }
+  .stamp.amber {
+    border-color: var(--amber-line);
+    background: var(--amber-soft);
+  }
+  .stamp.bad {
+    border-color: var(--bad-line);
+    background: var(--bad-soft);
+  }
+  .stamp.stamp-in {
+    animation: pop 240ms var(--ease);
+  }
+  @keyframes pop {
+    0% {
+      opacity: 0;
+      transform: scale(1.03);
+    }
+    100% {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+  .stamp-ico {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .stamp.ok .stamp-ico,
+  .stamp.ok strong {
+    color: var(--ok);
+  }
+  .stamp.amber .stamp-ico,
+  .stamp.amber strong {
+    color: var(--amber);
+  }
+  .stamp.bad .stamp-ico,
+  .stamp.bad strong {
+    color: var(--bad);
+  }
+  .stamp-txt {
     display: flex;
     flex-direction: column;
-    gap: 0.8rem;
+    gap: 0.08rem;
   }
-  .xray-card.compact {
-    padding: 0.85rem 0.95rem;
-  }
-  .x-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
-  .status {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.42rem;
-    font-size: var(--text-sm);
+  .stamp-txt strong {
+    font-size: var(--text-body);
     font-weight: 600;
   }
-  .sdot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: currentColor;
-  }
-  .status.ok { color: var(--ok); }
-  .status.amber { color: var(--amber); }
-  .status.bad { color: var(--bad); }
-  .x-actions {
-    display: flex;
-    align-items: center;
-    gap: 0.9rem;
-    flex-wrap: wrap;
-  }
-  .xray-toggle {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
+  .stamp-txt span {
     font-size: var(--text-sm);
-    color: var(--mut);
-    cursor: pointer;
-    user-select: none;
+    color: var(--ink2);
   }
-  .xray-toggle input {
-    accent-color: var(--amber);
-    margin: 0;
-  }
-  .link-btn {
-    background: none;
-    border: 0;
-    padding: 0;
-    color: var(--mut);
-    font-size: var(--text-sm);
-    font-weight: 500;
-    cursor: pointer;
-    text-decoration: none;
-    transition: color 140ms var(--ease);
-  }
-  .link-btn:hover { color: var(--ink); }
-  .link-btn.accent { color: var(--amber); }
+
   .answer {
     margin: 0;
-    font-size: 15px;
-    line-height: 1.72;
+    font-size: var(--text-body);
+    line-height: 1.68;
     color: var(--ink);
   }
   .v-word {
@@ -341,171 +362,189 @@
     color: var(--ink);
     font: inherit;
     padding: 0 1px 1px;
-    border-radius: 2px;
     cursor: pointer;
-    transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
+    transition: background-color 140ms var(--ease);
   }
   .v-word:hover,
   .v-word.active {
-    border-bottom-style: solid;
     background: var(--amber-soft);
+    border-bottom-style: solid;
   }
   .ai-glue {
     transition: opacity 180ms var(--ease);
   }
   .answer.xray-on .ai-glue {
-    opacity: 0.22;
+    opacity: 0.24;
   }
   .reason {
     margin: 0;
     color: var(--ink2);
     font-size: var(--text-body);
   }
-  .box-summary {
+
+  .act-bar {
     display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-  }
-  .box-title {
-    display: flex;
-    align-items: baseline;
-    gap: 0.45rem;
+    align-items: center;
+    gap: 0.85rem;
     flex-wrap: wrap;
-    font-size: var(--text-body);
   }
-  .box-out {
-    margin: 0;
-    padding: 0.7rem 0.85rem;
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 8px;
+  .act-pri {
+    background: var(--amber);
+    color: #141110;
+    border: 0;
+    border-radius: 7px;
+    padding: 0.38rem 0.78rem;
     font-size: var(--text-sm);
-    color: var(--ink2);
-    overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
+    font-weight: 600;
+    cursor: pointer;
   }
+  .act-pri:disabled {
+    opacity: 0.45;
+  }
+  .xray-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    cursor: pointer;
+  }
+  .xray-chk input {
+    accent-color: var(--amber);
+    margin: 0;
+  }
+  .act-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .act-link:hover {
+    color: var(--ink);
+  }
+
   .sources {
     display: flex;
     flex-direction: column;
-    gap: 0.2rem;
+    gap: 0.25rem;
+    padding-top: 0.65rem;
     border-top: 1px solid var(--line);
-    padding-top: 0.55rem;
   }
   .src-head {
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--mut2);
-    padding: 0 0.65rem 0.2rem;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    margin-bottom: 0.15rem;
   }
   .src-row {
     width: 100%;
     text-align: left;
     background: none;
     border: 0;
-    padding: 0.55rem 0.65rem;
     border-left: 2px solid transparent;
-    border-radius: 0 6px 6px 0;
+    border-radius: 0 7px 7px 0;
+    padding: 0.45rem 0.6rem;
     color: inherit;
-    font: inherit;
+    cursor: pointer;
     transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
   }
-  .src-row.clickable {
-    cursor: pointer;
-  }
-  .src-row.clickable:hover,
+  .src-row:hover,
   .src-row.glow {
+    background: var(--surf);
     border-left-color: var(--amber);
-    background: var(--amber-soft);
   }
   .src-top {
     display: flex;
-    align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
-    flex-wrap: wrap;
     font-size: var(--text-sm);
   }
-  .src-left {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.45rem;
-    min-width: 0;
-    flex-wrap: wrap;
-  }
-  .src-mem {
+  .src-name {
     font-weight: 600;
     color: var(--ink);
   }
-  .src-path {
-    font-size: 11.5px;
+  .src-state {
     color: var(--mut);
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 0.05rem 0.35rem;
   }
-  .src-meta {
-    color: var(--mut);
-    font-size: 12px;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-  }
-  .src-open {
-    color: var(--amber);
-    font-weight: 600;
-    margin-left: 0.15rem;
+  .src-state.ok {
+    color: var(--ok);
   }
   .src-snip {
-    margin: 0.25rem 0 0;
+    margin: 0.2rem 0 0;
     font-size: var(--text-sm);
     color: var(--mut);
-    line-height: 1.5;
+    line-height: 1.45;
   }
+
+  .box-out-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+  .box-title {
+    display: flex;
+    gap: 0.45rem;
+    align-items: baseline;
+  }
+  .box-out {
+    margin: 0;
+    padding: 0.65rem 0.8rem;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font-size: var(--text-sm);
+    color: var(--ink2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
   .x-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
-    padding-top: 0.55rem;
+    padding-top: 0.6rem;
     border-top: 1px solid var(--line);
   }
   .honesty {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--text-sm);
     color: var(--mut2);
-    max-width: 56ch;
   }
-  .proof-toggle {
+  .tech-btn {
     background: none;
     border: 0;
     padding: 0;
     color: var(--mut);
-    font-size: 12px;
-    font-weight: 500;
+    font-size: var(--text-sm);
     cursor: pointer;
   }
-  .proof-toggle:hover { color: var(--ink); }
-  .proof-kv {
+  .tech-btn:hover {
+    color: var(--ink);
+  }
+  .tech-kv {
     margin: 0;
-    padding: 0.7rem 0.85rem;
-    background: var(--bg);
+    padding: 0.65rem 0.8rem;
+    background: var(--bg-deep);
     border: 1px solid var(--line);
     border-radius: 8px;
     display: grid;
-    grid-template-columns: 110px minmax(0, 1fr);
-    gap: 0.3rem 0.75rem;
-    font-size: 12px;
+    grid-template-columns: 96px minmax(0, 1fr);
+    gap: 0.28rem 0.65rem;
+    font-size: var(--text-sm);
   }
-  .proof-kv dt { color: var(--mut2); }
-  .proof-kv dd {
+  .tech-kv dt {
+    color: var(--mut2);
+  }
+  .tech-kv dd {
     margin: 0;
     color: var(--ink2);
     word-break: break-all;
   }
-  .mut { color: var(--mut); }
+  .mut {
+    color: var(--mut);
+  }
 </style>

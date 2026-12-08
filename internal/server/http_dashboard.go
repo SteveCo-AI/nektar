@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/policy"
+	"github.com/kryptokrates/nektar/internal/store"
 )
 
 const maxDashboardSSESubscribers = 64
@@ -314,6 +317,11 @@ func (a *App) buildDashboardAutonomy() map[string]any {
 // buildDashboardFeedForCaller builds the recent memory audit trail with automatic SPV settlement state,
 // opening local CLKA previews for the authenticated local operator while failing closed for non-operator callers.
 func (a *App) buildDashboardFeedForCaller(ctx context.Context, isOperator bool, repos []memory.RepoSummary) []map[string]any {
+	recentFrags, _ := a.mem.DB().ListRecentFragments(60)
+	return a.formatDashboardFeedRows(ctx, isOperator, recentFrags, repos)
+}
+
+func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frags []store.FragmentRecord, repos []memory.RepoSummary) []map[string]any {
 	unsettledList, uErr := a.mem.DB().ListUnsettledAnchors()
 	unsettledKeys := make(map[string]bool, len(unsettledList))
 	for _, ua := range unsettledList {
@@ -327,34 +335,11 @@ func (a *App) buildDashboardFeedForCaller(ctx context.Context, isOperator bool, 
 			}
 		}
 	}
-	recentFrags, _ := a.mem.DB().ListRecentFragments(60)
-	feedRows := make(
-		[]map[string]any,
-		0,
-		len(recentFrags),
-	)
-	for _, f := range recentFrags {
+	feedRows := make([]map[string]any, 0, len(frags))
+	for _, f := range frags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
 		restricted := !isOperator && (f.Level > 0 || strings.HasPrefix(f.Shard, "repo-") || strings.HasPrefix(f.Shard, "code-"))
-		txt := ""
-		switch {
-		case f.BorgGroup != "":
-			txt = fmt.Sprintf("[encrypted · borg:%s · epoch %d]", f.BorgGroup, f.BorgEpoch)
-		case f.LatticeEpoch > 0:
-			if isOperator {
-				if plain, ok := a.mem.OpenLocalFragmentPreview(ctx, f); ok && strings.TrimSpace(plain) != "" {
-					txt = shortStr(plain, 500)
-				} else {
-					txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
-				}
-			} else {
-				txt = fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
-			}
-		case restricted:
-			txt = fmt.Sprintf("[redacted · operator clearance required · L%d]", f.Level)
-		default:
-			txt = shortStr(string(f.Data), 500)
-		}
+		txt := a.dashboardFeedText(ctx, isOperator, restricted, f)
 		batchKey := fmt.Sprintf("%s#%d", f.Shard, f.BatchN)
 		// Fail closed if unsettled anchor lookup errored or fragment has no recorded anchor txid.
 		settled := uErr == nil && f.BatchN >= 0 && f.AnchorTxID != "" && !unsettledKeys[batchKey]
@@ -381,6 +366,115 @@ func (a *App) buildDashboardFeedForCaller(ctx context.Context, isOperator bool, 
 		})
 	}
 	return feedRows
+}
+
+func (a *App) dashboardFeedText(ctx context.Context, isOperator, restricted bool, f store.FragmentRecord) string {
+	switch {
+	case f.BorgGroup != "":
+		return fmt.Sprintf("[encrypted · borg:%s · epoch %d]", f.BorgGroup, f.BorgEpoch)
+	case f.LatticeEpoch > 0:
+		if isOperator {
+			if plain, ok := a.mem.OpenLocalFragmentPreview(ctx, f); ok && strings.TrimSpace(plain) != "" {
+				return shortStr(plain, 500)
+			}
+		}
+		return fmt.Sprintf("[encrypted · clka · L%d · epoch %d]", f.Level, f.LatticeEpoch)
+	case restricted:
+		return fmt.Sprintf("[redacted · operator clearance required · L%d]", f.Level)
+	default:
+		return shortStr(string(f.Data), 500)
+	}
+}
+
+// handleDashboardFeed serves server-filtered Audit Trail entries (`GET /v1/feed?memory=<shard>&q=<query>&limit=60`)
+// so smaller Memories and commit/txid searches stay reachable even when a large Memory has thousands of entries.
+func (a *App) handleDashboardFeed(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	memName := strings.TrimSpace(r.URL.Query().Get("memory"))
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	limit := 60
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if n > 120 {
+				n = 120
+			}
+			limit = n
+		}
+	}
+	cc, hasCaller := CallerAuthFromContext(ctx)
+	isOp := !hasCaller || cc.IsOperator || (a.cfg.APIToken == "" && a.cfg.OperatorToken == "")
+	if memName != "" {
+		if err := memory.ValidateShardName(memName, isOp); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+	repos, _ := a.mem.ListRepos(ctx)
+	frags := a.collectDashboardFeedFragments(ctx, isOp, memName, query, limit)
+	rows := a.formatDashboardFeedRows(ctx, isOp, frags, repos)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory":  memName,
+		"query":   query,
+		"entries": rows,
+	})
+}
+
+func (a *App) collectDashboardFeedFragments(ctx context.Context, isOp bool, memName, query string, limit int) []store.FragmentRecord {
+	if query == "" {
+		if memName != "" {
+			frags, _ := a.mem.DB().ListRecentShardFragments(memName, limit)
+			return frags
+		}
+		frags, _ := a.mem.DB().ListRecentFragments(limit)
+		return frags
+	}
+	seen := make(map[string]bool, limit)
+	out := make([]store.FragmentRecord, 0, limit)
+	addFrag := func(f store.FragmentRecord) {
+		key := fmt.Sprintf("%s#%d", f.Shard, f.Seq)
+		if seen[key] || len(out) >= limit {
+			return
+		}
+		seen[key] = true
+		out = append(out, f)
+	}
+	if meta, err := a.mem.DB().SearchFragmentsMeta(memName, query, limit); err == nil {
+		for _, f := range meta {
+			addFrag(f)
+		}
+	}
+	principal := policy.Principal{Type: "Agent", ID: "owner", Level: 100}
+	if !isOp {
+		principal = policy.Principal{Type: "Agent", ID: "viewer", Level: 0}
+	}
+	if rec, err := a.mem.Recall(ctx, memory.RecallInput{
+		Memory:               memName,
+		Query:                query,
+		Principal:            principal,
+		DisallowPrivate:      !isOp,
+		DisallowBorg:         !isOp,
+		IncludeCode:          true,
+		AllowUnanchoredDraft: true,
+		Limit:                limit,
+	}); err == nil {
+		for _, h := range rec {
+			if f, fErr := a.mem.DB().GetFragment(h.Shard, h.Seq); fErr == nil && !f.Forgotten {
+				addFrag(f)
+			}
+		}
+	}
+	if memName != "" && len(out) < limit {
+		qLow := strings.ToLower(query)
+		if recent, err := a.mem.DB().ListRecentShardFragments(memName, 120); err == nil {
+			for _, f := range recent {
+				txt := a.dashboardFeedText(ctx, isOp, !isOp && f.Level > 0, f)
+				if strings.Contains(strings.ToLower(txt), qLow) {
+					addFrag(f)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (a *App) handleDashboardSSE(w http.ResponseWriter, r *http.Request) {

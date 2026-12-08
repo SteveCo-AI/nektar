@@ -1,56 +1,32 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
-  import type {
-    DealFeedEntry,
-    DockClient,
-    DrawerTarget,
-    FeedFragment,
-    MarketTapeEvent,
-    MemoryDrawerTab,
-    NavTab,
-    PeerInfo,
-    PulseSignal,
-    Receipt,
-    State
-  } from './lib/types'
-  import { fmtSats, prettyMemoryName } from './lib/format'
+  import { onDestroy, onMount } from 'svelte'
+  import type { DockClient, MarketTapeEvent, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
+  import { fmtSats } from './lib/format'
   import { operatorFetch, registerOperatorPrompter } from './lib/api'
   import './lib/appTheme.css'
-  import {
-    buildAppCommands,
-    createAppEventSource,
-    decideApprovalAction,
-    forgetMemoryAction
-  } from './lib/appActions'
+  import { buildAppCommands, createAppEventSource, decideApprovalAction, forgetMemoryAction } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
-  import Sidebar from './components/Sidebar.svelte'
-  import MemoriesView from './components/MemoriesView.svelte'
-  import DockView from './components/DockView.svelte'
-  import MarketView from './components/MarketView.svelte'
-  import WalletView from './components/WalletView.svelte'
-  import SettingsView from './components/SettingsView.svelte'
-  import AppOverlays from './components/AppOverlays.svelte'
+  import HeaderBar from './components/HeaderBar.svelte'
+  import Workspace from './components/Workspace.svelte'
+  import AppsSheet from './components/AppsSheet.svelte'
+  import WalletSheet from './components/WalletSheet.svelte'
+  import SettingsSheet from './components/SettingsSheet.svelte'
+  import CommandPalette from './components/CommandPalette.svelte'
+  import OperatorModal from './components/OperatorModal.svelte'
 
   let s = $state<State | null>(null)
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
   let live = $state(false)
-  let tab = $state<NavTab>('memories')
-  let settingsSub = $state<'general' | 'embeddings' | 'hubs'>('general')
-  let marketModeReq = $state<{ mode: 'buy' | 'sell' | 'box'; domain?: string; sats?: number; seq: number } | null>(null)
-  let marketModeSeq = 0
-  let walletSheetReq = $state<{ sheet: 'receive'; seq: number } | null>(null)
-  let walletSheetSeq = 0
-  let hashVerifyToken = $state<string>('')
-  let drawer = $state<DrawerTarget>(null)
-  let drawerHistory = $state<DrawerTarget[]>([])
+  let lens = $state<StageLens>('remember')
+  let sheet = $state<UtilitySheet>('none')
+  let notebookFilter = $state('')
+  let hashVerifyToken = $state('')
   let paletteOpen = $state(false)
   let incomingCapsule = $state<File | null>(null)
   let incomingReceiptFile = $state<File | null>(null)
   let incomingFiles = $state<File[]>([])
   let dragDepth = $state(0)
-  let memoriesTabRequest = $state<{ listTab: 'memories' | 'receipts'; seq: number } | null>(null)
-  let memoriesTabSeq = 0
   let toast = $state<{ msg: string; isErr: boolean } | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -58,9 +34,31 @@
   let pulseSeq = 0
   let loadDebounce: ReturnType<typeof setTimeout> | null = null
 
+  // Subtle pipeline motion state
+  let activeWire = $state('')
+  let wireTimer: ReturnType<typeof setTimeout> | null = null
+  let countdownSec = $state(20)
+  let countdownTimer: ReturnType<typeof setInterval> | null = null
+
+  function fireWire(w: string) {
+    activeWire = w
+    if (wireTimer) clearTimeout(wireTimer)
+    wireTimer = setTimeout(() => (activeWire = ''), 700)
+  }
+
   function emitPulse(event: string, tape?: MarketTapeEvent) {
     pulseSeq += 1
     pulse = { seq: pulseSeq, event, ts: Date.now(), tape }
+    if (event === 'remember' || event === 'repo_import') {
+      countdownSec = 20
+      fireWire('1-2')
+    } else if (event === 'anchor') {
+      fireWire('2-3')
+    } else if (event === 'receipt' || event === 'grounded') {
+      fireWire('3-4')
+    } else if (marketEnabled && (event === 'deal_settled' || event === 'market_tape')) {
+      fireWire('4-5')
+    }
   }
 
   let modalMode = $state<'none' | 'token' | 'confirm'>('none')
@@ -72,11 +70,11 @@
   function showToast(msg: string, isErr = false) {
     toast = { msg, isErr }
     if (toastTimer) clearTimeout(toastTimer)
-    toastTimer = setTimeout(() => (toast = null), 3400)
+    toastTimer = setTimeout(() => (toast = null), 3000)
   }
 
   function promptOperator(reason: string): Promise<string | null> {
-    modalTitle = 'Operator authorization'
+    modalTitle = 'Authorization required'
     modalDetail = reason
     modalMode = 'token'
     return new Promise((resolve) => {
@@ -91,45 +89,6 @@
     return new Promise((resolve) => {
       confirmResolver = resolve
     })
-  }
-
-  function selectTab(next: NavTab) {
-    tab = next
-  }
-
-  function openNetworkSettings() {
-    settingsSub = 'general'
-    selectTab('settings')
-  }
-
-  function navigateDrawer(next: DrawerTarget, pushHistory = false) {
-    if (!next) {
-      drawer = null
-      drawerHistory = []
-      return
-    }
-    if (pushHistory && drawer) {
-      drawerHistory = [...drawerHistory, drawer]
-    } else if (!pushHistory) {
-      drawerHistory = []
-    }
-    drawer = next
-  }
-
-  function backDrawer() {
-    if (drawerHistory.length === 0) return
-    const prev = drawerHistory[drawerHistory.length - 1]
-    drawerHistory = drawerHistory.slice(0, -1)
-    drawer = prev
-  }
-
-  function labelForTarget(t: DrawerTarget): string {
-    if (!t) return ''
-    if (t.kind === 'repo') return prettyMemoryName(t.repo)
-    if (t.kind === 'receipt') return 'Receipt'
-    if (t.kind === 'memory') return prettyMemoryName(t.item.shard)
-    if (t.kind === 'deal') return 'Deal'
-    return t.item.handle || 'Peer'
   }
 
   async function loadDock() {
@@ -152,7 +111,7 @@
       if (!r.ok) throw new Error(`state ${r.status}`)
       needsAuth = false
       s = await r.json()
-      document.title = s && s.treasury.sats > 0 ? `${fmtSats(s.treasury.sats)} sats · nektar` : 'nektar · Provable AI Memory'
+      document.title = 'nektar'
     } catch (e) {
       showToast(String(e), true)
     }
@@ -168,45 +127,17 @@
 
   const actionDeps = { showToast, askConfirm, load }
 
-  function focusMarket(mode: 'buy' | 'sell' | 'box', domain?: string, sats?: number) {
-    drawer = null
-    drawerHistory = []
-    selectTab('market')
-    marketModeSeq += 1
-    marketModeReq = { mode, domain, sats, seq: marketModeSeq }
-  }
-
-  function openWalletReceive() {
-    drawer = null
-    drawerHistory = []
-    selectTab('wallet')
-    walletSheetSeq += 1
-    walletSheetReq = { sheet: 'receive', seq: walletSheetSeq }
-  }
-
-  function openMemoryRepo(repoName: string, path?: string, drawerTab?: MemoryDrawerTab) {
-    navigateDrawer({ kind: 'repo', repo: repoName, path, tab: drawerTab }, Boolean(drawer))
-  }
-
-  function openMemoriesTab(listTab: 'memories' | 'receipts') {
-    drawer = null
-    drawerHistory = []
-    selectTab('memories')
-    memoriesTabSeq += 1
-    memoriesTabRequest = { listTab, seq: memoriesTabSeq }
-  }
-
   function readHashToken() {
     const raw = decodeURIComponent((window.location.hash || '').replace(/^#/, '').trim())
     if (raw.startsWith('nektarr1.') || raw.startsWith('nektarx1.')) {
       hashVerifyToken = raw
-      tab = 'memories'
+      lens = 'verify'
     }
   }
 
   async function resumeSpendGuard() {
     if (s?.autonomy?.killSwitch) {
-      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Resume autonomous trading')
+      const r = await operatorFetch('POST', '/v1/automation/kill', { enabled: false }, 'Resume trading')
       if (r && r.ok) {
         showToast('Trading resumed')
         await load()
@@ -214,9 +145,9 @@
       return
     }
     if (s?.autonomy?.watchdog?.spendPaused) {
-      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset safety watchdog')
+      const r = await operatorFetch('POST', '/v1/autonomy/reset', {}, 'Reset safety guard')
       if (r && r.ok) {
-        showToast('Safety watchdog reset')
+        showToast('Safety guard reset')
         await load()
       }
     }
@@ -242,32 +173,68 @@
     const list = Array.from(e.dataTransfer?.files ?? [])
     if (list.length === 0) return
     e.preventDefault()
-    tab = 'memories'
     const rcp = list.find((f) => {
       const low = f.name.toLowerCase()
       return low.endsWith('.receipt.json') || (low.includes('receipt') && low.endsWith('.json'))
     })
     if (rcp) {
+      lens = 'verify'
       incomingReceiptFile = rcp
       return
     }
+    lens = 'remember'
     const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
     if (nkt) incomingCapsule = nkt
     else incomingFiles = list
   }
 
+  const marketEnabled = $derived(s?.marketEnabled !== false)
+  const undockedCount = $derived(dockedApps.filter((c) => c.detected && !c.docked).length)
+  const pendingApprovals = $derived(s?.automation?.pending ?? [])
+  const killSwitchOn = $derived(Boolean(s?.autonomy?.killSwitch))
+  const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
+  const totalEntries = $derived(Math.max(s?.memory?.records ?? 0, (s?.feed ?? []).length))
+  const queuedCount = $derived(Math.max(0, s?.memory?.unproven ?? totalEntries - (s?.memory?.anchored ?? 0)))
+  const marketAttention = $derived(marketEnabled && ((s?.claimable?.length ?? 0) > 0 || pendingApprovals.length > 0))
+
+  $effect(() => {
+    if (!marketEnabled && lens === 'market') lens = 'remember'
+  })
+
+  $effect(() => {
+    if (queuedCount > 0) {
+      if (!countdownTimer) {
+        countdownSec = 20
+        countdownTimer = setInterval(() => {
+          countdownSec = countdownSec <= 1 ? 20 : countdownSec - 1
+        }, 1000)
+      }
+    } else if (countdownTimer) {
+      clearInterval(countdownTimer)
+      countdownTimer = null
+      countdownSec = 20
+    }
+  })
+
+  onDestroy(() => {
+    if (countdownTimer) clearInterval(countdownTimer)
+    if (wireTimer) clearTimeout(wireTimer)
+  })
+
   const commands = $derived(
     buildAppCommands({
       s,
-      focusMarket: (m) => focusMarket(m),
-      setTab: selectTab,
-      openMemoriesTab,
-      openWalletReceive,
-      openSettingsSection: (sub) => {
-        settingsSub = sub
-        selectTab('settings')
+      marketEnabled,
+      selectLens: (l) => {
+        sheet = 'none'
+        lens = l
       },
-      openMemoryRepo: (repo) => openMemoryRepo(repo, undefined, 'lineage')
+      openSheet: (sh) => (sheet = sh),
+      selectNotebook: (repo) => {
+        sheet = 'none'
+        lens = 'remember'
+        notebookFilter = repo
+      }
     })
   )
 
@@ -282,46 +249,18 @@
     })
   }
 
-  const liveDrawer = $derived.by<DrawerTarget>(() => {
-    const cur = drawer
-    if (!cur || !s) return cur
-    if (cur.kind === 'memory') {
-      const fresh = (s.feed ?? []).find((f) => f.shard === cur.item.shard && f.seq === cur.item.seq)
-      return fresh ? { kind: 'memory', item: fresh } : cur
-    }
-    if (cur.kind === 'receipt') {
-      const fresh = (s.receipts?.list ?? []).find((r) => r.url === cur.item.url || (r.seq === cur.item.seq && r.at === cur.item.at))
-      return fresh ? { kind: 'receipt', item: fresh } : cur
-    }
-    if (cur.kind === 'deal') {
-      const fresh = (s.automation?.deals ?? []).find((d) => d.op === cur.item.op)
-      return fresh ? { kind: 'deal', item: fresh } : cur
-    }
-    if (cur.kind === 'peer') {
-      const fresh = (s.net?.peers ?? []).find((p) => p.pub === cur.item.pub)
-      return fresh ? { kind: 'peer', item: fresh } : cur
-    }
-    return cur
-  })
-
-  const dockedCount = $derived(dockedApps.filter((c) => c.docked).length)
-  const detectedUndocked = $derived(dockedApps.filter((c) => c.detected && !c.docked).length)
-  const marketEnabled = $derived(Boolean(s?.marketEnabled))
-  const pendingApprovals = $derived(s?.automation?.pending ?? [])
-  const killSwitchOn = $derived(Boolean(s?.autonomy?.killSwitch))
-  const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
-  const memoryCount = $derived(Math.max(s?.repos?.length ?? 0, s?.memory?.shards ?? 0))
-  const isDesktopCustody = $derived((s?.treasury?.walletMode ?? 'embedded') === 'client')
-  const isMain = $derived(s?.network === 'main' || s?.network === 'mainnet')
-  const mobNetLabel = $derived(isMain ? 'MAIN' : s?.network === 'testnet' ? 'TEST' : (s?.network ?? 'NET').toUpperCase())
-  const backLabel = $derived(drawerHistory.length > 0 ? labelForTarget(drawerHistory[drawerHistory.length - 1]) : '')
-
   function onGlobalKey(e: KeyboardEvent) {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault()
       paletteOpen = !paletteOpen
+    } else if (e.key === 'Escape' && sheet !== 'none') {
+      sheet = 'none'
     }
   }
+
+  const sheetTitle = $derived(
+    sheet === 'apps' ? 'AI apps' : sheet === 'wallet' ? 'Wallet & limits' : sheet === 'settings' ? 'Settings' : ''
+  )
 
   onMount(() => {
     registerOperatorPrompter(promptOperator)
@@ -370,177 +309,110 @@
 {:else if !s}
   <div class="boot">Starting nektar…</div>
 {:else}
-  <div class="shell">
-    <Sidebar
-      {tab}
-      {live}
-      network={s.network}
+  <div class="app">
+    <HeaderBar
+      {lens}
+      {sheet}
       {marketEnabled}
-      sats={s.treasury.sats}
-      {isDesktopCustody}
-      {memoryCount}
-      {dockedCount}
-      {detectedUndocked}
-      pendingApprovals={pendingApprovals.length}
-      connectedHubs={s.net.hosts?.length ?? 0}
-      onSelect={selectTab}
-      onOpenSettings={openNetworkSettings}
+      {live}
+      {queuedCount}
+      {countdownSec}
+      {marketAttention}
+      {undockedCount}
+      {activeWire}
+      onSelectLens={(next) => {
+        lens = next
+        sheet = 'none'
+      }}
+      onToggleSheet={(next) => (sheet = next)}
       onOpenPalette={() => (paletteOpen = true)}
     />
 
-    <main class="center">
-      <!-- Compact Mobile Top Header -->
-      <header class="mob-bar" aria-label="Mobile navigation header">
-        <button type="button" class="mob-brand" onclick={() => selectTab('memories')}>
-          <svg viewBox="0 0 400 400" width="22" height="22" aria-hidden="true">
-            <rect width="400" height="400" fill="#221e1d" rx="88" />
-            <path fill="#f7991b" d="M 195 55 C 178 55 164 63 157 80 C 153 100 149 112 143 124 C 136 139 115 158 93 186 C 80 206 73 226 72 250 C 71 277 79 306 98 329 C 117 352 150 372 190 377 C 232 380 255 356 259 322 C 261 296 274 273 296 251 C 310 234 318 210 318 186 C 318 158 312 137 302 120 C 292 102 276 84 260 74 C 245 64 218 55 195 55 Z" />
-            <circle cx="307" cy="78" r="38" fill="#f7991b" />
-            <ellipse cx="163" cy="190" rx="20" ry="21" fill="#221e1d" />
-            <ellipse cx="231" cy="190" rx="20" ry="21" fill="#221e1d" />
-            <path d="M 150 265.5 C 161 279 176 287 196 288 C 216 287 230 278 243 265" fill="none" stroke="#221e1d" stroke-width="24" stroke-linecap="round" />
-          </svg>
-          <span>nektar</span>
-        </button>
-        <div class="mob-right">
-          <button
-            type="button"
-            class="mob-net"
-            class:emerald={isMain}
-            class:amber={!isMain}
-            onclick={openNetworkSettings}
-            aria-label="Open network settings"
-          >
-            <span class="dot" class:off={!live}></span>
-            <span>{mobNetLabel}</span>
-          </button>
-          <button
-            type="button"
-            class="mob-ico"
-            class:on={tab === 'settings'}
-            onclick={() => selectTab('settings')}
-            aria-label="Settings"
-          >
-            ⚙
-          </button>
-          <button type="button" class="mob-jump" onclick={() => (paletteOpen = true)} aria-label="Quick jump">⌘K</button>
-        </div>
-      </header>
-
-      {#if (marketEnabled && killSwitchOn) || watchdogPaused}
-        <div class="global-alert bad" role="alert">
-          <span>
-            <strong>{marketEnabled && killSwitchOn ? 'Trading paused' : 'Safety pause active'}:</strong>
-            {marketEnabled && killSwitchOn ? 'Autonomous buying and selling are turned off.' : (s.autonomy?.watchdog?.pausedReason || 'Safety breaker tripped.')}
-          </span>
-          <button type="button" class="alert-btn bad" onclick={() => void resumeSpendGuard()}>
+    {#if (marketEnabled && killSwitchOn) || watchdogPaused}
+      <div class="strip bad" role="alert">
+        <div class="strip-inner">
+          <span>{marketEnabled && killSwitchOn ? 'Autonomous trading is paused.' : (s.autonomy?.watchdog?.pausedReason || 'Safety pause active.')}</span>
+          <button type="button" class="strip-btn" onclick={() => void resumeSpendGuard()}>
             {marketEnabled && killSwitchOn ? 'Resume' : 'Reset'}
           </button>
         </div>
-      {/if}
+      </div>
+    {/if}
 
-      {#if marketEnabled && pendingApprovals.length > 0}
-        <div class="global-alert amber" role="status">
-          <div class="ap-info">
-            <strong>Approval needed:</strong>
-            <span>{pendingApprovals[0].reason || 'Pending trade request'}</span>
-            {#if pendingApprovals[0].maxExtraSats > 0}
-              <span class="num">({fmtSats(pendingApprovals[0].maxExtraSats)} sats)</span>
-            {/if}
-            {#if pendingApprovals.length > 1}
-              <span class="mut">+{pendingApprovals.length - 1} more</span>
-            {/if}
-          </div>
-          <div class="ap-acts">
-            <button type="button" class="alert-btn amber" onclick={() => void decideApprovalAction(pendingApprovals[0].id, true, actionDeps)}>Approve</button>
-            <button type="button" class="alert-btn ghost" onclick={() => void decideApprovalAction(pendingApprovals[0].id, false, actionDeps)}>Deny</button>
+    {#if marketEnabled && pendingApprovals.length > 0}
+      <div class="strip amber" role="status">
+        <div class="strip-inner">
+          <span>
+            Approval needed: {pendingApprovals[0].reason || 'Pending trade'}
+            {#if pendingApprovals[0].maxExtraSats > 0} ({fmtSats(pendingApprovals[0].maxExtraSats)} sats){/if}
+          </span>
+          <div class="strip-acts">
+            <button type="button" class="strip-btn" onclick={() => void decideApprovalAction(pendingApprovals[0].id, true, actionDeps)}>Approve</button>
+            <button type="button" class="strip-ghost" onclick={() => void decideApprovalAction(pendingApprovals[0].id, false, actionDeps)}>Deny</button>
           </div>
         </div>
-      {/if}
+      </div>
+    {/if}
 
-      {#if tab === 'memories'}
-        <MemoriesView
-          {s}
-          {pulse}
-          {marketEnabled}
-          initialVerifyToken={hashVerifyToken}
-          {memoriesTabRequest}
-          {incomingFiles}
-          {incomingCapsule}
-          {incomingReceiptFile}
-          onClearVerifyToken={() => (hashVerifyToken = '')}
-          onClearIncoming={() => {
-            incomingFiles = []
-            incomingCapsule = null
-            incomingReceiptFile = null
-          }}
-          onOpenRepo={openMemoryRepo}
-          onSellMemory={(repo) => focusMarket('sell', repo)}
-          onInspectMemory={(m: FeedFragment) => navigateDrawer({ kind: 'memory', item: m })}
-          onInspectReceipt={(r: Receipt) => navigateDrawer({ kind: 'receipt', item: r })}
-          onRefresh={load}
-          onToast={showToast}
-        />
-      {:else if tab === 'apps'}
-        <DockView {marketEnabled} onDockChanged={() => void loadDock()} onToast={showToast} />
-      {:else if tab === 'market' && marketEnabled}
-        <MarketView
-          {s}
-          {pulse}
-          modeRequest={marketModeReq}
-          onInspectDeal={(d: DealFeedEntry) => navigateDrawer({ kind: 'deal', item: d })}
-          onInspectPeer={(p: PeerInfo) => navigateDrawer({ kind: 'peer', item: p })}
-          onOpenRepo={(repo, path) => openMemoryRepo(repo, path, path ? 'files' : 'lineage')}
-          onRefresh={load}
-          onToast={showToast}
-        />
-      {:else if tab === 'wallet'}
-        <WalletView
-          {s}
-          {marketEnabled}
-          {pulse}
-          openSheetRequest={walletSheetReq}
-          onRefresh={load}
-          onToast={showToast}
-          onConfirm={askConfirm}
-        />
-      {:else}
-        <SettingsView
-          {s}
-          {live}
-          {pulse}
-          bind:sub={settingsSub}
-          onRefresh={load}
-          onToast={showToast}
-        />
-      {/if}
+    <main>
+      <Workspace
+        {s}
+        {pulse}
+        {lens}
+        {marketEnabled}
+        {notebookFilter}
+        initialVerifyToken={hashVerifyToken}
+        {incomingFiles}
+        {incomingCapsule}
+        {incomingReceiptFile}
+        onClearVerifyToken={() => (hashVerifyToken = '')}
+        onClearIncoming={() => {
+          incomingFiles = []
+          incomingCapsule = null
+          incomingReceiptFile = null
+        }}
+        onNotebookFilterChange={(nb) => (notebookFilter = nb)}
+        onSelectLens={(l) => (lens = l)}
+        onFireWire={fireWire}
+        onForgetFact={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
+        onRefresh={load}
+        onToast={showToast}
+      />
     </main>
   </div>
 
-  <AppOverlays
-    {dragDepth}
-    {marketEnabled}
-    drawer={liveDrawer}
-    fallbackReceipts={s.receipts?.list ?? []}
-    {pulse}
-    canBack={drawerHistory.length > 0}
-    {backLabel}
-    {paletteOpen}
-    {commands}
-    {modalMode}
-    {modalTitle}
-    {modalDetail}
-    {toast}
-    onNavigateDrawer={navigateDrawer}
-    onBackDrawer={backDrawer}
-    onCloseDrawer={() => {
-      drawer = null
-      drawerHistory = []
-    }}
-    onSellRepo={(repo) => focusMarket('sell', repo)}
-    onForgetMemory={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
-    onRefresh={load}
-    onClosePalette={() => (paletteOpen = false)}
+  {#if sheet !== 'none'}
+    <!-- svelte-ignore a11y_click_events_have_key_events -->
+    <!-- svelte-ignore a11y_no_static_element_interactions -->
+    <div class="sheet-bg" onclick={() => (sheet = 'none')}></div>
+    <aside class="sheet" aria-label={sheetTitle}>
+      <header class="sheet-hd">
+        <h2>{sheetTitle}</h2>
+        <button type="button" class="close-btn" onclick={() => (sheet = 'none')} aria-label="Close">✕</button>
+      </header>
+      <div class="sheet-content">
+        {#if sheet === 'apps'}
+          <AppsSheet {marketEnabled} onDockChanged={() => void loadDock()} onToast={showToast} />
+        {:else if sheet === 'wallet'}
+          <WalletSheet {s} {marketEnabled} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
+        {:else if sheet === 'settings'}
+          <SettingsSheet {s} {live} {pulse} {marketEnabled} onRefresh={load} onToast={showToast} />
+        {/if}
+      </div>
+    </aside>
+  {/if}
+
+  {#if dragDepth > 0}
+    <div class="drop-cover" aria-hidden="true">
+      <div class="drop-pill">Drop a proof file to verify, or files to remember</div>
+    </div>
+  {/if}
+
+  <CommandPalette open={paletteOpen} {commands} onClose={() => (paletteOpen = false)} />
+  <OperatorModal
+    mode={modalMode}
+    title={modalTitle}
+    detail={modalDetail}
     onResolveToken={(v) => {
       modalMode = 'none'
       tokenResolver?.(v)
@@ -551,8 +423,11 @@
       confirmResolver?.(ok)
       confirmResolver = null
     }}
-    onToast={showToast}
   />
+
+  {#if toast}
+    <div class="toast" class:err={toast.isErr} role="status">{toast.msg}</div>
+  {/if}
 {/if}
 
 <style>
@@ -561,160 +436,141 @@
     place-items: center;
     min-height: 100vh;
     color: var(--mut);
-    font-size: var(--text-body);
   }
-  .shell {
-    display: grid;
-    grid-template-columns: 224px minmax(0, 1fr);
+  .app {
     min-height: 100vh;
-    max-width: 1360px;
-    margin: 0 auto;
-  }
-  .center {
-    min-width: 0;
     display: flex;
     flex-direction: column;
-    min-height: 100vh;
   }
-  .global-alert {
+
+  .strip {
+    border-bottom: 1px solid var(--line);
+    font-size: var(--text-sm);
+  }
+  .strip.bad {
+    background: var(--bad-soft);
+    color: #fecaca;
+  }
+  .strip.amber {
+    background: var(--amber-soft);
+    color: #fde68a;
+  }
+  .strip-inner {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 0.5rem 1.4rem;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
-    padding: 0.65rem 1.5rem;
-    font-size: var(--text-sm);
-    border-bottom: 1px solid var(--line);
   }
-  .global-alert.bad {
-    background: var(--bad-soft);
-    border-bottom-color: var(--bad-line);
-    color: #fecaca;
-  }
-  .global-alert.amber {
-    background: var(--amber-soft);
-    border-bottom-color: var(--amber-line);
-    color: #fde68a;
-  }
-  .ap-info {
+  .strip-acts {
     display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    flex-wrap: wrap;
-  }
-  .ap-acts {
-    display: flex;
-    align-items: center;
     gap: 0.45rem;
   }
-  .alert-btn {
+  .strip-btn {
     border: 0;
-    border-radius: 7px;
-    padding: 0.3rem 0.75rem;
-    font-size: 12px;
+    border-radius: 6px;
+    padding: 0.25rem 0.7rem;
+    background: var(--amber);
+    color: #141110;
+    font-size: var(--text-sm);
     font-weight: 600;
     cursor: pointer;
   }
-  .alert-btn.bad { background: var(--bad); color: #161312; }
-  .alert-btn.amber { background: var(--amber); color: #161312; }
-  .alert-btn.ghost {
-    background: transparent;
+  .strip-ghost {
     border: 1px solid var(--line2);
+    border-radius: 6px;
+    padding: 0.24rem 0.65rem;
+    background: transparent;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+
+  .sheet-bg {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgb(0 0 0 / 50%);
+    backdrop-filter: blur(2px);
+  }
+  .sheet {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(440px, 100vw);
+    z-index: 61;
+    background: var(--bg);
+    border-left: 1px solid var(--line2);
+    display: flex;
+    flex-direction: column;
+    box-shadow: -16px 0 48px rgb(0 0 0 / 55%);
+  }
+  .sheet-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.95rem 1.25rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .sheet-hd h2 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+  }
+  .close-btn {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: 15px;
+    cursor: pointer;
+    padding: 0.2rem 0.35rem;
+  }
+  .close-btn:hover {
     color: var(--ink);
   }
-  .mut { color: var(--mut); }
-
-  .mob-bar {
-    display: none;
+  .sheet-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 1.15rem 1.25rem 2rem;
   }
 
-  @media (max-width: 960px) and (min-width: 721px) {
-    .shell { grid-template-columns: 64px minmax(0, 1fr); }
+  .drop-cover {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    background: rgb(20 17 16 / 84%);
+    backdrop-filter: blur(6px);
+    display: grid;
+    place-items: center;
+    pointer-events: none;
   }
-  @media (max-width: 720px) {
-    .shell { grid-template-columns: 1fr; padding-bottom: 64px; }
-    .mob-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.75rem;
-      padding: 0.65rem 1rem;
-      background: var(--bg-deep);
-      border-bottom: 1px solid var(--line);
-      position: sticky;
-      top: 0;
-      z-index: 35;
-    }
-    .mob-brand {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.45rem;
-      background: none;
-      border: 0;
-      padding: 0;
-      color: var(--ink);
-      font-size: 16px;
-      font-weight: 700;
-      letter-spacing: -0.03em;
-      cursor: pointer;
-    }
-    .mob-brand svg { border-radius: 6px; border: 1px solid var(--line); }
-    .mob-right { display: flex; align-items: center; gap: 0.4rem; }
-    .mob-net {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.3rem;
-      font-size: 11px;
-      font-weight: 700;
-      font-family: 'JetBrains Mono', ui-monospace, monospace;
-      padding: 0.22rem 0.5rem;
-      border-radius: 999px;
-      border: 1px solid var(--line);
-      background: var(--surf);
-      color: var(--mut);
-      cursor: pointer;
-    }
-    .mob-net.amber {
-      border-color: #f7991b;
-      background: rgba(247, 153, 27, 0.14);
-      color: #f7991b;
-    }
-    .mob-net.emerald {
-      border-color: #10b981;
-      background: rgba(16, 185, 129, 0.14);
-      color: #10b981;
-    }
-    .mob-net .dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: currentColor;
-    }
-    .mob-net .dot.off {
-      background: var(--bad);
-    }
-    .mob-ico {
-      background: var(--surf);
-      border: 1px solid var(--line);
-      border-radius: 7px;
-      color: var(--mut);
-      font-size: 13px;
-      padding: 0.24rem 0.48rem;
-      cursor: pointer;
-    }
-    .mob-ico.on {
-      border-color: var(--amber-line);
-      color: var(--amber);
-    }
-    .mob-jump {
-      background: var(--surf);
-      border: 1px solid var(--line2);
-      border-radius: 7px;
-      color: var(--mut);
-      font-family: 'JetBrains Mono', ui-monospace, monospace;
-      font-size: 11.5px;
-      padding: 0.28rem 0.5rem;
-      cursor: pointer;
-    }
+  .drop-pill {
+    padding: 1.2rem 1.8rem;
+    border: 1.5px dashed var(--amber);
+    border-radius: var(--radius-lg);
+    background: var(--surf);
+    color: var(--ink);
+    font-weight: 500;
+  }
+
+  .toast {
+    position: fixed;
+    right: 1.25rem;
+    bottom: 1.25rem;
+    z-index: 110;
+    background: var(--ink);
+    color: #141110;
+    padding: 0.5rem 0.9rem;
+    border-radius: 8px;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    box-shadow: 0 12px 30px rgb(0 0 0 / 50%);
+  }
+  .toast.err {
+    background: var(--bad);
   }
 </style>

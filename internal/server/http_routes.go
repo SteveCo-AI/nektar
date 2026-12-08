@@ -452,6 +452,7 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /state", a.withAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.BuildDashboardState(r.Context(), requestBaseURL(r)))
 	})))
+	mux.Handle("GET /v1/feed", a.withAuth(http.HandlerFunc(a.handleDashboardFeed)))
 	mux.Handle("GET /events", a.withAuth(http.HandlerFunc(a.handleDashboardSSE)))
 
 	serveUI := func(w http.ResponseWriter, r *http.Request) {

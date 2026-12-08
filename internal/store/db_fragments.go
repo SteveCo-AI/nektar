@@ -483,6 +483,92 @@ func (d *DB) ListRecentFragments(limit int) ([]FragmentRecord, error) {
 	return out, nil
 }
 
+// ListRecentShardFragments returns the newest active (non-forgotten) fragments in a single shard.
+func (d *DB) ListRecentShardFragments(shard string, limit int) ([]FragmentRecord, error) {
+	if limit <= 0 {
+		limit = 60
+	}
+	rdb, release := d.rdb()
+	defer release()
+	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
+		WHERE shard = ? AND forgotten = 0
+		ORDER BY created_at DESC, seq DESC
+		LIMIT ?`, shard, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FragmentRecord
+	for rows.Next() {
+		r, err := scanFragment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		hydrateFragment(rdb, &out[i])
+	}
+	return out, nil
+}
+
+// SearchFragmentsMeta returns active non-system fragments whose commit hash, anchor txid, HDP, path, shard, or seq matches query.
+func (d *DB) SearchFragmentsMeta(shard, query string, limit int) ([]FragmentRecord, error) {
+	q := strings.ToLower(strings.TrimSpace(query))
+	if q == "" {
+		if shard != "" {
+			return d.ListRecentShardFragments(shard, limit)
+		}
+		return d.ListRecentFragments(limit)
+	}
+	if limit <= 0 {
+		limit = 60
+	}
+	like := "%" + q + "%"
+	seqStr := strings.TrimPrefix(q, "#")
+	rdb, release := d.rdb()
+	defer release()
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if shard != "" {
+		rows, err = rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
+			WHERE shard = ? AND forgotten = 0
+			  AND (lower(commit_hash) LIKE ? OR lower(anchor_txid) LIKE ? OR lower(hdp) LIKE ? OR lower(path) LIKE ? OR CAST(seq AS TEXT) = ?)
+			ORDER BY created_at DESC, seq DESC
+			LIMIT ?`, shard, like, like, like, like, seqStr, limit)
+	} else {
+		rows, err = rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
+			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND forgotten = 0
+			  AND (lower(commit_hash) LIKE ? OR lower(anchor_txid) LIKE ? OR lower(hdp) LIKE ? OR lower(path) LIKE ? OR lower(shard) LIKE ? OR CAST(seq AS TEXT) = ?)
+			ORDER BY created_at DESC, seq DESC
+			LIMIT ?`, like, like, like, like, like, seqStr, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []FragmentRecord
+	for rows.Next() {
+		r, err := scanFragment(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		hydrateFragment(rdb, &out[i])
+	}
+	return out, nil
+}
+
 // ListUnanchored returns fragments in shard not yet committed to a batch anchor.
 func (d *DB) ListUnanchored(shard string) ([]FragmentRecord, error) {
 	rdb, release := d.rdb()

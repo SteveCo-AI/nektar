@@ -48,7 +48,7 @@ type UnifiedDiffLine = {
   text: string
 }
 
-export type UnifiedFileDiff = {
+type UnifiedFileDiff = {
   status: 'added' | 'modified' | 'deleted' | string
   path: string
   binary?: boolean
@@ -97,7 +97,7 @@ type TreeDiffEntry = {
   newBlobHash?: string
 }
 
-export type CapsuleInspectResult = {
+type CapsuleInspectResult = {
   repo: string
   branch: string
   genesisPub?: string
@@ -861,14 +861,13 @@ export type VerifyReceiptPayload = {
   }
 }
 
-export type NavTab = 'memories' | 'apps' | 'market' | 'wallet' | 'settings'
+export type StageLens = 'remember' | 'anchor' | 'prove' | 'verify' | 'market'
 
-export type MemoryDrawerTab = 'lineage' | 'files'
+export type UtilitySheet = 'none' | 'apps' | 'wallet' | 'settings'
 
-export type DrawerTarget =
-  | { kind: 'repo'; repo: string; path?: string | null; tab?: MemoryDrawerTab; seq?: number }
-  | { kind: 'memory'; item: FeedFragment }
-  | { kind: 'receipt'; item: Receipt }
-  | { kind: 'deal'; item: DealFeedEntry }
-  | { kind: 'peer'; item: PeerInfo }
+export type ThreadNode =
+  | { kind: 'fact'; shard: string; seq: number }
+  | { kind: 'seal'; key: string }
+  | { kind: 'proof'; key: string; token?: string }
+  | { kind: 'market'; sub: 'claim' | 'want' | 'listing' | 'bounty' | 'deal' | 'peer'; id: string }
   | null

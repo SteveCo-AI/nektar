@@ -127,13 +127,15 @@ export async function proveReceiptBundle(params: {
   return { ok: true, bundle: r.data, receiptToken }
 }
 
-export function downloadReceiptBundle(bundle: Record<string, unknown>, baseName: string) {
+export function downloadReceiptBundle(bundle: Record<string, unknown>, baseName: string): string {
   const safe = (baseName || 'nektar').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'nektar'
+  const filename = safe.endsWith('.receipt.json') ? safe : `${safe}.receipt.json`
   const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = safe.endsWith('.receipt.json') ? safe : `${safe}.receipt.json`
+  a.download = filename
   a.click()
   URL.revokeObjectURL(url)
+  return filename
 }

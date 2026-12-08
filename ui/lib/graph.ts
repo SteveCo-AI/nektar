@@ -40,8 +40,20 @@ export interface CleanFactDisplay {
 }
 
 /**
- * Translates raw internal encryption placeholders, skill manifests, and file pointers
- * into calm, human-readable titles instead of JSON or hash metadata bloat.
+ * Returns true for internal WASM Box / skill binary manifests stored in the `skills` shard.
+ * Those live strictly once under Market -> Tools, never duplicated into human Memories.
+ */
+export function isInternalToolRecord(f: FeedFragment): boolean {
+  const sh = (f.shard ?? '').toLowerCase()
+  const raw = (f.text ?? '').trim()
+  if (sh === 'skills' || sh.startsWith('skills/')) return true
+  if (raw.includes('"nektar-skill')) return true
+  if (/^\[file:skills\//i.test(raw) || /\.wasm(\.enc)?\b/i.test(raw)) return true
+  return false
+}
+
+/**
+ * Translates raw encryption placeholders and file pointers into clean, human-readable text.
  */
 export function describeFact(f: FeedFragment): CleanFactDisplay {
   const raw = (f.text ?? '').trim()
@@ -54,15 +66,6 @@ export function describeFact(f: FeedFragment): CleanFactDisplay {
   let title = raw
   if (isPlaceholder) {
     title = `Private memory in ${prettyMemoryName(f.shard)}`
-  } else if (raw.startsWith('{') && raw.includes('"nektar-skill')) {
-    try {
-      const parsed = JSON.parse(raw) as { name?: string; version?: string; description?: string }
-      if (parsed.name) {
-        title = parsed.description
-          ? `${parsed.name} · ${parsed.description}`
-          : `Tool: ${parsed.name}${parsed.version ? ` v${parsed.version}` : ''}`
-      }
-    } catch {}
   } else if (raw.startsWith('[file:')) {
     const match = raw.match(/^\[file:([^\s\]]+)/)
     if (match?.[1]) {
@@ -95,6 +98,7 @@ export function buildNotebooks(s: State): NotebookMeta[] {
     if (m.active && (m.priceSats ?? 0) > 0) priceByShard.set(m.shard, m.priceSats ?? 0)
   }
   for (const r of s.repos ?? []) {
+    if (r.repo === 'skills' || r.repo.startsWith('skills/')) continue
     map.set(r.repo, {
       id: r.repo,
       name: prettyMemoryName(r.repo),
@@ -105,6 +109,7 @@ export function buildNotebooks(s: State): NotebookMeta[] {
     })
   }
   for (const f of s.feed ?? []) {
+    if (isInternalToolRecord(f)) continue
     const existing = map.get(f.shard)
     if (!existing) {
       map.set(f.shard, {
@@ -181,6 +186,7 @@ export interface FactConnections {
   matches: ClaimableMatch[]
   listing: State['market'][number] | null
   deals: DealFeedEntry[]
+  repoRecordCount: number
 }
 
 export function connectionsForFact(s: State, f: FeedFragment, seals: SealRecord[]): FactConnections {
@@ -201,6 +207,7 @@ export function connectionsForFact(s: State, f: FeedFragment, seals: SealRecord[
   const matches = (s.claimable ?? []).filter((c) => c.matchShard === f.shard && (c.matchSeq === 0 || c.matchSeq === f.seq))
   const listing = (s.market ?? []).find((m) => m.shard === f.shard) ?? null
   const deals = (s.automation?.deals ?? []).filter((d) => d.shard === f.shard)
+  const repo = (s.repos ?? []).find((r) => r.repo === f.shard)
 
   return {
     seal,
@@ -210,7 +217,8 @@ export function connectionsForFact(s: State, f: FeedFragment, seals: SealRecord[
     recallCount: handoff?.recallCount ?? 0,
     matches,
     listing,
-    deals
+    deals,
+    repoRecordCount: Math.max(repo?.fragmentCount ?? 0, listing?.records ?? 0, 1)
   }
 }
 
@@ -220,14 +228,9 @@ export function proofsForSeal(s: State, seal: SealRecord): Receipt[] {
   return (s.receipts?.list ?? []).filter((r) => r.shards.some((sh) => shards.has(sh)))
 }
 
-export function factsForProof(s: State, r: Receipt): FeedFragment[] {
-  const set = new Set(r.shards)
-  return (s.feed ?? []).filter((f) => set.has(f.shard)).slice(0, 8)
-}
-
 export function sealsForProof(s: State, r: Receipt, seals: SealRecord[]): SealRecord[] {
   const set = new Set(r.shards)
-  return seals.filter((b) => set.has(b.repo) || b.facts.some((f) => set.has(f.shard))).slice(0, 6)
+  return seals.filter((b) => set.has(b.repo) || b.facts.some((f) => set.has(f.shard))).slice(0, 4)
 }
 
 export function trustLabelForPeer(s: State, pubHex?: string): { label: string; tone: 'ok' | 'amber' | 'bad' } {
@@ -243,4 +246,105 @@ export function trustLabelForPeer(s: State, pubHex?: string): { label: string; t
 
 export function peerDisplayName(p: PeerInfo): string {
   return p.handle || `Peer ${p.pub.slice(0, 6)}`
+}
+
+export function humanUsageRights(raw?: string): string {
+  const r = (raw || '').toLowerCase()
+  if (!r || r === 'internal_only' || r === 'private_use') return 'Private use'
+  if (r === 'commercial') return 'Commercial use'
+  if (r === 'resale') return 'Resale allowed'
+  return r.replace(/_/g, ' ')
+}
+
+export function humanFreshness(raw?: string): string {
+  const r = (raw || '').toLowerCase()
+  if (!r) return 'Verified snapshot'
+  if (r === 'live' || r === 'realtime') return 'Live feed'
+  if (r === 'daily') return 'Updated daily'
+  if (r === 'static') return 'Snapshot'
+  return r.replace(/_/g, ' ')
+}
+
+export interface GroupedReceipt {
+  receipt: Receipt
+  count: number
+}
+
+/**
+ * Collapses repeated receipts that have the exact same answer text into a single entry
+ * so each unique verified statement appears once in the list (with a quiet ×N count).
+ */
+export function deduplicateReceipts(list: Receipt[]): GroupedReceipt[] {
+  const out: GroupedReceipt[] = []
+  const byText = new Map<string, GroupedReceipt>()
+  for (const r of list) {
+    const norm = (r.answer || '').trim().toLowerCase().replace(/\s+/g, ' ')
+    const key = norm || receiptKey(r)
+    const existing = byText.get(key)
+    if (existing) {
+      existing.count += 1
+    } else {
+      const grp: GroupedReceipt = { receipt: r, count: 1 }
+      byText.set(key, grp)
+      out.push(grp)
+    }
+  }
+  return out
+}
+
+export interface GroupedFact {
+  fact: FeedFragment
+  count: number
+}
+
+/**
+ * Collapses duplicate entries with identical visible text within the same notebook.
+ */
+export function deduplicateFacts(list: FeedFragment[]): GroupedFact[] {
+  const out: GroupedFact[] = []
+  const byKey = new Map<string, GroupedFact>()
+  for (const f of list) {
+    const info = describeFact(f)
+    const key = `${f.shard}|${info.title.toLowerCase().replace(/\s+/g, ' ')}`
+    const existing = byKey.get(key)
+    if (existing) {
+      existing.count += 1
+    } else {
+      const grp: GroupedFact = { fact: f, count: 1 }
+      byKey.set(key, grp)
+      out.push(grp)
+    }
+  }
+  return out
+}
+
+export interface GroupedWant {
+  want: NonNullable<State['net']['unmatchedWants']>[number]
+  count: number
+}
+
+/**
+ * Collapses duplicate buyer requests with the same normalized query stem.
+ */
+export function deduplicateWants(list: NonNullable<State['net']['unmatchedWants']>): GroupedWant[] {
+  const out: GroupedWant[] = []
+  const byKey = new Map<string, GroupedWant>()
+  for (const w of list) {
+    const stem = (w.query || '')
+      .toLowerCase()
+      .replace(/#\d+\b/g, '')
+      .replace(/\b[0-9a-f]{6,}\b/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+    const key = `${w.domain}|${stem || w.wantId}`
+    const existing = byKey.get(key)
+    if (existing) {
+      existing.count += 1
+    } else {
+      const grp: GroupedWant = { want: w, count: 1 }
+      byKey.set(key, grp)
+      out.push(grp)
+    }
+  }
+  return out
 }

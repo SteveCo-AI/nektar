@@ -93,6 +93,13 @@
 
   const sources = $derived<CitedSource[]>(data.sources ?? [])
 
+  function isDuplicateSnippet(snip?: string): boolean {
+    const s = (snip ?? '').trim().toLowerCase()
+    const a = (data.receipt?.answer ?? '').trim().toLowerCase()
+    if (!s || !a) return false
+    return a.includes(s) || s.includes(a)
+  }
+
   async function copy(val: string, label: string) {
     if (!val) return
     await navigator.clipboard.writeText(val).catch(() => {})
@@ -216,7 +223,7 @@
             <span class="src-name">{prettyMemoryName(src.shard)}</span>
             <span class="src-state" class:ok={src.settled}>{src.settled ? 'Sealed' : 'Local'} →</span>
           </div>
-          {#if src.snippet}
+          {#if src.snippet && !isDuplicateSnippet(src.snippet)}
             <p class="src-snip">{src.snippet}</p>
           {/if}
         </button>

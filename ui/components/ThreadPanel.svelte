@@ -12,7 +12,9 @@
   import {
     connectionsForFact,
     describeFact,
-    factsForProof,
+    humanFreshness,
+    humanUsageRights,
+    isInternalToolRecord,
     peerDisplayName,
     proofsForSeal,
     receiptKey,
@@ -62,11 +64,9 @@
     onToast
   }: Props = $props()
 
-  // On-demand proof verification when inspecting a Receipt node
   let verifyPayload = $state<VerifyReceiptPayload | null>(null)
   let verifyLoading = $state(false)
 
-  // Quiet collapsed panels inside ThreadPanel
   let showTech = $state(false)
   let showFiles = $state(false)
   let repoLoading = $state(false)
@@ -78,30 +78,29 @@
   let fileDraft = $state('')
   let fileBusy = $state(false)
 
-  // Inline "Offer on Market" micro-form right on a Fact
-  let offerOpen = $state(false)
-  let offerPrice = $state('50')
-  let offerTopic = $state('')
-  let offerBusy = $state(false)
+  // Publish private memory to Market right from the preview card
+  let publishOpen = $state(false)
+  let publishPrice = $state('50')
+  let publishTopic = $state('')
+  let publishBusy = $state(false)
 
-  // Inline buyer match scrub preview (for Market claims or fact matches)
+  // Buyer match scrub preview
   let claimDraft = $state('')
   let claimVerdict = $state('clean')
   let claimRedactions = $state(0)
   let claimBusy = $state(false)
 
-  // Inline offer to an open buyer request
+  // Offer to an open buyer request
   let replyText = $state('')
   let replyPrice = $state('50')
   let replyBusy = $state(false)
 
-  // Inline Box runner when a Tool is selected
+  // Tool runner
   let boxInput = $state('{"age": 42}')
   let boxBusy = $state(false)
   let boxErr = $state('')
   let boxReceipt = $state<{ data: VerifyReceiptPayload; token: string } | null>(null)
 
-  // Resolve current node into concrete object
   const activeFact = $derived(
     node?.kind === 'fact' ? (s.feed ?? []).find((f) => f.shard === node.shard && f.seq === node.seq) ?? null : null
   )
@@ -134,22 +133,23 @@
 
   const factLinks = $derived(activeFact ? connectionsForFact(s, activeFact, seals) : null)
   const sealProofs = $derived(activeSeal ? proofsForSeal(s, activeSeal) : [])
-  const proofFacts = $derived(activeReceipt ? factsForProof(s, activeReceipt) : [])
   const proofSeals = $derived(activeReceipt ? sealsForProof(s, activeReceipt, seals) : [])
+  const listingLocalFacts = $derived(
+    activeListing ? (s.feed ?? []).filter((f) => f.shard === activeListing.shard && !isInternalToolRecord(f)).slice(0, 4) : []
+  )
 
-  // Reset transient toggles whenever selected node changes
   $effect(() => {
     const n = node
     showTech = false
     showFiles = false
     activeFilePath = null
     editingFile = false
-    offerOpen = false
+    publishOpen = false
     replyText = ''
     verifyPayload = null
     verifyLoading = false
     if (n?.kind === 'fact' && activeFact) {
-      offerTopic = activeFact.shard.replace(/^capsules\//, '')
+      publishTopic = activeFact.shard.replace(/^capsules\//, '')
       if (factLinks?.matches[0]) {
         claimDraft = factLinks.matches[0].scrubbedPreview || factLinks.matches[0].rawPreview
         claimVerdict = factLinks.matches[0].verdict
@@ -241,27 +241,27 @@
     onToast(`Exported ${repo}.nkt`)
   }
 
-  async function submitOfferForFact(f: FeedFragment) {
-    if (offerBusy) return
-    offerBusy = true
+  async function publishFactToMarket(f: FeedFragment) {
+    if (publishBusy) return
+    publishBusy = true
     try {
-      const priceSats = Math.max(1, parseInt(offerPrice, 10) || 50)
-      const dom = offerTopic.trim().replace(/^#/, '') || f.shard || 'general'
-      const r = await postJSON<{ ok?: boolean; redactedPii?: number; error?: string }>('/v1/tools/sellCapsule', {
+      const priceSats = Math.max(1, parseInt(publishPrice, 10) || 50)
+      const dom = publishTopic.trim().replace(/^#/, '') || f.shard || 'general'
+      const r = await postJSON<{ ok?: boolean; error?: string }>('/v1/tools/sellCapsule', {
         memory: f.shard,
         domains: [dom],
         priceSats,
         description: firstLine(describeFact(f).title, 120)
       })
       if (!r.ok || r.data.ok === false) {
-        onToast(r.data.error ?? `Could not offer (${r.status})`, true)
+        onToast(r.data.error ?? `Could not publish (${r.status})`, true)
         return
       }
-      offerOpen = false
-      onToast(`Offered on Market (${priceSats} sats)`)
+      publishOpen = false
+      onToast(`Published to Market (${priceSats} sats)`)
       await onRefresh()
     } finally {
-      offerBusy = false
+      publishBusy = false
     }
   }
 
@@ -303,7 +303,7 @@
       )
       if (!r) return
       if (!r.ok) {
-        onToast(r.data.error ?? 'Could not publish offer', true)
+        onToast(r.data.error ?? 'Could not share offer', true)
         return
       }
       onToast(`Shared scrubbed answer (+${fmtSats(price)} sats)`)
@@ -340,7 +340,7 @@
   async function toggleListing(shard: string, active: boolean) {
     const r = await operatorFetch('PATCH', `/v1/market/listings/${encodeURIComponent(shard)}`, { active }, 'Update listing')
     if (r && r.ok) {
-      onToast(active ? 'Listing resumed' : 'Listing paused')
+      onToast(active ? 'Listing live on Market' : 'Listing paused')
       await onRefresh()
     }
   }
@@ -348,7 +348,7 @@
   async function removeListing(shard: string) {
     const r = await operatorFetch('DELETE', `/v1/market/listings/${encodeURIComponent(shard)}`, undefined, 'Remove listing')
     if (r && r.ok) {
-      onToast('Listing removed')
+      onToast('Removed from Market')
       await onRefresh()
     }
   }
@@ -386,7 +386,6 @@
         box?: string
         version?: string
         commitHash?: string
-        executionMode?: string
         paymentTxId?: string
         paidSats?: number
         output?: string
@@ -440,20 +439,21 @@
   const activeFileText = $derived(activeFileEntry && repoBlobs[activeFileEntry.blobHash] ? decodeInline(repoBlobs[activeFileEntry.blobHash].inline) : '')
 </script>
 
-<aside class="thread-pane" aria-label="Connected details">
+<aside class="ext-pane" aria-label="External and market view">
   {#if canBack}
     <button type="button" class="back-btn" onclick={onBack}>← Back</button>
   {/if}
 
   {#if activeBox}
-    <div class="core">
+    <div class="sec-block">
+      <div class="pane-lbl">Pay-per-call tool</div>
       <h2>{activeBox.name}</h2>
-      <p class="meta">Version {activeBox.version} · {fmtSats(activeBox.callPriceSats)} sats per run</p>
+      <p class="mut sm">v{activeBox.version} · {fmtSats(activeBox.callPriceSats)} sats per run · invalid input rejected at 0 sats</p>
       <textarea rows="4" class="ta mono" bind:value={boxInput} placeholder="JSON input"></textarea>
       {#if boxErr}<p class="bad sm">{boxErr}</p>{/if}
       <div class="act-row">
         <button type="button" class="btn-pri" disabled={boxBusy} onclick={() => void runBox(activeBox)}>
-          {boxBusy ? 'Running…' : 'Run tool'}
+          {boxBusy ? 'Running…' : `Run (${fmtSats(activeBox.callPriceSats)} sats)`}
         </button>
       </div>
       {#if boxReceipt}
@@ -461,144 +461,164 @@
       {/if}
     </div>
   {:else if activeFact && factLinks}
-    {@const info = describeFact(activeFact)}
-    <div class="core">
-      <div class="meta-top">
-        <span>{prettyMemoryName(activeFact.shard)}</span>
-        {#if activeFact.createdAt}<span>· {agoUnix(activeFact.createdAt)} ago</span>{/if}
-      </div>
+    <!-- RIGHT HALF FOR A MEMORY = WHAT THE MARKET & AUDITORS SEE (Zero repeating the memory text!) -->
+    {#if marketEnabled}
+      <div class="sec-block">
+        <div class="pane-lbl">What the Market sees</div>
 
-      <p class="prose" class:locked={info.locked}>{info.title}</p>
-
-      <div class="act-row">
-        <button type="button" class="btn-pri" disabled={proving} onclick={() => void onProveFact(activeFact)}>
-          {proving ? 'Creating proof…' : 'Create proof'}
-        </button>
-        {#if marketEnabled && !factLinks.listing}
-          <button type="button" class="btn-ghost" onclick={() => (offerOpen = !offerOpen)}>
-            {offerOpen ? 'Cancel' : 'Offer on Market'}
-          </button>
-        {/if}
-      </div>
-
-      {#if offerOpen}
-        <form
-          class="inline-form"
-          onsubmit={(e) => {
-            e.preventDefault()
-            void submitOfferForFact(activeFact)
-          }}
-        >
-          <input type="text" class="in-sm" bind:value={offerTopic} placeholder="Topic" />
-          <input type="number" min="1" class="in-num" bind:value={offerPrice} aria-label="Price in sats" />
-          <span class="mut sm">sats</span>
-          <button type="submit" class="btn-pri sm" disabled={offerBusy}>{offerBusy ? 'Listing…' : 'List'}</button>
-        </form>
-      {/if}
-    </div>
-
-    <!-- Cross-Connections Spine -->
-    <div class="connections">
-      {#if factLinks.writtenBy || factLinks.recalledBy.length > 0}
-        <div class="conn-group">
-          <div class="cg-lbl">AI activity</div>
-          <div class="cg-txt">
-            {#if factLinks.writtenBy}Saved by <strong>{factLinks.writtenBy}</strong>{/if}
-            {#if factLinks.writtenBy && factLinks.recalledBy.length > 0} · {/if}
-            {#if factLinks.recalledBy.length > 0}
-              Used by <strong>{factLinks.recalledBy.join(', ')}</strong>
-              {#if factLinks.recallCount > 0}<span class="mut"> ({factLinks.recallCount}×)</span>{/if}
-            {/if}
-          </div>
-        </div>
-      {/if}
-
-      <div class="conn-group">
-        <div class="cg-lbl">Time-stamp</div>
-        {#if factLinks.seal}
-          <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'seal', key: factLinks.seal!.key })}>
-            <span class="cdot" class:ok={factLinks.seal.settled} class:amber={!factLinks.seal.settled}></span>
-            <span class="cl-main">
-              {factLinks.seal.settled ? 'Sealed in time' : 'Sealing now'}
-              <span class="mut">· {factLinks.seal.count} {factLinks.seal.count === 1 ? 'memory' : 'memories'} in batch</span>
-            </span>
-            <span class="cl-arr">→</span>
-          </button>
-        {:else}
-          <div class="conn-plain">
-            <span class="cdot mut-dot"></span>
-            <span class="cl-main mut">Waiting for next automatic seal</span>
-            <button type="button" class="inline-btn" disabled={anchoring} onclick={() => void onAnchorShard(activeFact.shard)}>
-              {anchoring ? 'Sealing…' : 'Seal now'}
-            </button>
-          </div>
-        {/if}
-      </div>
-
-      {#if factLinks.proofs.length > 0}
-        <div class="conn-group">
-          <div class="cg-lbl">Linked proofs ({factLinks.proofs.length})</div>
-          {#each factLinks.proofs.slice(0, 5) as r (receiptKey(r))}
-            <button
-              type="button"
-              class="conn-link"
-              onclick={() => onNavigate({ kind: 'proof', key: receiptKey(r), token: r.token })}
-            >
-              <span class="cdot" class:ok={r.verdict === 'green' || r.anchored} class:amber={r.verdict !== 'red' && !r.anchored} class:bad={r.verdict === 'red'}></span>
-              <span class="cl-main">{firstLine(r.answer || 'Verified citation', 72)}</span>
-              <span class="cl-arr">→</span>
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#if marketEnabled && (factLinks.matches.length > 0 || factLinks.listing || factLinks.deals.length > 0)}
-        <div class="conn-group">
-          <div class="cg-lbl">Market</div>
-          {#if factLinks.matches.length > 0}
-            {@const m = factLinks.matches[0]}
-            <div class="match-box">
-              <div class="mb-top">
-                <strong class="ok">Buyer looking for this</strong>
-                <span class="ok num sm">+{fmtSats(m.rewardSats || 50)} sats</span>
+        {#if factLinks.listing}
+          {@const lst = factLinks.listing}
+          <div class="mkt-card live">
+            <div class="mc-head">
+              <div class="mc-title-wrap">
+                <span class="mc-dot" class:ok={lst.active}></span>
+                <strong>{prettyMemoryName(lst.shard)}</strong>
               </div>
-              <p class="mb-q">{m.question}</p>
-              <textarea class="ta" rows="3" bind:value={claimDraft} onblur={() => void recheckPrivacy()}></textarea>
-              <div class="act-row">
-                <button type="button" class="btn-pri sm" disabled={claimBusy || claimVerdict === 'blocked'} onclick={() => void fulfillMatch(m)}>
-                  {claimBusy ? 'Sharing…' : 'Scrub & share'}
+              <span class="mc-price num">{lst.offers || `${fmtSats(lst.priceSats ?? 0)} sats`}</span>
+            </div>
+
+            <div class="mc-meta">
+              {#if lst.grade}<span>Grade {lst.grade}</span>{/if}
+              <span>{lst.records} {lst.records === 1 ? 'record' : 'records'}</span>
+              {#if lst.unitCount && lst.unitCount > 0}<span>{lst.unitCount} units</span>{/if}
+              <span>{humanFreshness(lst.freshnessClass)}</span>
+              <span>{humanUsageRights(lst.usageRights)}</span>
+            </div>
+
+            {#if lst.domains?.length}
+              <div class="mc-tags">
+                {#each lst.domains as dom}
+                  <span>#{dom}</span>
+                {/each}
+              </div>
+            {/if}
+
+            <div class="mc-shield">
+              Plaintext stays locked until paid · verified sealed fingerprint exposed
+            </div>
+
+            <div class="mc-foot">
+              <span class="mut sm num">
+                {lst.active ? 'Visible to buyers' : 'Paused'}
+                {#if lst.works > 0} · {lst.works} {lst.works === 1 ? 'sale' : 'sales'} (+{fmtSats(lst.earned)} sats){/if}
+              </span>
+              <div class="mc-acts">
+                <button type="button" class="inline-btn" onclick={() => void toggleListing(lst.shard, !lst.active)}>
+                  {lst.active ? 'Pause' : 'Resume'}
                 </button>
-                <span class="mut sm">{claimRedactions > 0 ? `${claimRedactions} private items scrubbed` : 'Privacy checked'}</span>
+                <button type="button" class="danger-link" onclick={() => void removeListing(lst.shard)}>Unlist</button>
               </div>
             </div>
-          {/if}
+          </div>
+        {:else}
+          <div class="mkt-card private">
+            <div class="mc-head">
+              <div class="mc-title-wrap">
+                <span class="mc-dot"></span>
+                <strong>Hidden from Market</strong>
+              </div>
+              <span class="mut sm">0 bytes exposed</span>
+            </div>
+            <p class="mc-note">
+              Only your machine can read this. If you publish <strong>{prettyMemoryName(activeFact.shard)}</strong>, buyers only see its topic, record count ({factLinks.repoRecordCount}), seal proof, and price until paid.
+            </p>
 
-          {#if factLinks.listing}
-            <button
-              type="button"
-              class="conn-link"
-              onclick={() => onNavigate({ kind: 'market', sub: 'listing', id: factLinks.listing!.shard })}
-            >
-              <span class="cdot" class:ok={factLinks.listing.active}></span>
-              <span class="cl-main">
-                Offered on Market · <span class="num">{fmtSats(factLinks.listing.priceSats ?? 0)} sats</span>
-              </span>
-              <span class="cl-arr">→</span>
-            </button>
-          {/if}
+            {#if publishOpen}
+              <form
+                class="pub-form"
+                onsubmit={(e) => {
+                  e.preventDefault()
+                  void publishFactToMarket(activeFact)
+                }}
+              >
+                <input type="text" class="in-sm" bind:value={publishTopic} placeholder="Topic (e.g. ops)" />
+                <input type="number" min="1" class="in-num" bind:value={publishPrice} aria-label="Price in sats" />
+                <span class="mut sm">sats</span>
+                <button type="submit" class="btn-pri sm" disabled={publishBusy}>{publishBusy ? '…' : 'Publish'}</button>
+              </form>
+            {:else}
+              <button type="button" class="btn-ghost sm" onclick={() => (publishOpen = true)}>
+                Preview &amp; offer on Market
+              </button>
+            {/if}
+          </div>
+        {/if}
 
-          {#each factLinks.deals.slice(0, 3) as d (d.op)}
-            <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'market', sub: 'deal', id: d.op })}>
-              <span class="cdot ok"></span>
-              <span class="cl-main">{d.role === 'seller' ? 'Sold' : 'Acquired'} · {d.priceSats ? `${fmtSats(d.priceSats)} sats` : d.cause}</span>
-              <span class="cl-arr">→</span>
-            </button>
-          {/each}
+        {#if factLinks.matches.length > 0}
+          {@const m = factLinks.matches[0]}
+          <div class="match-box">
+            <div class="mb-top">
+              <strong class="ok">Buyer asking for this</strong>
+              <span class="ok num sm">+{fmtSats(m.rewardSats || 50)} sats</span>
+            </div>
+            <p class="mb-q">{m.question}</p>
+            <div class="cg-lbl">Scrubbed preview buyer receives</div>
+            <textarea class="ta" rows="3" bind:value={claimDraft} onblur={() => void recheckPrivacy()}></textarea>
+            <div class="act-row">
+              <button type="button" class="btn-pri sm" disabled={claimBusy || claimVerdict === 'blocked'} onclick={() => void fulfillMatch(m)}>
+                {claimBusy ? 'Sharing…' : 'Share scrubbed answer'}
+              </button>
+              <span class="mut sm">{claimRedactions > 0 ? `${claimRedactions} private items removed` : 'Clean'}</span>
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+
+    <div class="sec-block lined">
+      <div class="pane-lbl">What an auditor sees</div>
+
+      {#if factLinks.writtenBy || factLinks.recalledBy.length > 0}
+        <div class="audit-row">
+          <span class="mut">AI trace</span>
+          <span>
+            {#if factLinks.writtenBy}Saved by <strong>{factLinks.writtenBy}</strong>{/if}
+            {#if factLinks.writtenBy && factLinks.recalledBy.length > 0} · {/if}
+            {#if factLinks.recalledBy.length > 0}Used by <strong>{factLinks.recalledBy.join(', ')}</strong>{/if}
+          </span>
         </div>
       {/if}
+
+      {#if factLinks.seal}
+        <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'seal', key: factLinks.seal!.key })}>
+          <span class="cdot" class:ok={factLinks.seal.settled} class:amber={!factLinks.seal.settled}></span>
+          <span class="cl-main">
+            {factLinks.seal.settled ? 'Sealed in time' : 'Sealing now'}
+            <span class="mut"> · {factLinks.seal.count} {factLinks.seal.count === 1 ? 'item' : 'items'} in batch</span>
+          </span>
+          <span class="cl-arr">→</span>
+        </button>
+      {:else}
+        <div class="conn-plain">
+          <span class="cdot"></span>
+          <span class="cl-main mut">Waiting for 20s seal</span>
+          <button type="button" class="inline-btn" disabled={anchoring} onclick={() => void onAnchorShard(activeFact.shard)}>
+            {anchoring ? 'Sealing…' : 'Seal now'}
+          </button>
+        </div>
+      {/if}
+
+      {#if factLinks.proofs.length > 0}
+        {#each factLinks.proofs.slice(0, 3) as r (receiptKey(r))}
+          <button
+            type="button"
+            class="conn-link"
+            onclick={() => onNavigate({ kind: 'proof', key: receiptKey(r), token: r.token })}
+          >
+            <span class="cdot" class:ok={r.verdict === 'green' || r.anchored} class:amber={r.verdict !== 'red' && !r.anchored} class:bad={r.verdict === 'red'}></span>
+            <span class="cl-main">Proof card · {r.anchored ? 'Verified' : 'Signed'}</span>
+            <span class="cl-arr">→</span>
+          </button>
+        {/each}
+      {/if}
+
+      <div class="act-row">
+        <button type="button" class="btn-pri sm" disabled={proving} onclick={() => void onProveFact(activeFact)}>
+          {proving ? 'Creating proof…' : 'Create proof file'}
+        </button>
+      </div>
     </div>
 
-    <!-- Quiet Progressive Disclosure Footer -->
     <div class="foot-links">
       <button type="button" class="foot-btn" onclick={() => void toggleFiles(activeFact.shard)}>
         {showFiles ? 'Hide files ▾' : 'Files & history ▸'}
@@ -611,7 +631,7 @@
     {#if showFiles}
       <div class="sub-box">
         {#if repoLoading}
-          <p class="mut sm">Loading notebook…</p>
+          <p class="mut sm">Loading…</p>
         {:else if activeFileEntry}
           <div class="sb-top">
             <button type="button" class="foot-btn" onclick={() => { activeFilePath = null; editingFile = false }}>← All files</button>
@@ -620,7 +640,7 @@
             {/if}
           </div>
           {#if editingFile}
-            <textarea rows="8" class="ta mono" bind:value={fileDraft}></textarea>
+            <textarea rows="7" class="ta mono" bind:value={fileDraft}></textarea>
             <div class="act-row">
               <button type="button" class="btn-pri sm" disabled={fileBusy} onclick={() => void saveFileEdit(activeFact.shard)}>
                 {fileBusy ? 'Saving…' : 'Save'}
@@ -635,7 +655,7 @@
             <span class="mut sm">{repoEntries.length} files · {repoCommits.length} revisions</span>
             <button type="button" class="foot-btn accent" onclick={() => void exportCapsule(activeFact.shard)}>Export .nkt</button>
           </div>
-          {#each repoEntries.slice(0, 12) as e (e.path)}
+          {#each repoEntries.slice(0, 10) as e (e.path)}
             <button type="button" class="conn-link" onclick={() => (activeFilePath = e.path)}>
               <span class="cl-main mono sm">{e.path}</span>
               <span class="mut sm num">{fmtBytes(e.size)}</span>
@@ -659,46 +679,41 @@
       </div>
     {/if}
   {:else if activeSeal}
-    <div class="core">
-      <div class="meta-top">
-        <span class:ok={activeSeal.settled} class:amber={!activeSeal.settled}>
-          {activeSeal.settled ? 'Sealed in time' : 'Sealing on network'}
-        </span>
-        {#if activeSeal.createdAt}<span>· {agoUnix(activeSeal.createdAt)} ago</span>{/if}
-      </div>
+    <div class="sec-block">
+      <div class="pane-lbl">Public time-stamp lock</div>
       <h2>{prettyMemoryName(activeSeal.repo)}</h2>
-      <p class="mut">
-        {activeSeal.count} {activeSeal.count === 1 ? 'memory locked' : 'memories locked'} together in one tamper-evident batch.
+      <p class="mut sm">
+        {activeSeal.settled ? 'Confirmed in time' : 'Sealing on network'} · {activeSeal.count} {activeSeal.count === 1 ? 'item' : 'items'}
+        {#if activeSeal.createdAt} · {agoUnix(activeSeal.createdAt)} ago{/if}
       </p>
+      <p class="mc-note">Only the cryptographic fingerprint is public. Plaintext never leaves your machine.</p>
     </div>
 
-    <div class="connections">
-      {#if activeSeal.facts.length > 0}
-        <div class="conn-group">
-          <div class="cg-lbl">Memories in this seal ({activeSeal.facts.length})</div>
+    {#if activeSeal.facts.length > 0 || sealProofs.length > 0}
+      <div class="sec-block lined">
+        {#if activeSeal.facts.length > 0}
+          <div class="pane-lbl">Locked memories ({activeSeal.facts.length})</div>
           {#each activeSeal.facts as f (`${f.shard}#${f.seq}`)}
             <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'fact', shard: f.shard, seq: f.seq })}>
               <span class="cdot ok"></span>
-              <span class="cl-main">{firstLine(describeFact(f).title, 80)}</span>
+              <span class="cl-main">{firstLine(describeFact(f).title, 76)}</span>
               <span class="cl-arr">→</span>
             </button>
           {/each}
-        </div>
-      {/if}
+        {/if}
 
-      {#if sealProofs.length > 0}
-        <div class="conn-group">
-          <div class="cg-lbl">Proofs backed by this seal ({sealProofs.length})</div>
-          {#each sealProofs.slice(0, 6) as r (receiptKey(r))}
+        {#if sealProofs.length > 0}
+          <div class="pane-lbl" style="margin-top:0.4rem;">Backed proofs ({sealProofs.length})</div>
+          {#each sealProofs.slice(0, 5) as r (receiptKey(r))}
             <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'proof', key: receiptKey(r), token: r.token })}>
               <span class="cdot ok"></span>
-              <span class="cl-main">{firstLine(r.answer || 'Verified proof', 72)}</span>
+              <span class="cl-main">{firstLine(r.answer || 'Verified proof', 68)}</span>
               <span class="cl-arr">→</span>
             </button>
           {/each}
-        </div>
-      {/if}
-    </div>
+        {/if}
+      </div>
+    {/if}
 
     <div class="foot-links">
       <button type="button" class="foot-btn" onclick={() => (showTech = !showTech)}>
@@ -720,9 +735,10 @@
     {/if}
   {:else if node?.kind === 'proof'}
     {@const resolvedVerify = externalVerify && (node.key === '__external__' || externalVerify.token === node.token) ? externalVerify : verifyPayload ? { data: verifyPayload, token: node.token || activeReceipt?.token || '', url: activeReceipt?.url || '' } : null}
-    <div class="core">
+    <div class="sec-block">
+      <div class="pane-lbl">What an outside verifier sees</div>
       {#if verifyLoading}
-        <p class="mut">Checking proof…</p>
+        <p class="mut sm">Checking proof…</p>
       {:else if resolvedVerify}
         <ReceiptXRay
           data={resolvedVerify.data}
@@ -734,166 +750,139 @@
           {onToast}
         />
       {:else if activeReceipt}
-        <h2>Verified proof</h2>
         <p class="prose">{activeReceipt.answer || 'Citation proof'}</p>
       {/if}
     </div>
 
-    {#if proofFacts.length > 0 || proofSeals.length > 0}
-      <div class="connections">
-        {#if proofFacts.length > 0}
-          <div class="conn-group">
-            <div class="cg-lbl">Source memories</div>
-            {#each proofFacts.slice(0, 5) as f (`${f.shard}#${f.seq}`)}
-              <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'fact', shard: f.shard, seq: f.seq })}>
-                <span class="cdot" class:ok={f.settled}></span>
-                <span class="cl-main">{firstLine(describeFact(f).title, 76)}</span>
-                <span class="cl-arr">→</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
-
-        {#if proofSeals.length > 0}
-          <div class="conn-group">
-            <div class="cg-lbl">Backing time-stamps</div>
-            {#each proofSeals.slice(0, 4) as b (b.key)}
-              <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'seal', key: b.key })}>
-                <span class="cdot" class:ok={b.settled} class:amber={!b.settled}></span>
-                <span class="cl-main">{prettyMemoryName(b.repo)} · {b.settled ? 'Sealed' : 'Sealing'}</span>
-                <span class="cl-arr">→</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
+    {#if proofSeals.length > 0}
+      <div class="sec-block lined">
+        <div class="pane-lbl">Backing time-stamp</div>
+        {#each proofSeals.slice(0, 2) as b (b.key)}
+          <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'seal', key: b.key })}>
+            <span class="cdot" class:ok={b.settled} class:amber={!b.settled}></span>
+            <span class="cl-main">{prettyMemoryName(b.repo)} · {b.settled ? 'Sealed' : 'Sealing'}</span>
+            <span class="cl-arr">→</span>
+          </button>
+        {/each}
       </div>
     {/if}
   {:else if activeClaim}
-    <div class="core">
-      <div class="meta-top"><span class="ok">Matching buyer request · +{fmtSats(activeClaim.rewardSats || 50)} sats</span></div>
-      <h2>{activeClaim.question}</h2>
-      <div class="cg-lbl">Preview shared with buyer (private info auto-scrubbed)</div>
+    <div class="sec-block">
+      <div class="pane-lbl">What the buyer receives</div>
+      <div class="mb-top">
+        <strong class="ok">Matching request</strong>
+        <span class="ok num sm">+{fmtSats(activeClaim.rewardSats || 50)} sats</span>
+      </div>
       <textarea class="ta" rows="4" bind:value={claimDraft} onblur={() => void recheckPrivacy()}></textarea>
       <div class="act-row">
-        <button type="button" class="btn-pri" disabled={claimBusy || claimVerdict === 'blocked'} onclick={() => void fulfillMatch(activeClaim)}>
+        <button type="button" class="btn-pri sm" disabled={claimBusy || claimVerdict === 'blocked'} onclick={() => void fulfillMatch(activeClaim)}>
           {claimBusy ? 'Sharing…' : `Scrub & share (+${fmtSats(activeClaim.rewardSats || 50)} sats)`}
         </button>
-        <button type="button" class="btn-ghost" disabled={claimBusy} onclick={() => void recheckPrivacy()}>Re-check</button>
+        <button type="button" class="btn-ghost sm" disabled={claimBusy} onclick={() => void recheckPrivacy()}>Re-check</button>
       </div>
     </div>
-    <div class="connections">
-      <div class="conn-group">
-        <div class="cg-lbl">Matched local memory</div>
-        <button type="button" class="conn-link" onclick={() => jumpToShardFact(activeClaim.matchShard, activeClaim.matchSeq)}>
-          <span class="cdot ok"></span>
-          <span class="cl-main">{prettyMemoryName(activeClaim.matchShard)}</span>
-          <span class="cl-arr">→</span>
-        </button>
-      </div>
+    <div class="sec-block lined">
+      <div class="pane-lbl">Source memory</div>
+      <button type="button" class="conn-link" onclick={() => jumpToShardFact(activeClaim.matchShard, activeClaim.matchSeq)}>
+        <span class="cdot ok"></span>
+        <span class="cl-main">{prettyMemoryName(activeClaim.matchShard)}</span>
+        <span class="cl-arr">→</span>
+      </button>
     </div>
   {:else if activeWant}
-    <div class="core">
-      <div class="meta-top"><span class="amber">Open buyer request · up to {fmtSats(activeWant.maxSats)} sats</span></div>
-      <h2>{activeWant.query}</h2>
-      <textarea class="ta" rows="4" bind:value={replyText} placeholder="Write verified knowledge to answer this request…"></textarea>
-      <div class="inline-form">
+    <div class="sec-block">
+      <div class="pane-lbl">Answer this buyer request</div>
+      <p class="mut sm">Up to <strong class="amber num">{fmtSats(activeWant.maxSats)} sats</strong> · #{activeWant.domain}</p>
+      <textarea class="ta" rows="4" bind:value={replyText} placeholder="Write verified knowledge to sell to this buyer…"></textarea>
+      <div class="pub-form">
         <input type="number" min="1" class="in-num" bind:value={replyPrice} aria-label="Price in sats" />
         <span class="mut sm">sats</span>
-        <button type="button" class="btn-pri" disabled={replyBusy || !replyText.trim()} onclick={() => void offerForWant()}>
+        <button type="button" class="btn-pri sm" disabled={replyBusy || !replyText.trim()} onclick={() => void offerForWant()}>
           {replyBusy ? 'Offering…' : 'Scrub & offer'}
         </button>
       </div>
     </div>
   {:else if activeListing}
-    <div class="core">
-      <div class="meta-top">
-        <span class:ok={activeListing.active}>{activeListing.active ? 'Live on Market' : 'Paused'}</span>
-        <span>· {fmtSats(activeListing.priceSats ?? 0)} sats</span>
-      </div>
-      <h2>{prettyMemoryName(activeListing.shard)}</h2>
+    <div class="sec-block">
+      <div class="pane-lbl">Your private source behind this card</div>
+      {#if listingLocalFacts.length > 0}
+        {#each listingLocalFacts as lf (`${lf.shard}#${lf.seq}`)}
+          <button type="button" class="conn-link" onclick={() => onNavigate({ kind: 'fact', shard: lf.shard, seq: lf.seq })}>
+            <span class="cdot" class:ok={lf.settled}></span>
+            <span class="cl-main">{firstLine(describeFact(lf).title, 82)}</span>
+            <span class="cl-arr">→</span>
+          </button>
+        {/each}
+      {:else}
+        <p class="mut sm">{activeListing.records} private {activeListing.records === 1 ? 'record' : 'records'} backing this listing.</p>
+      {/if}
       <div class="act-row">
-        <button type="button" class="btn-ghost" onclick={() => void toggleListing(activeListing.shard, !activeListing.active)}>
-          {activeListing.active ? 'Pause' : 'Resume'}
+        <button type="button" class="btn-ghost sm" onclick={() => void toggleListing(activeListing.shard, !activeListing.active)}>
+          {activeListing.active ? 'Pause listing' : 'Resume listing'}
         </button>
-        <button type="button" class="danger-link" onclick={() => void removeListing(activeListing.shard)}>Remove listing</button>
-      </div>
-    </div>
-    <div class="connections">
-      <div class="conn-group">
-        <div class="cg-lbl">Local memory</div>
-        <button type="button" class="conn-link" onclick={() => jumpToShardFact(activeListing.shard)}>
-          <span class="cdot ok"></span>
-          <span class="cl-main">Open {prettyMemoryName(activeListing.shard)}</span>
-          <span class="cl-arr">→</span>
-        </button>
+        <button type="button" class="danger-link" onclick={() => void removeListing(activeListing.shard)}>Unlist</button>
       </div>
     </div>
   {:else if activeBounty}
     {@const paused = activeBounty.status.toLowerCase() === 'paused'}
-    <div class="core">
-      <div class="meta-top">
-        <span class:ok={!paused}>{paused ? 'Paused' : 'Listening for matches'}</span>
-        <span>· max {fmtSats(activeBounty.maxSats)} sats</span>
-      </div>
-      <h2>{activeBounty.query || (activeBounty.domains ?? []).join(', ')}</h2>
+    <div class="sec-block">
+      <div class="pane-lbl">Active standing request</div>
+      <p class="mut sm">{paused ? 'Paused' : 'Waiting for matching sellers'} · max {fmtSats(activeBounty.maxSats)} sats</p>
       <div class="act-row">
-        <button type="button" class="btn-ghost" onclick={() => void toggleBounty(activeBounty.orderId, !paused)}>
+        <button type="button" class="btn-ghost sm" onclick={() => void toggleBounty(activeBounty.orderId, !paused)}>
           {paused ? 'Resume' : 'Pause'}
         </button>
         <button type="button" class="danger-link" onclick={() => void cancelBounty(activeBounty.orderId)}>Cancel</button>
       </div>
     </div>
   {:else if activeDeal}
-    <div class="core">
-      <div class="meta-top">
-        <span class:ok={activeDeal.role === 'seller'}>{activeDeal.role === 'seller' ? 'Sold' : 'Acquired'}</span>
-        {#if activeDeal.priceSats}<span>· {fmtSats(activeDeal.priceSats)} sats</span>{/if}
-        {#if activeDeal.at}<span>· {agoMs(activeDeal.at)} ago</span>{/if}
-      </div>
+    <div class="sec-block">
+      <div class="pane-lbl">Trade record</div>
+      <p class="mut sm">
+        <strong class:ok={activeDeal.role === 'seller'}>{activeDeal.role === 'seller' ? 'Sold' : 'Acquired'}</strong>
+        {#if activeDeal.priceSats} · {fmtSats(activeDeal.priceSats)} sats{/if}
+        {#if activeDeal.at} · {agoMs(activeDeal.at)} ago{/if}
+      </p>
       {#if activeDeal.deliveredText}
         <p class="prose">{activeDeal.deliveredText}</p>
-      {:else}
-        <h2>{activeDeal.shard ? prettyMemoryName(activeDeal.shard) : 'Completed trade'}</h2>
+      {/if}
+      {#if activeDeal.shard}
+        <button type="button" class="conn-link" onclick={() => jumpToShardFact(activeDeal.shard!)}>
+          <span class="cdot ok"></span>
+          <span class="cl-main">Open local memory: {prettyMemoryName(activeDeal.shard)}</span>
+          <span class="cl-arr">→</span>
+        </button>
       {/if}
     </div>
-    {#if activeDeal.shard}
-      <div class="connections">
-        <div class="conn-group">
-          <div class="cg-lbl">Connected memory</div>
-          <button type="button" class="conn-link" onclick={() => jumpToShardFact(activeDeal.shard!)}>
-            <span class="cdot ok"></span>
-            <span class="cl-main">{prettyMemoryName(activeDeal.shard)}</span>
-            <span class="cl-arr">→</span>
-          </button>
-        </div>
-      </div>
-    {/if}
   {:else if activePeer}
     {@const trust = trustLabelForPeer(s, activePeer.pub)}
-    <div class="core">
-      <div class="meta-top"><span class={trust.tone}>{trust.label}</span></div>
+    <div class="sec-block">
+      <div class="pane-lbl">Peer profile</div>
       <h2>{peerDisplayName(activePeer)}</h2>
+      <p class="sm {trust.tone}">{trust.label}</p>
       {#if activePeer.sellDomains?.length}
-        <p class="mut">Shares knowledge on {activePeer.sellDomains.map((d) => `#${d}`).join(', ')}</p>
+        <div class="mc-tags">
+          {#each activePeer.sellDomains as dom}<span>#{dom}</span>{/each}
+        </div>
       {/if}
     </div>
   {:else}
-    <div class="empty-thread">
-      <p>Select any memory, seal, proof, or trade to explore how everything connects.</p>
+    <div class="empty-pane">
+      Select any item on the left to see how it appears to the Market and verifiers.
     </div>
   {/if}
 </aside>
 
 <style>
-  .thread-pane {
+  .ext-pane {
     position: sticky;
     top: 72px;
     max-height: calc(100vh - 88px);
     overflow-y: auto;
-    padding: 0.25rem 0.25rem 2rem 1.5rem;
+    padding: 0.2rem 0.25rem 2rem 1.4rem;
     display: flex;
     flex-direction: column;
-    gap: 1.25rem;
+    gap: 1.15rem;
   }
 
   .back-btn {
@@ -906,71 +895,132 @@
     font-weight: 600;
     cursor: pointer;
   }
-  .back-btn:hover {
-    text-decoration: underline;
-  }
 
-  .core {
+  .sec-block {
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.65rem;
   }
-  .meta-top,
-  .meta {
-    margin: 0;
-    display: flex;
-    align-items: center;
-    gap: 0.4rem;
-    flex-wrap: wrap;
+  .sec-block.lined {
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+  }
+  .pane-lbl {
     font-size: var(--text-sm);
-    color: var(--mut);
+    color: var(--mut2);
+    font-weight: 500;
   }
   h2 {
     margin: 0;
     font-size: var(--text-heading);
     font-weight: 600;
     letter-spacing: -0.02em;
-    line-height: 1.35;
   }
   .prose {
     margin: 0;
-    font-size: 15px;
-    line-height: 1.65;
+    font-size: var(--text-body);
+    line-height: 1.6;
     color: var(--ink);
-    white-space: pre-wrap;
-    word-break: break-word;
-  }
-  .prose.locked {
-    color: var(--ink2);
-    font-style: italic;
   }
 
-  .act-row {
+  /* Market Card Preview ("What the Market sees") */
+  .mkt-card {
+    padding: 0.95rem 1rem;
+    border-radius: var(--radius-lg);
+    background: var(--surf);
+    border: 1px solid var(--line2);
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .mkt-card.live {
+    border-color: var(--ok-line);
+    background: linear-gradient(160deg, rgb(74 222 128 / 6%), var(--surf) 55%);
+  }
+  .mkt-card.private {
+    border-style: dashed;
+    background: var(--bg-deep);
+  }
+  .mc-head {
     display: flex;
     align-items: center;
-    gap: 0.65rem;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+  .mc-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+  .mc-title-wrap strong {
+    font-size: 15px;
+    color: var(--ink);
+  }
+  .mc-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--mut2);
+    flex-shrink: 0;
+  }
+  .mc-dot.ok {
+    background: var(--ok);
+  }
+  .mc-price {
+    font-size: var(--text-body);
+    font-weight: 700;
+    color: var(--amber);
+    white-space: nowrap;
+  }
+  .mc-meta {
+    display: flex;
     flex-wrap: wrap;
-    margin-top: 0.15rem;
+    gap: 0.35rem 0.75rem;
+    font-size: var(--text-sm);
+    color: var(--ink2);
   }
-
-  .connections {
+  .mc-tags {
     display: flex;
-    flex-direction: column;
-    gap: 1rem;
-    padding-top: 1rem;
-    border-top: 1px solid var(--line);
-  }
-  .conn-group {
-    display: flex;
-    flex-direction: column;
+    flex-wrap: wrap;
     gap: 0.35rem;
   }
-  .cg-lbl {
+  .mc-tags span {
     font-size: var(--text-sm);
-    color: var(--mut2);
-    font-weight: 500;
+    color: var(--mut);
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.1rem 0.45rem;
   }
-  .cg-txt {
+  .mc-shield {
+    font-size: var(--text-sm);
+    color: var(--ok);
+    opacity: 0.9;
+  }
+  .mc-note {
+    margin: 0;
+    font-size: var(--text-sm);
+    color: var(--mut);
+    line-height: 1.5;
+  }
+  .mc-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--line);
+  }
+  .mc-acts {
+    display: flex;
+    gap: 0.75rem;
+  }
+
+  .audit-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.75rem;
     font-size: var(--text-sm);
     color: var(--ink2);
   }
@@ -980,8 +1030,8 @@
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 0.6rem;
-    padding: 0.5rem 0.65rem;
+    gap: 0.55rem;
+    padding: 0.48rem 0.65rem;
     border-radius: 8px;
     border: 0;
     background: var(--surf);
@@ -997,8 +1047,8 @@
     background: var(--surf2);
   }
   .cdot {
-    width: 7px;
-    height: 7px;
+    width: 6.5px;
+    height: 6.5px;
     border-radius: 50%;
     background: var(--mut2);
     flex-shrink: 0;
@@ -1012,9 +1062,6 @@
   .cdot.bad {
     background: var(--bad);
   }
-  .cdot.mut-dot {
-    background: var(--mut2);
-  }
   .cl-main {
     flex: 1;
     min-width: 0;
@@ -1024,20 +1071,19 @@
   }
   .cl-arr {
     color: var(--mut2);
-    flex-shrink: 0;
   }
   .conn-link:hover .cl-arr {
     color: var(--amber);
   }
 
   .match-box {
-    padding: 0.75rem;
+    padding: 0.8rem;
     border-radius: var(--radius);
     background: var(--ok-soft);
     border: 1px solid var(--ok-line);
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
+    gap: 0.5rem;
   }
   .mb-top {
     display: flex;
@@ -1050,8 +1096,12 @@
     font-size: var(--text-sm);
     color: var(--ink);
   }
+  .cg-lbl {
+    font-size: var(--text-sm);
+    color: var(--mut);
+  }
 
-  .inline-form {
+  .pub-form {
     display: flex;
     align-items: center;
     gap: 0.45rem;
@@ -1060,19 +1110,19 @@
   .in-sm,
   .in-num,
   .ta {
-    background: var(--bg-deep);
+    background: var(--bg);
     border: 1px solid var(--line2);
-    border-radius: 8px;
+    border-radius: 7px;
     color: var(--ink);
-    padding: 0.45rem 0.65rem;
+    padding: 0.4rem 0.6rem;
     font-size: var(--text-sm);
   }
   .in-sm {
     flex: 1;
-    min-width: 110px;
+    min-width: 100px;
   }
   .in-num {
-    width: 78px;
+    width: 72px;
     text-align: right;
   }
   .ta {
@@ -1080,18 +1130,18 @@
     resize: vertical;
     line-height: 1.5;
   }
-  .in-sm:focus,
-  .in-num:focus,
-  .ta:focus {
-    outline: none;
-    border-color: var(--amber);
-  }
 
+  .act-row {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+  }
   .foot-links {
     display: flex;
     align-items: center;
     gap: 1.1rem;
-    padding-top: 0.75rem;
+    padding-top: 0.65rem;
     border-top: 1px solid var(--line);
   }
   .foot-btn,
@@ -1123,8 +1173,8 @@
   .sub-box {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
-    padding: 0.75rem;
+    gap: 0.5rem;
+    padding: 0.7rem;
     background: var(--bg-deep);
     border: 1px solid var(--line);
     border-radius: var(--radius);
@@ -1133,11 +1183,10 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 0.5rem;
   }
   .file-pre {
     margin: 0;
-    max-height: 260px;
+    max-height: 240px;
     overflow: auto;
     font-size: var(--text-sm);
     color: var(--ink2);
@@ -1147,8 +1196,8 @@
   .tech-kv {
     margin: 0;
     display: grid;
-    grid-template-columns: 92px minmax(0, 1fr);
-    gap: 0.25rem 0.6rem;
+    grid-template-columns: 88px minmax(0, 1fr);
+    gap: 0.24rem 0.6rem;
     font-size: var(--text-sm);
   }
   .tech-kv dt {
@@ -1159,38 +1208,37 @@
     color: var(--ink2);
     word-break: break-all;
   }
-
-  .empty-thread {
-    padding: 3rem 1rem;
+  .empty-pane {
+    padding: 2.5rem 0.5rem;
     color: var(--mut);
-    font-size: var(--text-body);
+    font-size: var(--text-sm);
   }
 
   .btn-pri {
     background: var(--amber);
     color: #141110;
     border: 0;
-    border-radius: 8px;
-    padding: 0.45rem 0.9rem;
+    border-radius: 7px;
+    padding: 0.42rem 0.85rem;
     font-size: var(--text-sm);
     font-weight: 600;
     cursor: pointer;
   }
   .btn-pri.sm {
-    padding: 0.36rem 0.75rem;
+    padding: 0.35rem 0.75rem;
   }
   .btn-pri:disabled {
     opacity: 0.45;
-    cursor: default;
   }
   .btn-ghost {
     background: transparent;
     color: var(--ink2);
     border: 1px solid var(--line2);
-    border-radius: 8px;
-    padding: 0.42rem 0.82rem;
+    border-radius: 7px;
+    padding: 0.38rem 0.78rem;
     font-size: var(--text-sm);
     cursor: pointer;
+    width: fit-content;
   }
   .btn-ghost.sm {
     padding: 0.34rem 0.7rem;
@@ -1217,7 +1265,7 @@
   }
 
   @media (max-width: 900px) {
-    .thread-pane {
+    .ext-pane {
       position: static;
       max-height: none;
       padding: 1.25rem 0 0;

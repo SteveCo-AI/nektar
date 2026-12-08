@@ -286,6 +286,8 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/remember", a.withAuth(a.withPaywall("remember", http.HandlerFunc(a.handleRemember))))
 	mux.Handle("POST /v1/recall", a.withAuth(a.withPaywall("recall", http.HandlerFunc(a.handleRecall))))
 	mux.Handle("POST /v1/answer", a.withAuth(a.withPaywall("groundedAnswer", http.HandlerFunc(a.handleAnswer))))
+	mux.Handle("POST /v1/playground/ask", a.withAuth(http.HandlerFunc(a.handlePlaygroundAsk)))
+	mux.Handle("POST /v1/anchor/policy", a.withOperatorAuth(http.HandlerFunc(a.handleAnchorPolicy)))
 	mux.Handle("GET /v1/lineage/{shard}/{seq}", a.withAuth(http.HandlerFunc(a.handleLineage)))
 	mux.Handle("GET /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
 	mux.Handle("POST /v1/verify", a.withBRC104Optional(http.HandlerFunc(a.handleVerifyReceipt)))
@@ -297,6 +299,7 @@ func (a *App) registerMemoryRESTRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("HEAD /v1/widgets/provenance.js", a.handleProvenanceEmbedJS)
 	mux.HandleFunc("OPTIONS /v1/widgets/provenance.js", a.handleProvenanceEmbedJS)
 	mux.HandleFunc("GET /v1/zkproof/{commit}", a.handleGetZKProof)
+	mux.Handle("POST /v1/zk/policy", a.withOperatorAuth(http.HandlerFunc(a.handleZKPolicy)))
 }
 
 func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
@@ -309,12 +312,14 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/market/feeds/{shard}/ticket", a.handleMarketFeedTicket)
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)
 	mux.HandleFunc("GET /v1/market/ticker", a.handleMarketTicker)
+	mux.Handle("POST /v1/market/acquire", a.withOperatorAuth(http.HandlerFunc(a.handleMarketAcquire)))
 	mux.Handle("POST /v1/market/claim-preview", a.withOperatorAuth(http.HandlerFunc(a.handleClaimPreview)))
 	mux.Handle("POST /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleJoinHost)))
 	mux.Handle("DELETE /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleLeaveHost)))
 	mux.HandleFunc("POST /v1/faucet", a.handlePublicFaucet)
 	mux.Handle("POST /v1/postage/sponsor", a.withBRC104Optional(http.HandlerFunc(a.handlePostageSponsor)))
 	mux.Handle("GET /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handleListPolicies)))
+	mux.Handle("GET /v1/policies/active", a.withAuth(http.HandlerFunc(a.handleActivePolicy)))
 	mux.Handle("POST /v1/policies", a.withOperatorAuth(http.HandlerFunc(a.handlePolicyPreset)))
 	mux.Handle("DELETE /v1/policies/{id}", a.withOperatorAuth(http.HandlerFunc(a.handleRevokePolicy)))
 	mux.Handle("POST /v1/auth/pair-code", a.withOperatorAuth(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -434,18 +439,61 @@ func (a *App) handleDeleteSellListing(w http.ResponseWriter, r *http.Request) {
 func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {
 	shard := strings.TrimSpace(r.PathValue("shard"))
 	var in struct {
-		Active bool `json:"active"`
+		Active         *bool    `json:"active,omitempty"`
+		PriceSats      *uint64  `json:"priceSats,omitempty"`
+		UsageRights    *string  `json:"usageRights,omitempty"`
+		FreshnessClass *string  `json:"freshnessClass,omitempty"`
+		Domains        []string `json:"domains,omitempty"`
+		Description    *string  `json:"description,omitempty"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := a.mem.DB().SetSellListingActive(shard, in.Active); err != nil { //nolint:contextcheck // store.DB.SetSellListingActive has no context parameter
+	hasRichFields := in.PriceSats != nil || in.UsageRights != nil || in.FreshnessClass != nil || len(in.Domains) > 0 || in.Description != nil
+	if !hasRichFields {
+		active := in.Active != nil && *in.Active
+		if err := a.mem.DB().SetSellListingActive(shard, active); err != nil { //nolint:contextcheck // store.DB.SetSellListingActive has no context parameter
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		a.BroadcastDashboardEvent("listing_updated")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": active})
+		return
+	}
+	cur, err := a.mem.DB().GetSellListing(shard) //nolint:contextcheck // store.DB.GetSellListing has no context parameter
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if cur == nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "listing not found"})
+		return
+	}
+	if in.Active != nil {
+		cur.Active = *in.Active
+	}
+	if in.PriceSats != nil && *in.PriceSats > 0 {
+		cur.PriceSats = *in.PriceSats
+	}
+	if in.UsageRights != nil && strings.TrimSpace(*in.UsageRights) != "" {
+		cur.UsageRights = strings.TrimSpace(*in.UsageRights)
+	}
+	if in.FreshnessClass != nil && strings.TrimSpace(*in.FreshnessClass) != "" {
+		cur.FreshnessClass = strings.TrimSpace(*in.FreshnessClass)
+	}
+	if len(in.Domains) > 0 {
+		cur.Domains = normalizeCapsuleDomains(in.Domains, "")
+	}
+	if in.Description != nil {
+		cur.Description = strings.TrimSpace(*in.Description)
+	}
+	if err := a.mem.DB().SaveSellListing(*cur); err != nil { //nolint:contextcheck // store.DB.SaveSellListing has no context parameter
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	a.BroadcastDashboardEvent("listing_updated")
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": in.Active})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": cur.Active, "listing": cur})
 }
 
 func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {

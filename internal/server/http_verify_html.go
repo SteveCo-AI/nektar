@@ -17,7 +17,9 @@ import (
 )
 
 const verifyInspectorCSS = `
-:root{color-scheme:dark;--bg:#161312;--surface:#221e1d;--card:#221e1d;--card2:#2b2624;--border:rgba(246,241,231,.09);--border2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--mut2:#7e756b;--amber:#f7991b;--green:#4ade80;--red:#f87171;--cyan:#60a5fa}
+:root{color-scheme:dark;--bg:#161312;--surface:#221e1d;--card:#221e1d;--card2:#2b2624;--border:rgba(246,241,231,.09);--border2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--mut2:#7e756b;--amber:#f7991b;--on-amber:#161312;--green:#4ade80;--red:#f87171;--cyan:#60a5fa;--err-ink:#fecaca;--warn-ink:#fde68a;--diff-del-ink:#fecaca;--diff-add-ink:#a7f3d0}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){color-scheme:light;--bg:#faf8f5;--surface:#ffffff;--card:#ffffff;--card2:#f2ede6;--border:rgba(32,24,18,.1);--border2:rgba(32,24,18,.18);--ink:#1c1714;--ink2:#443b34;--mut:#6c6258;--mut2:#8a7f74;--amber:#b45309;--on-amber:#ffffff;--green:#15803d;--red:#dc2626;--cyan:#0369a1;--err-ink:#991b1b;--warn-ink:#92400e;--diff-del-ink:#991b1b;--diff-add-ink:#166534}}
+:root[data-theme=light]{color-scheme:light;--bg:#faf8f5;--surface:#ffffff;--card:#ffffff;--card2:#f2ede6;--border:rgba(32,24,18,.1);--border2:rgba(32,24,18,.18);--ink:#1c1714;--ink2:#443b34;--mut:#6c6258;--mut2:#8a7f74;--amber:#b45309;--on-amber:#ffffff;--green:#15803d;--red:#dc2626;--cyan:#0369a1;--err-ink:#991b1b;--warn-ink:#92400e;--diff-del-ink:#991b1b;--diff-add-ink:#166534}
 *{box-sizing:border-box}
 body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.65;-webkit-font-smoothing:antialiased}
 a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
@@ -34,8 +36,8 @@ a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
 .pill.zk{color:var(--cyan);border-color:rgba(96,165,250,.35)}
 .author-pill{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;font-weight:500;color:var(--mut);margin-left:.5rem}
 .tag-soft{display:inline-flex;align-items:center;font-size:.75rem;font-weight:500;color:var(--amber);margin-left:.5rem}
-.err-banner{background:rgba(248,113,113,.1);border-left:2px solid var(--red);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:#fecaca}
-.warn{background:rgba(247,153,27,.08);border-left:2px solid var(--amber);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:#fde68a}
+.err-banner{background:rgba(248,113,113,.1);border-left:2px solid var(--red);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:var(--err-ink)}
+.warn{background:rgba(247,153,27,.08);border-left:2px solid var(--amber);padding:.65rem 1rem;margin-bottom:1.25rem;font-size:.86rem;color:var(--warn-ink)}
 .section{margin-bottom:1.9rem}
 .sec-hdr{display:flex;align-items:center;justify-content:space-between;gap:.75rem;margin-bottom:.8rem;font-size:.85rem;font-weight:600;color:var(--mut)}
 .xray-toggle{display:inline-flex;align-items:center;gap:.4rem;cursor:pointer;color:var(--mut);font-size:.82rem;font-weight:500;transition:color .14s}
@@ -58,13 +60,13 @@ a{color:var(--amber);text-decoration:none}a:hover{text-decoration:underline}
 .btn-link{background:none;border:none;color:var(--mut);font:inherit;font-size:.82rem;font-weight:500;cursor:pointer;padding:0;transition:color .14s}
 .btn-link:hover{color:var(--amber);text-decoration:none}
 .btn-link.accent{color:var(--amber)}
-.btn-pri{background:var(--amber);color:#161312;border:none;border-radius:7px;padding:.4rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer}
+.btn-pri{background:var(--amber);color:var(--on-amber);border:none;border-radius:7px;padding:.4rem .9rem;font-size:.82rem;font-weight:600;cursor:pointer}
 .btn-pri:hover{opacity:.92}
 .btn-sec{background:transparent;color:var(--ink2);border:1px solid var(--border2);border-radius:7px;padding:.35rem .75rem;font-size:.8rem;cursor:pointer}
 .btn-sec:hover{border-color:var(--amber);color:var(--ink)}
 mark.q{background:rgba(247,153,27,.18);color:var(--ink);padding:.05rem .24rem;border-radius:3px}
-.diff-del{background:rgba(248,113,113,.16);color:#fecaca;text-decoration:line-through;padding:.05rem .24rem;border-radius:3px}
-.diff-add{background:rgba(52,211,153,.16);color:#a7f3d0;padding:.05rem .24rem;border-radius:3px}
+.diff-del{background:rgba(248,113,113,.16);color:var(--diff-del-ink);text-decoration:line-through;padding:.05rem .24rem;border-radius:3px}
+.diff-add{background:rgba(52,211,153,.16);color:var(--diff-add-ink);padding:.05rem .24rem;border-radius:3px}
 .hist-box{margin-top:.85rem;padding:.35rem 0 .2rem 1.05rem;border-left:2px solid var(--border);font-size:.86rem}
 .svg-wrap{padding:.15rem 0 .35rem;overflow-x:auto}
 .rev-detail{padding-top:.25rem}
@@ -460,6 +462,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 <meta property="og:type" content="website"><meta property="og:site_name" content="nektar">
 <meta property="og:title" content="nektar Receipt (%s) · Verifiable AI Answer">
 <meta property="og:description" content="%s">
+<script>(function(){try{var p=localStorage.getItem('nektar.theme');var r=(p==='light'||p==='dark')?p:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=r;}catch(e){}})();</script>
 <style>%s</style></head><body>
 <div class="top">
   <div class="brand-row">%s<h1 class="title">nektar Receipt</h1></div>
@@ -523,6 +526,7 @@ func (a *App) renderBoxReceiptHTML(w http.ResponseWriter, tok string, ok bool, r
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>nektar Box Receipt · %s</title>
+<script>(function(){try{var p=localStorage.getItem('nektar.theme');var r=(p==='light'||p==='dark')?p:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=r;}catch(e){}})();</script>
 <style>%s</style></head><body>
 <div class="top">
   <div class="brand-row">%s<h1 class="title">nektar Box Receipt</h1></div>
@@ -580,6 +584,7 @@ func (a *App) renderLineageHistoryHTML(w http.ResponseWriter, rep *memory.Lineag
 	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="referrer" content="no-referrer">
 <title>Memory History · %s</title>
+<script>(function(){try{var p=localStorage.getItem('nektar.theme');var r=(p==='light'||p==='dark')?p:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=r;}catch(e){}})();</script>
 <style>%s</style></head><body>
 <div class="top">
   <div class="brand-row">%s<h1 class="title">Memory History · <span class="mono">%s</span></h1></div>
@@ -797,8 +802,11 @@ const verifyInspectorJS = `
 const fragmentVerifyPortalHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Verify Receipt · nektar</title>
 <meta name="referrer" content="no-referrer">
+<script>(function(){try{var p=localStorage.getItem('nektar.theme');var r=(p==='light'||p==='dark')?p:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=r;}catch(e){}})();</script>
 <style>
-:root{color-scheme:dark;--bg:#161312;--surf:#221e1d;--surf2:#2b2624;--line:rgba(246,241,231,.09);--line2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--amber:#f7991b;--ok:#4ade80;--bad:#f87171}
+:root{color-scheme:dark;--bg:#161312;--surf:#221e1d;--surf2:#2b2624;--line:rgba(246,241,231,.09);--line2:rgba(246,241,231,.17);--ink:#f6f1e7;--ink2:#d8cfc2;--mut:#a3998d;--amber:#f7991b;--on-amber:#161312;--ok:#4ade80;--bad:#f87171}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){color-scheme:light;--bg:#faf8f5;--surf:#ffffff;--surf2:#f2ede6;--line:rgba(32,24,18,.1);--line2:rgba(32,24,18,.18);--ink:#1c1714;--ink2:#443b34;--mut:#6c6258;--amber:#b45309;--on-amber:#ffffff;--ok:#15803d;--bad:#dc2626}}
+:root[data-theme=light]{color-scheme:light;--bg:#faf8f5;--surf:#ffffff;--surf2:#f2ede6;--line:rgba(32,24,18,.1);--line2:rgba(32,24,18,.18);--ink:#1c1714;--ink2:#443b34;--mut:#6c6258;--amber:#b45309;--on-amber:#ffffff;--ok:#15803d;--bad:#dc2626}
 *{box-sizing:border-box}
 body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;max-width:740px;margin:2.2rem auto;padding:0 1.4rem 4rem;background:var(--bg);color:var(--ink);font-size:15px;line-height:1.62;-webkit-font-smoothing:antialiased}
 .top{display:flex;align-items:center;justify-content:space-between;padding-bottom:1rem;border-bottom:1px solid var(--line);margin-bottom:1.6rem}
@@ -807,7 +815,7 @@ body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI'
 .sub{color:var(--mut);font-size:.9rem;margin:0 0 1.2rem}
 .bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
 .bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
-.bar button{background:var(--amber);color:#161312;border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.bar button{background:var(--amber);color:var(--on-amber);border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
 .bar .sec-btn{background:var(--surf2);color:var(--ink);border:1px solid var(--line2)}
 .drop-hint{font-size:.82rem;color:var(--mut);margin:.55rem .2rem 0}
 .card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}

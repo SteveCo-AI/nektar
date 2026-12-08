@@ -1,16 +1,17 @@
 <script lang="ts">
-  import type { StageLens, UtilitySheet } from '../lib/types'
+  import type { Brc100WalletState, StageLens, UtilitySheet } from '../lib/types'
+  import { fmtCompactSats } from '../lib/format'
+  import type { ResolvedTheme } from '../lib/theme'
 
   interface Props {
     lens: StageLens
     sheet: UtilitySheet
     marketEnabled: boolean
     live: boolean
-    queuedCount: number
-    countdownSec: number
-    marketAttention: boolean
     undockedCount: number
-    activeWire: string
+    brc100?: Brc100WalletState
+    theme: ResolvedTheme
+    onToggleTheme: () => void
     onSelectLens: (next: StageLens) => void
     onToggleSheet: (next: UtilitySheet) => void
     onOpenPalette: () => void
@@ -21,36 +22,33 @@
     sheet,
     marketEnabled,
     live,
-    queuedCount,
-    countdownSec,
-    marketAttention,
     undockedCount,
-    activeWire,
+    brc100,
+    theme,
+    onToggleTheme,
     onSelectLens,
     onToggleSheet,
     onOpenPalette
   }: Props = $props()
 
-  const ringCirc = 2 * Math.PI * 5.5
-  const ringOffset = $derived(
-    queuedCount > 0 ? ringCirc * (1 - Math.max(0, Math.min(20, 20 - countdownSec)) / 20) : 0
-  )
+  const walletConnected = $derived(Boolean(brc100?.connected))
+  const networkMatched = $derived(Boolean(brc100?.connected && brc100?.networkMatched))
+  const readOnlySats = $derived(brc100?.readOnlySats ?? 0)
 
-  const stages = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
+  const tabs = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
     const base: Array<{ id: StageLens; label: string }> = [
-      { id: 'remember', label: 'Remember' },
-      { id: 'anchor', label: 'Anchor' },
-      { id: 'prove', label: 'Prove' },
-      { id: 'verify', label: 'Verify' }
+      { id: 'playground', label: 'Playground' },
+      { id: 'memories', label: 'Memories' }
     ]
     if (marketEnabled) base.push({ id: 'market', label: 'Market' })
+    base.push({ id: 'verify', label: 'Verify' })
     return base
   })
 </script>
 
 <header class="hdr">
   <div class="hdr-inner">
-    <button type="button" class="brand" onclick={() => onSelectLens('remember')} aria-label="Nektar">
+    <button type="button" class="brand" onclick={() => onSelectLens('memories')} aria-label="Nektar">
       <svg viewBox="0 0 400 400" width="24" height="24" class="logo" aria-hidden="true">
         <rect width="400" height="400" fill="#221e1d" rx="88" />
         <path
@@ -64,79 +62,65 @@
       </svg>
       <span class="wordmark">nektar</span>
       {#if !live}
-        <span class="offline-dot" title="Reconnecting…"></span>
+        <span class="offline-label" title="Reconnecting…">offline</span>
       {/if}
     </button>
 
-    <nav class="pipe-nav" aria-label="Memory pipeline">
-      {#each stages as st, i (st.id)}
-        {@const active = lens === st.id}
+    <nav class="primary-nav" aria-label="Workspace">
+      {#each tabs as tab (tab.id)}
+        {@const active = lens === tab.id}
         <button
           type="button"
-          class="stage-btn"
+          class="nav-tab"
           class:active
           aria-current={active ? 'page' : undefined}
-          onclick={() => onSelectLens(st.id)}
+          onclick={() => onSelectLens(tab.id)}
         >
-          {#if st.id === 'anchor' && queuedCount > 0}
-            <svg viewBox="0 0 14 14" width="14" height="14" class="mini-ring" aria-hidden="true">
-              <circle cx="7" cy="7" r="5.5" class="mr-bg" />
-              <circle cx="7" cy="7" r="5.5" class="mr-fg" stroke-dasharray={ringCirc} stroke-dashoffset={ringOffset} />
-            </svg>
-          {/if}
-          <span>{st.label}</span>
-          {#if st.id === 'market' && marketAttention}
-            <span class="attn-dot" aria-hidden="true"></span>
-          {/if}
+          {tab.label}
         </button>
-
-        {#if i < stages.length - 1}
-          {@const wKey = `${i + 1}-${i + 2}`}
-          {@const firing = activeWire === wKey}
-          <span class="wire" class:firing aria-hidden="true">
-            <svg viewBox="0 0 22 12" width="22" height="12">
-              <line x1="2" y1="6" x2="18" y2="6" class="wl" />
-              <polyline points="14,3 18.5,6 14,9" class="wa" />
-              {#if firing}
-                <circle cy="6" r="2.4" class="wp" />
-              {/if}
-            </svg>
-          </span>
-        {/if}
       {/each}
     </nav>
 
     <div class="utils">
       <button
         type="button"
-        class="ico-btn"
-        class:on={sheet === 'apps'}
-        onclick={() => onToggleSheet(sheet === 'apps' ? 'none' : 'apps')}
-        aria-label="AI apps"
-        title="Connected AI apps"
+        class="brc-btn mono num"
+        class:on={sheet === 'wallet'}
+        class:connected={walletConnected && networkMatched}
+        class:mismatch={walletConnected && !networkMatched}
+        onclick={() => onToggleSheet(sheet === 'wallet' ? 'none' : 'wallet')}
+        aria-label={walletConnected ? 'BRC-100 Wallet connected' : 'Connect BRC-100 Wallet'}
+        title={walletConnected
+          ? `BRC-100 (${brc100?.provider ?? 'BSV Desktop'}) · Balance`
+          : 'Connect BRC-100 Wallet to sign'}
       >
-        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-          <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" />
-        </svg>
-        {#if undockedCount > 0}
-          <span class="ico-dot"></span>
+        <span class="brc-dot" aria-hidden="true"></span>
+        {#if walletConnected && networkMatched}
+          <span>BRC-100</span>
+          <span class="brc-sep">·</span>
+          <span class="brc-sats">{fmtCompactSats(readOnlySats)}s</span>
+        {:else if walletConnected}
+          <span>BRC-100 · Mismatch</span>
+        {:else}
+          <span>Connect BRC-100</span>
         {/if}
       </button>
 
       <button
         type="button"
         class="ico-btn"
-        class:on={sheet === 'wallet'}
-        onclick={() => onToggleSheet(sheet === 'wallet' ? 'none' : 'wallet')}
-        aria-label="Wallet and limits"
-        title="Wallet & safety limits"
+        class:on={sheet === 'apps'}
+        onclick={() => onToggleSheet(sheet === 'apps' ? 'none' : 'apps')}
+        aria-label="AI apps"
+        title={undockedCount > 0 ? `Connected AI apps (${undockedCount} available)` : 'Connected AI apps'}
       >
         <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-          <rect x="3" y="6" width="18" height="13" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <path d="M15.5 12.5h5.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-          <circle cx="16" cy="12.5" r="1" fill="currentColor" />
+          <path d="M12 3v4M12 17v4M4.93 6.93l2.83 2.83M16.24 14.24l2.83 2.83M3 12h4M17 12h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7" />
         </svg>
+        {#if undockedCount > 0}
+          <span class="ico-dot" aria-hidden="true"></span>
+        {/if}
       </button>
 
       <button
@@ -153,7 +137,26 @@
         </svg>
       </button>
 
-      <button type="button" class="kbd-btn" onclick={onOpenPalette} aria-label="Quick jump" title="Quick jump (Ctrl+K)">
+      <button
+        type="button"
+        class="ico-btn"
+        onclick={onToggleTheme}
+        aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+        title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+      >
+        {#if theme === 'dark'}
+          <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.7" />
+            <path d="M12 2.5v2.2M12 19.3v2.2M4.93 4.93l1.56 1.56M17.51 17.51l1.56 1.56M2.5 12h2.2M19.3 12h2.2M4.93 19.07l1.56-1.56M17.51 6.49l1.56-1.56" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+          </svg>
+        {:else}
+          <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+            <path d="M20.2 14.4A8.3 8.3 0 0 1 9.6 3.8a8.5 8.5 0 1 0 10.6 10.6Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" />
+          </svg>
+        {/if}
+      </button>
+
+      <button type="button" class="kbd-btn mono" onclick={onOpenPalette} aria-label="Quick jump" title="Quick jump (Ctrl+K)">
         ⌘K
       </button>
     </div>
@@ -165,14 +168,14 @@
     position: sticky;
     top: 0;
     z-index: 40;
-    background: rgb(20 17 16 / 92%);
+    background: var(--header-bg);
     backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--line);
   }
   .hdr-inner {
     max-width: 1180px;
     margin: 0 auto;
-    height: 54px;
+    height: 56px;
     padding: 0 1.4rem;
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto;
@@ -189,6 +192,8 @@
     padding: 0.2rem 0;
     color: var(--ink);
     cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
     transition: opacity 140ms var(--ease);
   }
   .brand:hover {
@@ -201,136 +206,118 @@
   .wordmark {
     font-size: 17px;
     font-weight: 700;
-    letter-spacing: -0.035em;
+    letter-spacing: -0.03em;
   }
-  .offline-dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--bad);
+  .offline-label {
+    font-size: 11px;
+    color: var(--bad);
+    font-weight: 600;
+    letter-spacing: 0.02em;
   }
 
-  .pipe-nav {
+  .primary-nav {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 0.15rem;
-    overflow-x: auto;
-    scrollbar-width: none;
+    gap: 0.4rem;
     min-width: 0;
   }
-  .pipe-nav::-webkit-scrollbar {
-    display: none;
-  }
 
-  .stage-btn {
+  .nav-tab {
     position: relative;
     display: inline-flex;
     align-items: center;
-    gap: 0.4rem;
-    height: 54px;
-    padding: 0 0.72rem;
+    height: 56px;
+    padding: 0 0.9rem;
     background: none;
     border: 0;
     color: var(--mut);
     font-size: var(--text-body);
     font-weight: 500;
+    letter-spacing: -0.01em;
     cursor: pointer;
     white-space: nowrap;
+    flex-shrink: 0;
     transition: color 150ms var(--ease);
   }
-  .stage-btn:hover {
+  .nav-tab:hover {
     color: var(--ink2);
   }
-  .stage-btn.active {
+  .nav-tab.active {
     color: var(--ink);
     font-weight: 600;
   }
-  .stage-btn.active::after {
+  .nav-tab.active::after {
     content: '';
     position: absolute;
-    left: 0.6rem;
-    right: 0.6rem;
+    left: 0.85rem;
+    right: 0.85rem;
     bottom: 0;
     height: 2px;
     background: var(--amber);
     border-radius: 2px 2px 0 0;
   }
 
-  .mini-ring {
-    transform: rotate(-90deg);
+  .utils {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
     flex-shrink: 0;
   }
-  .mr-bg {
-    fill: none;
-    stroke: var(--line2);
-    stroke-width: 1.6;
-  }
-  .mr-fg {
-    fill: none;
-    stroke: var(--amber);
-    stroke-width: 1.8;
-    stroke-linecap: round;
-    transition: stroke-dashoffset 450ms linear;
-  }
 
-  .attn-dot {
+  .brc-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    height: 30px;
+    padding: 0 0.65rem;
+    background: transparent;
+    border: 1px solid var(--amber-line);
+    border-radius: 7px;
+    color: var(--amber);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .brc-btn:hover,
+  .brc-btn.on {
+    background: var(--amber-soft);
+  }
+  .brc-btn.connected {
+    border-color: var(--line2);
+    color: var(--ink2);
+  }
+  .brc-btn.connected:hover,
+  .brc-btn.connected.on {
+    background: var(--surf);
+    color: var(--ink);
+    border-color: var(--ok-line);
+  }
+  .brc-btn.mismatch {
+    border-color: var(--bad-line);
+    color: var(--bad);
+  }
+  .brc-dot {
     width: 6px;
     height: 6px;
     border-radius: 50%;
     background: var(--amber);
-  }
-
-  .wire {
-    display: inline-flex;
-    align-items: center;
-    opacity: 0.45;
     flex-shrink: 0;
-    transition: opacity 150ms var(--ease);
   }
-  .wire.firing {
-    opacity: 1;
+  .brc-btn.connected .brc-dot {
+    background: var(--ok);
   }
-  .wl {
-    stroke: var(--line2);
-    stroke-width: 1.3;
+  .brc-btn.mismatch .brc-dot {
+    background: var(--bad);
   }
-  .wa {
-    fill: none;
-    stroke: var(--mut2);
-    stroke-width: 1.3;
-    stroke-linecap: round;
-    stroke-linejoin: round;
+  .brc-sep {
+    color: var(--mut2);
   }
-  .wire.firing .wl,
-  .wire.firing .wa {
-    stroke: var(--amber);
-  }
-  .wp {
-    fill: var(--amber-hi);
-    animation: spark 620ms var(--ease) forwards;
-  }
-  @keyframes spark {
-    0% {
-      transform: translateX(2px);
-      opacity: 0.2;
-    }
-    25% {
-      opacity: 1;
-    }
-    85% {
-      opacity: 1;
-    }
-    100% {
-      transform: translateX(18px);
-      opacity: 0;
-    }
-  }
-
-  .utils {
-    display: flex;
-    align-items: center;
-    gap: 0.2rem;
+  .brc-sats {
+    color: var(--ink);
   }
   .ico-btn {
     position: relative;
@@ -343,6 +330,7 @@
     border-radius: 8px;
     color: var(--mut);
     cursor: pointer;
+    flex-shrink: 0;
     transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
   }
   .ico-btn:hover {
@@ -356,8 +344,8 @@
   }
   .ico-dot {
     position: absolute;
-    top: 7px;
-    right: 7px;
+    top: 6px;
+    right: 6px;
     width: 6px;
     height: 6px;
     border-radius: 50%;
@@ -371,8 +359,10 @@
     border: 1px solid var(--line);
     border-radius: 6px;
     color: var(--mut2);
-    font-size: var(--text-sm);
+    font-size: 12px;
     cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
     transition: color 140ms var(--ease), border-color 140ms var(--ease);
   }
   .kbd-btn:hover {
@@ -380,7 +370,7 @@
     border-color: var(--line2);
   }
 
-  @media (max-width: 780px) {
+  @media (max-width: 720px) {
     .hdr-inner {
       height: auto;
       grid-template-columns: auto auto;
@@ -388,15 +378,16 @@
       gap: 0;
       padding: 0 1rem;
     }
-    .pipe-nav {
+    .primary-nav {
       grid-column: 1 / -1;
       grid-row: 2;
       justify-content: flex-start;
+      gap: 0.2rem;
       border-top: 1px solid var(--line);
     }
-    .stage-btn {
+    .nav-tab {
       height: 42px;
-      padding: 0 0.6rem;
+      padding: 0 0.7rem;
     }
     .utils {
       justify-self: end;

@@ -57,9 +57,9 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 	}
 
 	srv.AddResource(&mcp.Resource{
-		URI:         MCPAppProvenanceURI,
-		Name:        "Nektar Provenance Inspector (MCP App)",
-		Description: "Interactive SEP-1865 MCP App displaying strict verified-word underlines, Dim AI phrasing, Mangle proof tree, PrivateMode ZK badge, visual fragment history SVG + word diff, 1-click supersede/contradict, and arXiv:2506.13246 cryptographic proofs.",
+		URI:         MCPAppGroundedAnswerURI,
+		Name:        "Nektar Grounded Answer View (MCP App)",
+		Description: "Interactive SEP-1865 MCP App rendering grounded answers with highlighted memory phrases, hoverable correlated-memory cards, and receipt verification actions.",
 		MIMEType:    MCPAppMIMEType,
 		Meta:        appResourceMeta,
 	}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
@@ -67,7 +67,7 @@ func registerMCPStaticResources(srv *mcp.Server, tb *Toolbox) {
 			Contents: []*mcp.ResourceContents{{
 				URI:      req.Params.URI,
 				MIMEType: MCPAppMIMEType,
-				Text:     buildMCPAppProvenanceHTML(),
+				Text:     buildMCPAppGroundedAnswerHTML(),
 				Meta:     appResourceMeta,
 			}},
 		}, nil

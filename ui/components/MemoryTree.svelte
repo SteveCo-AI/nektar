@@ -1,0 +1,1639 @@
+<script lang="ts">
+  import type {
+    FeedFragment,
+    FragmentRevision,
+    Receipt,
+    RepoBlob,
+    RepoCommit,
+    RepoTreeEntry,
+    State
+  } from '../lib/types'
+  import { operatorFetch, postJSON, proveReceiptBundle } from '../lib/api'
+  import { computeClientDiff, formatFreshnessLabel, formatRightsLabel } from '../lib/diff'
+  import { agoUnix, decodeInline, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import { receiptKey, type FactConnections } from '../lib/graph'
+
+  interface Props {
+    s: State
+    fact: FeedFragment
+    links: FactConnections
+    marketEnabled: boolean
+    proving: boolean
+    anchoring: boolean
+    onAnchorShard: (shard: string) => Promise<void>
+    onProveFact: (f: FeedFragment) => Promise<void>
+    onOpenProof: (r: Receipt) => void
+    onOpenShelf: (shard: string) => void
+    onForgetFact: (shard: string, seq: number) => void
+    onRefresh: () => Promise<void>
+    onToast: (msg: string, isErr?: boolean) => void
+  }
+
+  let {
+    s,
+    fact,
+    links,
+    marketEnabled,
+    proving,
+    anchoring,
+    onAnchorShard,
+    onProveFact,
+    onOpenProof,
+    onOpenShelf,
+    onForgetFact,
+    onRefresh,
+    onToast
+  }: Props = $props()
+
+  const activeBranch = $derived(fact.activeBranch || 'main')
+  const branches = $derived(fact.branches && fact.branches.length > 0 ? fact.branches : ['main'])
+
+  // Ordered newest -> oldest for top-down Git commit rail
+  const allRevisions = $derived.by<FragmentRevision[]>(() => {
+    if (fact.revisions && fact.revisions.length > 0) {
+      return [...fact.revisions].reverse()
+    }
+    return [
+      {
+        rev: 1,
+        branch: 'main',
+        commitHash: fact.commitHash || fact.hdp,
+        text: fact.text,
+        message: 'Initial memory',
+        author: 'local',
+        timestamp: fact.createdAt,
+        anchorTxid: fact.anchorTxid,
+        blockHeight: fact.blockHeight,
+        settled: Boolean(fact.settled),
+        diff: [{ op: '+', text: fact.text }]
+      }
+    ]
+  })
+
+  let branchFilterOnly = $state(false)
+  const revisions = $derived.by(() => {
+    if (!branchFilterOnly || branches.length <= 1) return allRevisions
+    return allRevisions.filter((r) => (r.branch || 'main') === activeBranch)
+  })
+
+  const latestRev = $derived(revisions[0] ?? allRevisions[0])
+  const isSealed = $derived(Boolean(fact.settled || fact.anchorTxid))
+  const isAutoAnchor = $derived((s.anchorPolicy?.mode ?? 'auto') === 'auto')
+
+  let expandedRev = $state<number | null>(null)
+  let lastFactKey = $state('')
+
+  // Compare two revisions state
+  let compareOpen = $state(false)
+  let compareFromRev = $state<number>(1)
+  let compareToRev = $state<number>(1)
+
+  // Branch creation state
+  let branchFormOpen = $state(false)
+  let newBranchName = $state('')
+  let branchBusy = $state(false)
+  let restoreBusyRev = $state<number | null>(null)
+
+  // Direct Market publish & conditions state
+  let marketEditOpen = $state(false)
+  let publishBusy = $state(false)
+  let priceDraft = $state('150')
+  let rightsDraft = $state('commercial')
+  let freshnessDraft = $state('daily')
+
+  const isListedLive = $derived(Boolean(links.listing?.active))
+
+  // Reset contextual panels when switching memories
+  $effect(() => {
+    const key = `${fact.shard}#${fact.seq}:${allRevisions.length}:${activeBranch}`
+    if (key !== lastFactKey) {
+      lastFactKey = key
+      expandedRev = allRevisions.length > 1 ? allRevisions[0].rev : null
+      compareFromRev = allRevisions[allRevisions.length - 1]?.rev ?? 1
+      compareToRev = allRevisions[0]?.rev ?? 1
+      editing = false
+      askOpen = false
+      branchFormOpen = false
+      showFiles = false
+      showTech = false
+    }
+  })
+
+  // Sync draft market fields whenever listing changes
+  $effect(() => {
+    priceDraft = String(links.listing?.priceSats ?? 150)
+    rightsDraft = links.listing?.usageRights || 'commercial'
+    freshnessDraft = links.listing?.freshnessClass || 'daily'
+  })
+
+  const compareDiff = $derived.by(() => {
+    if (!compareOpen) return []
+    const base = allRevisions.find((r) => r.rev === compareFromRev)
+    const target = allRevisions.find((r) => r.rev === compareToRev)
+    if (!base || !target) return []
+    return computeClientDiff(base.text, target.text)
+  })
+
+  // Inline revision editor
+  let editing = $state(false)
+  let editDraft = $state('')
+  let editMsg = $state('')
+  let editBusy = $state(false)
+
+  function startEdit() {
+    editDraft = fact.text
+    editMsg = ''
+    editing = true
+  }
+
+  async function saveRevision(e: Event) {
+    e.preventDefault()
+    const clean = editDraft.trim()
+    if (!clean || editBusy) return
+    editBusy = true
+    try {
+      const r = await fetch(`/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: clean, message: editMsg.trim() || undefined })
+      })
+      const j = (await r.json().catch(() => ({}))) as { error?: string }
+      if (!r.ok) {
+        onToast(j.error ?? 'Could not save revision', true)
+        return
+      }
+      editing = false
+      onToast(isAutoAnchor ? `Committed on ${activeBranch} · queued for seal` : `Committed on ${activeBranch}`)
+      await onRefresh()
+    } finally {
+      editBusy = false
+    }
+  }
+
+  async function createBranch(e: Event) {
+    e.preventDefault()
+    const name = newBranchName.trim()
+    if (!name || branchBusy) return
+    branchBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>(
+        `/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}/branch`,
+        { name }
+      )
+      if (!r.ok) {
+        onToast(r.data.error ?? 'Could not create branch', true)
+        return
+      }
+      newBranchName = ''
+      branchFormOpen = false
+      onToast(`Switched to new branch '${name}'`)
+      await onRefresh()
+    } finally {
+      branchBusy = false
+    }
+  }
+
+  async function checkoutBranch(branch: string) {
+    if (!branch || branch === activeBranch || branchBusy) return
+    branchBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>(
+        `/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}/checkout`,
+        { branch }
+      )
+      if (!r.ok) {
+        onToast(r.data.error ?? 'Could not switch branch', true)
+        return
+      }
+      onToast(`Checked out '${branch}'`)
+      await onRefresh()
+    } finally {
+      branchBusy = false
+    }
+  }
+
+  async function restoreRevision(rev: number) {
+    if (restoreBusyRev !== null) return
+    restoreBusyRev = rev
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>(
+        `/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}/restore`,
+        { rev }
+      )
+      if (!r.ok) {
+        onToast(r.data.error ?? `Could not restore v${rev}`, true)
+        return
+      }
+      onToast(`Restored v${rev} as new revision on ${activeBranch}`)
+      await onRefresh()
+    } finally {
+      restoreBusyRev = null
+    }
+  }
+
+  async function toggleMarketPublish() {
+    if (publishBusy) return
+    publishBusy = true
+    try {
+      if (isListedLive) {
+        const r = await operatorFetch(
+          'PATCH',
+          `/v1/market/listings/${encodeURIComponent(fact.shard)}`,
+          { active: false },
+          'Pause Market listing'
+        )
+        if (r && r.ok) {
+          onToast(`${prettyMemoryName(fact.shard)} paused on Market`)
+          await onRefresh()
+        }
+      } else {
+        if (!isSealed) {
+          await onAnchorShard(fact.shard)
+        }
+        const priceSats = Math.max(1, parseInt(priceDraft, 10) || 150)
+        const r = await postJSON<{ ok?: boolean; error?: string }>('/v1/tools/sellCapsule', {
+          memory: fact.shard,
+          domains: links.listing?.domains?.length ? links.listing.domains : [fact.shard],
+          priceSats,
+          usageRights: rightsDraft,
+          freshnessClass: freshnessDraft,
+          description: fact.text.slice(0, 140),
+          active: true
+        })
+        if (!r.ok || r.data.ok === false) {
+          onToast(r.data.error ?? 'Could not publish on Market', true)
+          return
+        }
+        onToast(`Published on Market (${fmtSats(priceSats)} sats)`)
+        await onRefresh()
+      }
+    } finally {
+      publishBusy = false
+    }
+  }
+
+  async function saveMarketConditions(e: Event) {
+    e.preventDefault()
+    if (publishBusy) return
+    publishBusy = true
+    try {
+      const priceSats = Math.max(1, parseInt(priceDraft, 10) || 150)
+      if (links.listing) {
+        const r = await operatorFetch(
+          'PATCH',
+          `/v1/market/listings/${encodeURIComponent(fact.shard)}`,
+          {
+            priceSats,
+            usageRights: rightsDraft,
+            freshnessClass: freshnessDraft,
+            active: true
+          },
+          'Update Market conditions'
+        )
+        if (r && r.ok) {
+          marketEditOpen = false
+          onToast(`Updated conditions (${fmtSats(priceSats)} sats · ${formatRightsLabel(rightsDraft)})`)
+          await onRefresh()
+        }
+      } else {
+        if (!isSealed) await onAnchorShard(fact.shard)
+        const r = await postJSON<{ ok?: boolean; error?: string }>('/v1/tools/sellCapsule', {
+          memory: fact.shard,
+          domains: [fact.shard],
+          priceSats,
+          usageRights: rightsDraft,
+          freshnessClass: freshnessDraft,
+          description: fact.text.slice(0, 140),
+          active: true
+        })
+        if (r.ok && r.data.ok !== false) {
+          marketEditOpen = false
+          onToast(`Published on Market (${fmtSats(priceSats)} sats)`)
+          await onRefresh()
+        }
+      }
+    } finally {
+      publishBusy = false
+    }
+  }
+
+  // Copy proof code directly from sealed memory
+  let copyBusy = $state(false)
+  async function copyProofCode() {
+    if (copyBusy) return
+    const existingTok = links.proofs[0]?.token
+    if (existingTok) {
+      await navigator.clipboard.writeText(existingTok).catch(() => {})
+      onToast('Proof code copied')
+      return
+    }
+    copyBusy = true
+    try {
+      const res = await proveReceiptBundle({ memory: fact.shard, seq: fact.seq, allowUnanchored: !isSealed })
+      const tok = typeof res.bundle?.receiptToken === 'string' ? res.bundle.receiptToken : ''
+      if (!res.ok || !tok) {
+        onToast(res.error ?? 'Could not copy proof code', true)
+        return
+      }
+      await navigator.clipboard.writeText(tok).catch(() => {})
+      onToast('Proof code copied')
+      await onRefresh()
+    } finally {
+      copyBusy = false
+    }
+  }
+
+  // Inline Ask & cite scoped to this memory
+  let askOpen = $state(false)
+  let askQuestion = $state('')
+  let askBusy = $state(false)
+
+  async function createCitedAnswer(e: Event) {
+    e.preventDefault()
+    const q = askQuestion.trim()
+    if (!q || askBusy) return
+    askBusy = true
+    try {
+      const ga = await postJSON<{ receiptToken?: string; receipt?: Receipt; error?: string }>(
+        '/v1/tools/groundedAnswer',
+        {
+          question: q,
+          draftAnswer: fact.text,
+          citations: [{ shard: fact.shard, seq: fact.seq }]
+        }
+      )
+      if (!ga.ok || !ga.data.receiptToken) {
+        onToast(ga.data.error ?? 'Could not create grounded proof', true)
+        return
+      }
+      askQuestion = ''
+      askOpen = false
+      await onRefresh()
+      if (ga.data.receipt) {
+        onOpenProof(ga.data.receipt)
+      }
+      onToast('Grounded proof created')
+    } finally {
+      askBusy = false
+    }
+  }
+
+  // Quiet disclosure: Files & technical details
+  let showFiles = $state(false)
+  let showTech = $state(false)
+  let repoLoading = $state(false)
+  let repoEntries = $state<RepoTreeEntry[]>([])
+  let repoBlobs = $state<Record<string, RepoBlob>>({})
+  let repoCommits = $state<RepoCommit[]>([])
+  let activeFilePath = $state<string | null>(null)
+
+  async function toggleFiles() {
+    showFiles = !showFiles
+    if (!showFiles) return
+    repoLoading = true
+    try {
+      const r = await fetch(`/v1/memories/${encodeURIComponent(fact.shard)}`)
+      if (!r.ok) return
+      const data = (await r.json()) as {
+        commits?: RepoCommit[]
+        tree?: { entries?: RepoTreeEntry[] }
+        blobs?: Record<string, RepoBlob>
+      }
+      repoCommits = data.commits ?? []
+      repoEntries = data.tree?.entries ?? []
+      repoBlobs = data.blobs ?? {}
+    } finally {
+      repoLoading = false
+    }
+  }
+
+  async function exportCapsule() {
+    const url = `/v1/memories/${encodeURIComponent(fact.shard)}/capsule?branch=${encodeURIComponent(activeBranch)}&download=1`
+    const r = await operatorFetch('GET', url, undefined, `Export ${fact.shard}.nkt`)
+    if (!r || !r.ok) {
+      onToast('Export failed', true)
+      return
+    }
+    const blob = await r.blob()
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `${fact.shard}.nkt`
+    a.click()
+    URL.revokeObjectURL(a.href)
+    onToast(`Exported ${fact.shard}.nkt`)
+  }
+
+  function explorerUrl(txid?: string): string {
+    if (!txid) return ''
+    if (s.network === 'main' || s.network === 'mainnet') return `https://whatsonchain.com/tx/${txid}`
+    if (s.network === 'testnet' || s.network === 'test') return `https://test.whatsonchain.com/tx/${txid}`
+    return ''
+  }
+
+  const activeFileEntry = $derived(repoEntries.find((e) => e.path === activeFilePath) ?? null)
+  const activeFileText = $derived(
+    activeFileEntry && repoBlobs[activeFileEntry.blobHash] ? decodeInline(repoBlobs[activeFileEntry.blobHash].inline) : ''
+  )
+</script>
+
+<div class="tree-pane">
+  <!-- Header + Git VCS Controls -->
+  <header class="tp-head">
+    <div class="tp-title">
+      <h2>{prettyMemoryName(fact.shard)}</h2>
+      <div class="tp-status">
+        {#if isSealed}
+          <span class="ok">Sealed</span>
+          {#if fact.blockHeight}<span class="mut mono num">· Block #{fact.blockHeight.toLocaleString()}</span>{/if}
+        {:else}
+          <span class="amber">Unsealed draft</span>
+          <span class="mut">· {isAutoAnchor ? 'queued for auto seal' : 'held locally'}</span>
+        {/if}
+      </div>
+    </div>
+
+    <div class="git-toolbar" role="toolbar" aria-label="Git tree actions">
+      <label class="branch-wrap">
+        <span class="sr-only">Active branch</span>
+        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" class="b-ico">
+          <circle cx="4.5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <circle cx="4.5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <circle cx="11.5" cy="6.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+          <path d="M4.5 5.3v5.4M4.5 5.3c0 2.5 5 1.2 7 1.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+        </svg>
+        <select
+          class="branch-sel mono"
+          value={activeBranch}
+          disabled={branchBusy}
+          onchange={(e) => void checkoutBranch(e.currentTarget.value)}
+          aria-label="Switch branch"
+        >
+          {#each branches as br (br)}
+            <option value={br}>{br}</option>
+          {/each}
+        </select>
+      </label>
+
+      <button
+        type="button"
+        class="tool-btn"
+        class:on={branchFormOpen}
+        aria-expanded={branchFormOpen}
+        onclick={() => {
+          branchFormOpen = !branchFormOpen
+          if (branchFormOpen) compareOpen = false
+        }}
+      >
+        + Branch
+      </button>
+
+      {#if allRevisions.length > 1}
+        <button
+          type="button"
+          class="tool-btn"
+          class:on={compareOpen}
+          aria-expanded={compareOpen}
+          onclick={() => {
+            compareOpen = !compareOpen
+            if (compareOpen) branchFormOpen = false
+          }}
+        >
+          Compare
+        </button>
+      {/if}
+
+      {#if !editing}
+        <button type="button" class="tool-btn pri-outline" onclick={startEdit}>Edit</button>
+      {/if}
+    </div>
+  </header>
+
+  <!-- Purchased Provenance Strip (for memories acquired from the Market) -->
+  {#if fact.origin === 'bought' && fact.purchase}
+    <div class="bought-strip" role="note" aria-label="Purchased memory provenance">
+      <div class="bs-top">
+        <span class="bs-lbl ok">Bought from {fact.purchase.sellerHandle}</span>
+        <span class="mono num xs ok">-{fmtSats(fact.purchase.priceSats)} sats</span>
+      </div>
+      <div class="bs-sub xs mut mono">
+        <span>{fact.purchase.hubName}</span>
+        <span>· TX {shortSha(fact.purchase.dealTxid)}</span>
+        <span>· {agoUnix(fact.purchase.purchasedAt)}</span>
+      </div>
+    </div>
+  {/if}
+
+  <!-- New Branch Inline Bar -->
+  {#if branchFormOpen}
+    <form class="inline-bar" onsubmit={createBranch}>
+      <label class="sr-only" for="new-branch-in">New branch name</label>
+      <input
+        id="new-branch-in"
+        type="text"
+        class="msg-in mono"
+        bind:value={newBranchName}
+        placeholder="Branch name (e.g. policy-v3-draft)"
+        disabled={branchBusy}
+      />
+      <button type="submit" class="btn-pri" disabled={branchBusy || !newBranchName.trim()}>
+        {branchBusy ? 'Creating…' : 'Create branch'}
+      </button>
+      <button type="button" class="btn-ghost" onclick={() => (branchFormOpen = false)}>Cancel</button>
+    </form>
+  {/if}
+
+  <!-- Direct Market Publish Control -->
+  {#if marketEnabled}
+    <section class="mkt-strip" aria-label="Market publishing status">
+      <div class="ms-row">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={isListedLive}
+          class="switch-btn"
+          class:on={isListedLive}
+          disabled={publishBusy}
+          onclick={() => void toggleMarketPublish()}
+        >
+          <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+          <span class="sw-label">{isListedLive ? 'On Market' : 'Private'}</span>
+        </button>
+
+        <div class="ms-meta">
+          {#if isListedLive && links.listing}
+            <span class="mono num ok">{fmtSats(links.listing.priceSats ?? 0)} sats</span>
+            <span class="mut">· {formatRightsLabel(links.listing.usageRights)}</span>
+            <span class="mut">· {formatFreshnessLabel(links.listing.freshnessClass)}</span>
+          {:else if links.listing}
+            <span class="amber sm">Paused · {fmtSats(links.listing.priceSats ?? 0)} sats</span>
+          {:else}
+            <span class="mut sm">Local only</span>
+          {/if}
+        </div>
+
+        <div class="ms-acts">
+          <button
+            type="button"
+            class="text-act"
+            aria-expanded={marketEditOpen}
+            onclick={() => (marketEditOpen = !marketEditOpen)}
+          >
+            {marketEditOpen ? 'Close' : 'Conditions'}
+          </button>
+          <button type="button" class="text-act accent" onclick={() => onOpenShelf(fact.shard)}>
+            Market →
+          </button>
+        </div>
+      </div>
+
+      {#if marketEditOpen}
+        <form class="cond-form" onsubmit={saveMarketConditions}>
+          <label class="cf-fld narrow">
+            <span class="mut xs">Price (sats)</span>
+            <input type="number" min="1" class="msg-in mono num" bind:value={priceDraft} />
+          </label>
+          <label class="cf-fld">
+            <span class="mut xs">Usage rights</span>
+            <select class="msg-in" bind:value={rightsDraft}>
+              <option value="commercial">Commercial</option>
+              <option value="internal">Internal use</option>
+              <option value="citation_only">Citation only</option>
+            </select>
+          </label>
+          <label class="cf-fld">
+            <span class="mut xs">Freshness</span>
+            <select class="msg-in" bind:value={freshnessDraft}>
+              <option value="live">Live feed</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+              <option value="static">Static</option>
+            </select>
+          </label>
+          <button type="submit" class="btn-pri" disabled={publishBusy}>
+            {publishBusy ? 'Saving…' : isListedLive ? 'Save terms' : 'Seal & publish'}
+          </button>
+        </form>
+      {/if}
+    </section>
+  {/if}
+
+  <!-- Inline Editor (creates a real Git revision on active branch) -->
+  {#if editing}
+    <form class="edit-box" onsubmit={saveRevision}>
+      <label class="sr-only" for="mem-edit-text">Memory content</label>
+      <textarea id="mem-edit-text" rows="4" class="ta" bind:value={editDraft} placeholder="Update this memory…"></textarea>
+      <div class="edit-bar">
+        <label class="sr-only" for="mem-edit-msg">Commit note</label>
+        <input
+          id="mem-edit-msg"
+          type="text"
+          class="msg-in"
+          bind:value={editMsg}
+          placeholder={`Commit message on ${activeBranch}…`}
+        />
+        <button type="submit" class="btn-pri" disabled={editBusy || !editDraft.trim()}>
+          {editBusy ? 'Committing…' : 'Commit revision'}
+        </button>
+        <button type="button" class="btn-ghost" onclick={() => (editing = false)}>Cancel</button>
+      </div>
+    </form>
+  {:else}
+    <p class="mem-body">{fact.text}</p>
+  {/if}
+
+  <!-- Compare Any Two Revisions Panel -->
+  {#if compareOpen && allRevisions.length > 1}
+    <section class="compare-box" aria-label="Compare two revisions">
+      <div class="cmp-bar">
+        <span class="mut sm">Compare</span>
+        <select class="cmp-sel mono" bind:value={compareFromRev} aria-label="Base revision">
+          {#each [...allRevisions].reverse() as r (r.rev)}
+            <option value={r.rev}>v{r.rev} ({r.branch || 'main'}) — {r.message.slice(0, 26)}</option>
+          {/each}
+        </select>
+        <span class="mut">→</span>
+        <select class="cmp-sel mono" bind:value={compareToRev} aria-label="Target revision">
+          {#each allRevisions as r (r.rev)}
+            <option value={r.rev}>v{r.rev} ({r.branch || 'main'}) — {r.message.slice(0, 26)}</option>
+          {/each}
+        </select>
+      </div>
+
+      <div class="diff-view mono" role="region" aria-label={`Diff comparing v${compareFromRev} to v${compareToRev}`}>
+        {#if compareFromRev === compareToRev}
+          <div class="d-line"><span class="d-op"> </span><span class="d-txt mut">Identical revision selected.</span></div>
+        {:else}
+          {#each compareDiff as line, li (li)}
+            <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
+              <span class="d-op" aria-hidden="true">{line.op}</span>
+              <span class="d-txt">{line.text}</span>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </section>
+  {/if}
+
+  <!-- Interactive Git Commit & Seal Tree -->
+  <section class="git-section" aria-label="Revision history and seal timeline">
+    <div class="sec-hd">
+      <div class="sec-hd-left">
+        <span class="sec-lbl">Revision tree</span>
+        <span class="mut sm mono">· {activeBranch}</span>
+        <span class="mut sm num">· {revisions.length} {revisions.length === 1 ? 'commit' : 'commits'}</span>
+      </div>
+      {#if branches.length > 1}
+        <button
+          type="button"
+          class="foot-btn"
+          onclick={() => (branchFilterOnly = !branchFilterOnly)}
+        >
+          {branchFilterOnly ? 'Show all branches' : `Only ${activeBranch}`}
+        </button>
+      {/if}
+    </div>
+
+    <div class="git-tree">
+      {#each revisions as rev, idx (rev.commitHash)}
+        {@const isHead = rev.commitHash === fact.commitHash}
+        {@const isLast = idx === revisions.length - 1}
+        {@const open = expandedRev === rev.rev}
+        {@const revSealed = Boolean(rev.settled || rev.anchorTxid)}
+        {@const revBranch = rev.branch || 'main'}
+        {@const isSideBranch = revBranch !== 'main'}
+        <div class="git-row" class:open>
+          <!-- Continuous SVG Branch Rail -->
+          <div class="rail" aria-hidden="true">
+            <svg viewBox="0 0 28 40" width="28" height="40" preserveAspectRatio="none" class="rail-svg">
+              {#if idx > 0}
+                <line x1="12" y1="0" x2="12" y2="14" class="rail-line" class:sealed={revSealed} />
+              {/if}
+              {#if !isLast || open}
+                <line x1="12" y1="24" x2="12" y2="40" class="rail-line" class:sealed={revSealed} />
+              {/if}
+              {#if isSideBranch}
+                <path d="M12 10 C12 16, 20 14, 20 19" fill="none" class="rail-branch" />
+                <circle cx="20" cy="19" r="3.6" class={revSealed ? 'node-solid ok' : 'node-draft'} />
+              {:else if revSealed && isHead}
+                <circle cx="12" cy="19" r="7.5" class="node-halo ok" />
+                <circle cx="12" cy="19" r="4.2" class="node-solid ok" />
+              {:else if revSealed}
+                <circle cx="12" cy="19" r="3.8" class="node-solid past" />
+              {:else}
+                <circle cx="12" cy="19" r="4.8" class="node-draft" />
+              {/if}
+            </svg>
+            {#if !isLast}
+              <span class="rail-stem"></span>
+            {/if}
+          </div>
+
+          <div class="commit-col">
+            <div class="commit-head">
+              <button
+                type="button"
+                class="commit-btn"
+                aria-expanded={open}
+                onclick={() => (expandedRev = open ? null : rev.rev)}
+              >
+                <div class="c-top">
+                  <span class="c-msg">{rev.message}</span>
+                  <span class="c-ver mono">v{rev.rev}</span>
+                </div>
+                <div class="c-meta">
+                  <span class="mono">{shortSha(rev.commitHash)}</span>
+                  {#if branches.length > 1}
+                    <span class="mono" class:amber={isSideBranch}>· {revBranch}</span>
+                  {/if}
+                  <span>· {agoUnix(rev.timestamp)}</span>
+                  {#if revSealed}
+                    <span class="ok">· Sealed{rev.blockHeight ? ` #${rev.blockHeight}` : ''}</span>
+                  {:else}
+                    <span class="amber">· Draft</span>
+                  {/if}
+                  <span class="c-toggle">{open ? 'Hide diff ▾' : 'Diff ▸'}</span>
+                </div>
+              </button>
+
+              {#if !isHead}
+                <button
+                  type="button"
+                  class="restore-btn"
+                  disabled={restoreBusyRev !== null}
+                  title={`Restore content from v${rev.rev}`}
+                  onclick={() => void restoreRevision(rev.rev)}
+                >
+                  {restoreBusyRev === rev.rev ? '…' : 'Restore'}
+                </button>
+              {/if}
+            </div>
+
+            {#if open}
+              <div class="diff-view mono" role="region" aria-label={`Diff for revision v${rev.rev}`}>
+                {#each rev.diff as line, li (li)}
+                  <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
+                    <span class="d-op" aria-hidden="true">{line.op}</span>
+                    <span class="d-txt">{line.text}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
+        </div>
+      {/each}
+    </div>
+  </section>
+
+  <!-- Unified Anchor = Proof Bar -->
+  <section class="proof-bar" aria-label="Cryptographic proof actions">
+    {#if isSealed}
+      <div class="pb-row">
+        <button type="button" class="btn-pri" disabled={proving} onclick={() => void onProveFact(fact)}>
+          {proving ? 'Preparing…' : 'Download .receipt.json'}
+        </button>
+        <button type="button" class="btn-ghost" disabled={copyBusy} onclick={() => void copyProofCode()}>
+          Copy proof code
+        </button>
+        <button
+          type="button"
+          class="text-act"
+          aria-expanded={askOpen}
+          onclick={() => (askOpen = !askOpen)}
+        >
+          Ask &amp; cite
+        </button>
+      </div>
+    {:else}
+      <div class="pb-draft">
+        <button type="button" class="btn-pri" disabled={anchoring} onclick={() => void onAnchorShard(fact.shard)}>
+          {anchoring ? 'Sealing…' : 'Seal now to unlock proof'}
+        </button>
+        <span class="mut sm">
+          {isAutoAnchor ? 'Or waits for next 20s automatic batch seal.' : 'Manual mode active — seal when ready.'}
+        </span>
+      </div>
+    {/if}
+
+    {#if askOpen}
+      <form class="ask-inline" onsubmit={createCitedAnswer}>
+        <label class="sr-only" for="inline-ask">Question to answer and cite</label>
+        <input
+          id="inline-ask"
+          type="text"
+          class="msg-in"
+          bind:value={askQuestion}
+          placeholder="Ask a question grounded in this memory…"
+          disabled={askBusy}
+        />
+        <button type="submit" class="btn-pri" disabled={askBusy || !askQuestion.trim()}>
+          {askBusy ? '…' : 'Create proof'}
+        </button>
+      </form>
+    {/if}
+
+    {#if links.proofs.length > 0}
+      <div class="linked-proofs">
+        {#each links.proofs.slice(0, 2) as r (receiptKey(r))}
+          <button type="button" class="proof-link" onclick={() => onOpenProof(r)}>
+            <span class="pl-dot" class:ok={r.verdict === 'green' || r.anchored}></span>
+            <span class="pl-txt">Inspect grounded proof ({r.anchored ? 'Verified' : 'Signed'})</span>
+            <span class="mut">→</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  </section>
+
+  <!-- Quiet Disclosure Footer -->
+  <footer class="tp-foot">
+    <div class="foot-links">
+      <button type="button" class="foot-btn" aria-expanded={showFiles} onclick={() => void toggleFiles()}>
+        {showFiles ? 'Hide files ▾' : 'Files & export ▸'}
+      </button>
+      <button type="button" class="foot-btn" aria-expanded={showTech} onclick={() => (showTech = !showTech)}>
+        {showTech ? 'Hide details ▾' : 'Technical details ▸'}
+      </button>
+    </div>
+
+    {#if showFiles}
+      <div class="sub-box">
+        {#if repoLoading}
+          <p class="mut sm">Loading…</p>
+        {:else if activeFileEntry}
+          <div class="sb-top">
+            <button type="button" class="foot-btn" onclick={() => (activeFilePath = null)}>← All files</button>
+            <span class="mono sm mut">{activeFileEntry.path}</span>
+          </div>
+          <pre class="file-pre mono">{activeFileText || '(Binary content)'}</pre>
+        {:else}
+          <div class="sb-top">
+            <span class="mut sm num">{repoEntries.length} files · {repoCommits.length} commits</span>
+            <button type="button" class="text-act accent" onclick={() => void exportCapsule()}>Export .nkt</button>
+          </div>
+          {#each repoEntries.slice(0, 8) as entry (entry.path)}
+            <button type="button" class="file-row" onclick={() => (activeFilePath = entry.path)}>
+              <span class="mono sm">{entry.path}</span>
+              <span class="mut sm num">{fmtBytes(entry.size)}</span>
+            </button>
+          {/each}
+        {/if}
+      </div>
+    {/if}
+
+    {#if showTech}
+      <div class="sub-box">
+        <dl class="tech-kv mono">
+          <dt>Notebook</dt>
+          <dd>{fact.shard} #{fact.seq}</dd>
+          <dt>Branch</dt>
+          <dd>{activeBranch} ({branches.length} {branches.length === 1 ? 'branch' : 'branches'})</dd>
+          {#if latestRev?.commitHash}
+            <dt>Head SHA</dt>
+            <dd>{shortHash(latestRev.commitHash, 14, 8)}</dd>
+          {/if}
+          {#if fact.anchorTxid}
+            <dt>Seal TX</dt>
+            <dd>
+              {#if explorerUrl(fact.anchorTxid)}
+                <a class="exp-link" href={explorerUrl(fact.anchorTxid)} target="_blank" rel="noreferrer">
+                  {shortHash(fact.anchorTxid, 14, 8)} ↗
+                </a>
+              {:else}
+                {shortHash(fact.anchorTxid, 14, 8)}
+              {/if}
+            </dd>
+          {/if}
+          {#if fact.blockHeight}
+            <dt>Block</dt>
+            <dd>{fact.blockHeight}</dd>
+          {/if}
+          {#if links.writtenBy || links.recalledBy.length > 0}
+            <dt>AI trace</dt>
+            <dd>
+              {links.writtenBy ? `Saved by ${links.writtenBy}` : ''}
+              {links.writtenBy && links.recalledBy.length > 0 ? ' · ' : ''}
+              {links.recalledBy.length > 0 ? `Used by ${links.recalledBy.join(', ')}` : ''}
+            </dd>
+          {/if}
+        </dl>
+        <button type="button" class="danger-link" onclick={() => onForgetFact(fact.shard, fact.seq)}>
+          Forget local copy
+        </button>
+      </div>
+    {/if}
+  </footer>
+</div>
+
+<style>
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .tree-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .tp-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+  .tp-title {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+  h2 {
+    margin: 0;
+    font-size: var(--text-heading);
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--ink);
+  }
+  .tp-status {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: var(--text-sm);
+    flex-wrap: wrap;
+  }
+
+  /* Git Toolbar */
+  .git-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+  .branch-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0 0.45rem;
+    height: 30px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    color: var(--ink2);
+  }
+  .b-ico {
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+  .branch-sel {
+    background: transparent;
+    border: 0;
+    color: var(--ink);
+    font-size: 12.5px;
+    padding: 0 0.2rem 0 0;
+    outline: none;
+    cursor: pointer;
+    max-width: 135px;
+  }
+  .branch-sel option {
+    background: var(--surf);
+    color: var(--ink);
+  }
+  .tool-btn {
+    height: 30px;
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink2);
+    padding: 0 0.62rem;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
+  }
+  .tool-btn:hover,
+  .tool-btn.on {
+    border-color: var(--amber);
+    color: var(--ink);
+    background: var(--amber-soft);
+  }
+  .tool-btn.pri-outline {
+    border-color: var(--line2);
+  }
+
+  .inline-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    padding: 0.55rem 0.65rem;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+
+  .bought-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+    padding: 0.58rem 0.78rem;
+    background: var(--ok-soft);
+    border: 1px solid var(--ok-line);
+    border-radius: var(--radius);
+  }
+  .bs-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+  }
+  .bs-sub {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+
+  /* Direct Market Publish Strip */
+  .mkt-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding: 0.65rem 0.8rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .ms-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+  }
+  .switch-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    color: var(--ink2);
+  }
+  .switch-btn:disabled {
+    opacity: 0.5;
+  }
+  .sw-track {
+    width: 32px;
+    height: 18px;
+    border-radius: 99px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line2);
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
+  }
+  .switch-btn.on .sw-track {
+    background: var(--ok-soft-hi);
+    border-color: var(--ok);
+  }
+  .sw-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--mut);
+    transition: transform 160ms var(--ease), background-color 160ms var(--ease);
+  }
+  .switch-btn.on .sw-thumb {
+    transform: translateX(14px);
+    background: var(--ok);
+  }
+  .sw-label {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .ms-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.32rem;
+    font-size: 12.5px;
+    flex-wrap: wrap;
+  }
+  .ms-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    margin-left: auto;
+  }
+
+  .cond-form {
+    display: flex;
+    align-items: flex-end;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    padding-top: 0.55rem;
+    border-top: 1px solid var(--line);
+  }
+  .cf-fld {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    flex: 1;
+    min-width: 110px;
+  }
+  .cf-fld.narrow {
+    flex: 0 0 96px;
+    min-width: 96px;
+  }
+
+  .mem-body {
+    margin: 0;
+    font-size: var(--text-body);
+    line-height: 1.62;
+    color: var(--ink);
+  }
+
+  .edit-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+  .ta {
+    width: 100%;
+    background: var(--bg-deep);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    color: var(--ink);
+    padding: 0.6rem 0.75rem;
+    font-size: var(--text-body);
+    line-height: 1.55;
+    resize: vertical;
+  }
+  .edit-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .msg-in {
+    flex: 1;
+    min-width: 100px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    color: var(--ink);
+    padding: 0.36rem 0.6rem;
+    font-size: var(--text-sm);
+  }
+  select.msg-in {
+    cursor: pointer;
+  }
+  select.msg-in option {
+    background: var(--surf);
+    color: var(--ink);
+  }
+
+  /* Compare Revisions */
+  .compare-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.7rem 0.75rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .cmp-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .cmp-sel {
+    flex: 1;
+    min-width: 145px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    color: var(--ink);
+    padding: 0.32rem 0.5rem;
+    font-size: 12px;
+  }
+
+  /* Interactive Git Commit & Seal Tree */
+  .git-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--line);
+  }
+  .sec-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .sec-hd-left {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .sec-lbl {
+    font-size: var(--text-sm);
+    font-weight: 600;
+    color: var(--ink2);
+  }
+
+  .git-tree {
+    display: flex;
+    flex-direction: column;
+  }
+  .git-row {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 0.4rem;
+    align-items: stretch;
+  }
+  .rail {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .rail-svg {
+    width: 28px;
+    height: 40px;
+    flex-shrink: 0;
+  }
+  .rail-stem {
+    flex: 1;
+    width: 1.5px;
+    background: var(--line2);
+    margin-left: 11.25px;
+    margin-top: -2px;
+  }
+  .rail-line {
+    stroke: var(--line2);
+    stroke-width: 1.5;
+  }
+  .rail-line.sealed {
+    stroke: var(--ok-line);
+  }
+  .rail-branch {
+    stroke: var(--amber);
+    stroke-width: 1.5;
+  }
+  .node-halo.ok {
+    fill: var(--ok-soft-hi);
+  }
+  .node-solid.ok {
+    fill: var(--ok);
+  }
+  .node-solid.past {
+    fill: var(--mut);
+  }
+  .node-draft {
+    fill: var(--bg);
+    stroke: var(--amber);
+    stroke-width: 2;
+  }
+
+  .commit-col {
+    min-width: 0;
+    padding-bottom: 0.45rem;
+  }
+  .commit-head {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+  .commit-btn {
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-radius: 8px;
+    padding: 0.38rem 0.52rem;
+    color: inherit;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 0.16rem;
+    transition: background-color 140ms var(--ease);
+  }
+  .commit-btn:hover,
+  .git-row.open .commit-btn {
+    background: var(--surf);
+  }
+  .restore-btn {
+    flex-shrink: 0;
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    color: var(--mut);
+    font-size: 11.5px;
+    padding: 0.24rem 0.5rem;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .restore-btn:hover {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  .c-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .c-msg {
+    font-size: var(--text-sm);
+    font-weight: 500;
+    color: var(--ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .c-ver {
+    font-size: 12px;
+    color: var(--mut2);
+    flex-shrink: 0;
+  }
+  .c-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 12px;
+    color: var(--mut);
+    flex-wrap: wrap;
+  }
+  .c-toggle {
+    margin-left: auto;
+    color: var(--mut2);
+  }
+  .commit-btn:hover .c-toggle {
+    color: var(--ink2);
+  }
+
+  /* Inline Unified Diff */
+  .diff-view {
+    margin-top: 0.35rem;
+    border-radius: 8px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    overflow: hidden;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .d-line {
+    display: grid;
+    grid-template-columns: 20px minmax(0, 1fr);
+    padding: 0.24rem 0.55rem;
+    color: var(--mut);
+  }
+  .d-line.add {
+    background: var(--diff-add-bg);
+    color: var(--diff-add-ink);
+  }
+  .d-line.del {
+    background: var(--diff-del-bg);
+    color: var(--diff-del-ink);
+  }
+  .d-op {
+    user-select: none;
+    opacity: 0.8;
+  }
+  .d-txt {
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  /* Unified Anchor = Proof Bar */
+  .proof-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--line);
+  }
+  .pb-row {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    flex-wrap: wrap;
+  }
+  .pb-draft {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.4rem;
+  }
+  .ask-inline {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+  .linked-proofs {
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+  .proof-link {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.42rem 0.6rem;
+    border: 0;
+    border-radius: 7px;
+    background: var(--surf);
+    color: var(--ink2);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms var(--ease);
+  }
+  .proof-link:hover {
+    background: var(--surf2);
+    color: var(--ink);
+  }
+  .pl-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .pl-dot.ok {
+    background: var(--ok);
+  }
+  .pl-txt {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* Quiet Disclosure Footer */
+  .tp-foot {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    padding-top: 0.85rem;
+    border-top: 1px solid var(--line);
+  }
+  .foot-links {
+    display: flex;
+    align-items: center;
+    gap: 1.1rem;
+  }
+  .foot-btn,
+  .text-act,
+  .danger-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    font-size: var(--text-sm);
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .foot-btn {
+    color: var(--mut);
+  }
+  .foot-btn:hover {
+    color: var(--ink);
+  }
+  .text-act {
+    color: var(--ink2);
+    font-weight: 500;
+  }
+  .text-act:hover,
+  .text-act.accent {
+    color: var(--amber);
+  }
+  .danger-link {
+    color: var(--bad);
+    text-align: left;
+  }
+
+  .sub-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.7rem;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+  .sb-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .file-row {
+    width: 100%;
+    display: flex;
+    justify-content: space-between;
+    gap: 0.5rem;
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    padding: 0.35rem 0.45rem;
+    color: var(--ink2);
+    cursor: pointer;
+    text-align: left;
+  }
+  .file-row:hover {
+    background: var(--surf);
+    color: var(--ink);
+  }
+  .file-pre {
+    margin: 0;
+    max-height: 200px;
+    overflow: auto;
+    font-size: 12.5px;
+    color: var(--ink2);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .tech-kv {
+    margin: 0;
+    display: grid;
+    grid-template-columns: 82px minmax(0, 1fr);
+    gap: 0.25rem 0.6rem;
+    font-size: 12.5px;
+  }
+  .tech-kv dt {
+    color: var(--mut2);
+  }
+  .tech-kv dd {
+    margin: 0;
+    color: var(--ink2);
+    word-break: break-all;
+  }
+  .exp-link {
+    color: var(--amber);
+    text-decoration: none;
+  }
+  .exp-link:hover {
+    text-decoration: underline;
+  }
+
+  .btn-pri {
+    background: var(--amber);
+    color: var(--on-amber);
+    border: 0;
+    border-radius: 7px;
+    padding: 0.4rem 0.82rem;
+    font-size: var(--text-sm);
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-pri:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .btn-ghost {
+    background: transparent;
+    color: var(--ink2);
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    padding: 0.38rem 0.72rem;
+    font-size: var(--text-sm);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-ghost:hover {
+    border-color: var(--amber);
+    color: var(--ink);
+  }
+
+  .xs {
+    font-size: 11.5px;
+  }
+  .sm {
+    font-size: var(--text-sm);
+  }
+  .ok {
+    color: var(--ok);
+  }
+  .amber {
+    color: var(--amber);
+  }
+  .mut {
+    color: var(--mut);
+  }
+</style>

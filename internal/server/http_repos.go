@@ -38,6 +38,7 @@ func (a *App) registerRepoRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /v1/memories/{repo}/checkout", a.withOperatorAuth(http.HandlerFunc(a.handleRepoCheckout)))
 	mux.Handle("POST /v1/capsules/inspect", a.withAuth(http.HandlerFunc(a.handleRepoInspectCapsule)))
 	mux.Handle("POST /v1/capsules/import", a.withOperatorAuth(http.HandlerFunc(a.handleRepoImportCapsule)))
+	a.registerFragmentVCSRoutes(mux)
 }
 
 func (a *App) handleRepoList(w http.ResponseWriter, r *http.Request) {

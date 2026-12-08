@@ -3,6 +3,14 @@
   import type { DockClient, MarketTapeEvent, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
   import { fmtSats } from './lib/format'
   import { operatorFetch, registerOperatorPrompter } from './lib/api'
+  import {
+    applyTheme,
+    initTheme,
+    resolveTheme,
+    subscribeSystemTheme,
+    type ResolvedTheme,
+    type ThemePreference
+  } from './lib/theme'
   import './lib/appTheme.css'
   import { buildAppCommands, createAppEventSource, decideApprovalAction, forgetMemoryAction } from './lib/appActions'
   import AuthGate from './components/AuthGate.svelte'
@@ -14,11 +22,24 @@
   import CommandPalette from './components/CommandPalette.svelte'
   import OperatorModal from './components/OperatorModal.svelte'
 
+  const initialTheme = initTheme()
+  let themePref = $state<ThemePreference>(initialTheme.pref)
+  let resolvedTheme = $state<ResolvedTheme>(initialTheme.resolved)
+
+  function setThemePref(next: ThemePreference) {
+    themePref = next
+    resolvedTheme = applyTheme(next)
+  }
+
+  function toggleTheme() {
+    setThemePref(resolvedTheme === 'dark' ? 'light' : 'dark')
+  }
+
   let s = $state<State | null>(null)
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
   let live = $state(false)
-  let lens = $state<StageLens>('remember')
+  let lens = $state<StageLens>('memories')
   let sheet = $state<UtilitySheet>('none')
   let notebookFilter = $state('')
   let hashVerifyToken = $state('')
@@ -34,30 +55,15 @@
   let pulseSeq = 0
   let loadDebounce: ReturnType<typeof setTimeout> | null = null
 
-  // Subtle pipeline motion state
-  let activeWire = $state('')
-  let wireTimer: ReturnType<typeof setTimeout> | null = null
+  // Cadence timer for Memories Seal Heartbeat (only ticks when Auto mode is active and drafts exist)
   let countdownSec = $state(20)
   let countdownTimer: ReturnType<typeof setInterval> | null = null
-
-  function fireWire(w: string) {
-    activeWire = w
-    if (wireTimer) clearTimeout(wireTimer)
-    wireTimer = setTimeout(() => (activeWire = ''), 700)
-  }
 
   function emitPulse(event: string, tape?: MarketTapeEvent) {
     pulseSeq += 1
     pulse = { seq: pulseSeq, event, ts: Date.now(), tape }
     if (event === 'remember' || event === 'repo_import') {
-      countdownSec = 20
-      fireWire('1-2')
-    } else if (event === 'anchor') {
-      fireWire('2-3')
-    } else if (event === 'receipt' || event === 'grounded') {
-      fireWire('3-4')
-    } else if (marketEnabled && (event === 'deal_settled' || event === 'market_tape')) {
-      fireWire('4-5')
+      countdownSec = s?.anchorPolicy?.cadenceSec ?? 20
     }
   }
 
@@ -182,7 +188,7 @@
       incomingReceiptFile = rcp
       return
     }
-    lens = 'remember'
+    lens = 'memories'
     const nkt = list.find((f) => f.name.toLowerCase().endsWith('.nkt'))
     if (nkt) incomingCapsule = nkt
     else incomingFiles = list
@@ -195,36 +201,39 @@
   const watchdogPaused = $derived(Boolean(s?.autonomy?.watchdog?.spendPaused))
   const totalEntries = $derived(Math.max(s?.memory?.records ?? 0, (s?.feed ?? []).length))
   const queuedCount = $derived(Math.max(0, s?.memory?.unproven ?? totalEntries - (s?.memory?.anchored ?? 0)))
-  const marketAttention = $derived(marketEnabled && ((s?.claimable?.length ?? 0) > 0 || pendingApprovals.length > 0))
+  const autoAnchor = $derived((s?.anchorPolicy?.mode ?? 'auto') === 'auto')
+  const cadenceSec = $derived(s?.anchorPolicy?.cadenceSec ?? 20)
 
   $effect(() => {
-    if (!marketEnabled && lens === 'market') lens = 'remember'
+    if (!marketEnabled && lens === 'market') lens = 'memories'
   })
 
+  const brc100Ready = $derived(Boolean(s?.treasury?.brc100?.connected && s?.treasury?.brc100?.networkMatched))
+
   $effect(() => {
-    if (queuedCount > 0) {
+    if (queuedCount > 0 && autoAnchor && brc100Ready) {
       if (!countdownTimer) {
-        countdownSec = 20
+        countdownSec = cadenceSec
         countdownTimer = setInterval(() => {
-          countdownSec = countdownSec <= 1 ? 20 : countdownSec - 1
+          countdownSec = countdownSec <= 1 ? cadenceSec : countdownSec - 1
         }, 1000)
       }
     } else if (countdownTimer) {
       clearInterval(countdownTimer)
       countdownTimer = null
-      countdownSec = 20
+      countdownSec = cadenceSec
     }
   })
 
   onDestroy(() => {
     if (countdownTimer) clearInterval(countdownTimer)
-    if (wireTimer) clearTimeout(wireTimer)
   })
 
   const commands = $derived(
     buildAppCommands({
       s,
       marketEnabled,
+      resolvedTheme,
       selectLens: (l) => {
         sheet = 'none'
         lens = l
@@ -232,9 +241,10 @@
       openSheet: (sh) => (sheet = sh),
       selectNotebook: (repo) => {
         sheet = 'none'
-        lens = 'remember'
+        lens = 'memories'
         notebookFilter = repo
-      }
+      },
+      setTheme: setThemePref
     })
   )
 
@@ -265,6 +275,13 @@
   onMount(() => {
     registerOperatorPrompter(promptOperator)
     readHashToken()
+    const unsubSystemTheme = subscribeSystemTheme(() => {
+      if (themePref === 'system') {
+        resolvedTheme = applyTheme('system')
+      } else {
+        resolvedTheme = resolveTheme(themePref)
+      }
+    })
     window.addEventListener('hashchange', readHashToken)
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !needsAuth) {
@@ -281,6 +298,7 @@
       }
     })()
     return () => {
+      unsubSystemTheme()
       window.removeEventListener('hashchange', readHashToken)
       document.removeEventListener('visibilitychange', onVisibility)
       es?.close()
@@ -315,11 +333,10 @@
       {sheet}
       {marketEnabled}
       {live}
-      {queuedCount}
-      {countdownSec}
-      {marketAttention}
       {undockedCount}
-      {activeWire}
+      brc100={s.treasury.brc100}
+      theme={resolvedTheme}
+      onToggleTheme={toggleTheme}
       onSelectLens={(next) => {
         lens = next
         sheet = 'none'
@@ -357,10 +374,14 @@
     <main>
       <Workspace
         {s}
+        {dockedApps}
         {pulse}
         {lens}
         {marketEnabled}
+        theme={resolvedTheme}
         {notebookFilter}
+        {queuedCount}
+        {countdownSec}
         initialVerifyToken={hashVerifyToken}
         {incomingFiles}
         {incomingCapsule}
@@ -373,7 +394,10 @@
         }}
         onNotebookFilterChange={(nb) => (notebookFilter = nb)}
         onSelectLens={(l) => (lens = l)}
-        onFireWire={fireWire}
+        onOpenAppsSheet={() => (sheet = 'apps')}
+        onOpenWalletSheet={() => (sheet = 'wallet')}
+        onOpenSettingsSheet={() => (sheet = 'settings')}
+        onRefreshDock={loadDock}
         onForgetFact={(sh, seq) => void forgetMemoryAction(sh, seq, actionDeps)}
         onRefresh={load}
         onToast={showToast}
@@ -385,7 +409,7 @@
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="sheet-bg" onclick={() => (sheet = 'none')}></div>
-    <aside class="sheet" aria-label={sheetTitle}>
+    <aside class="sheet" class:wide={sheet === 'settings'} aria-label={sheetTitle}>
       <header class="sheet-hd">
         <h2>{sheetTitle}</h2>
         <button type="button" class="close-btn" onclick={() => (sheet = 'none')} aria-label="Close">✕</button>
@@ -394,9 +418,27 @@
         {#if sheet === 'apps'}
           <AppsSheet {marketEnabled} onDockChanged={() => void loadDock()} onToast={showToast} />
         {:else if sheet === 'wallet'}
-          <WalletSheet {s} {marketEnabled} onRefresh={load} onToast={showToast} onConfirm={askConfirm} />
+          <WalletSheet
+            {s}
+            {marketEnabled}
+            onRefresh={load}
+            onToast={showToast}
+            onConfirm={askConfirm}
+            onOpenSettings={() => (sheet = 'settings')}
+          />
         {:else if sheet === 'settings'}
-          <SettingsSheet {s} {live} {pulse} {marketEnabled} onRefresh={load} onToast={showToast} />
+          <SettingsSheet
+            {s}
+            {live}
+            {pulse}
+            {marketEnabled}
+            {themePref}
+            {resolvedTheme}
+            onChangeTheme={setThemePref}
+            onRefresh={load}
+            onToast={showToast}
+            onConfirm={askConfirm}
+          />
         {/if}
       </div>
     </aside>
@@ -449,11 +491,11 @@
   }
   .strip.bad {
     background: var(--bad-soft);
-    color: #fecaca;
+    color: var(--bad-ink);
   }
   .strip.amber {
     background: var(--amber-soft);
-    color: #fde68a;
+    color: var(--amber-ink);
   }
   .strip-inner {
     max-width: 1180px;
@@ -474,7 +516,7 @@
     border-radius: 6px;
     padding: 0.25rem 0.7rem;
     background: var(--amber);
-    color: #141110;
+    color: var(--on-amber);
     font-size: var(--text-sm);
     font-weight: 600;
     cursor: pointer;
@@ -493,7 +535,7 @@
     position: fixed;
     inset: 0;
     z-index: 60;
-    background: rgb(0 0 0 / 50%);
+    background: var(--backdrop);
     backdrop-filter: blur(2px);
   }
   .sheet {
@@ -507,7 +549,10 @@
     border-left: 1px solid var(--line2);
     display: flex;
     flex-direction: column;
-    box-shadow: -16px 0 48px rgb(0 0 0 / 55%);
+    box-shadow: var(--shadow-sheet);
+  }
+  .sheet.wide {
+    width: min(540px, 100vw);
   }
   .sheet-hd {
     display: flex;
@@ -542,7 +587,7 @@
     position: fixed;
     inset: 0;
     z-index: 95;
-    background: rgb(20 17 16 / 84%);
+    background: var(--drop-bg);
     backdrop-filter: blur(6px);
     display: grid;
     place-items: center;
@@ -562,15 +607,16 @@
     right: 1.25rem;
     bottom: 1.25rem;
     z-index: 110;
-    background: var(--ink);
-    color: #141110;
+    background: var(--toast-bg);
+    color: var(--toast-ink);
     padding: 0.5rem 0.9rem;
     border-radius: 8px;
     font-size: var(--text-sm);
     font-weight: 600;
-    box-shadow: 0 12px 30px rgb(0 0 0 / 50%);
+    box-shadow: var(--shadow-toast);
   }
   .toast.err {
-    background: var(--bad);
+    background: var(--toast-err-bg);
+    color: var(--toast-err-ink);
   }
 </style>

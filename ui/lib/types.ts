@@ -1,3 +1,154 @@
+export type DiffLine = {
+  op: ' ' | '+' | '-'
+  text: string
+}
+
+export type FragmentRevision = {
+  rev: number
+  branch?: string
+  commitHash: string
+  parentHash?: string
+  text: string
+  message: string
+  author: string
+  timestamp: number
+  anchorTxid?: string
+  blockHeight?: number
+  settled: boolean
+  diff: DiffLine[]
+}
+
+type PurchaseProvenance = {
+  sellerHandle: string
+  sellerPub: string
+  hubName: string
+  hubUrl: string
+  priceSats: number
+  dealTxid: string
+  purchasedAt: number
+  offerTitle: string
+}
+
+export type HubDepthEntry = {
+  url: string
+  name: string
+  connected: boolean
+  latencyMs: number
+  offersCount: number
+  requestsCount: number
+  toolsCount: number
+  avgPriceSats: number
+  minPriceSats: number
+  maxPriceSats: number
+}
+
+export type PolicySortPreference = 'policy_fit' | 'best_price' | 'domain_first'
+
+export type PiiScrubMode = 'redact' | 'block'
+
+export type CedarDecision = {
+  decision: 'ALLOW' | 'DENY'
+  reasons: string[]
+  violatedRules: string[]
+  policyHash: string
+}
+
+export type ActivePolicySummary = {
+  policyId: string
+  policyHash: string
+  roles: string[]
+  domains: string[]
+  maxPerDeal: number
+  maxPerDay: number
+  zeroConfMax: number
+  sortPreference: PolicySortPreference
+  piiScrubMode: PiiScrubMode
+  requireAnchored: boolean
+  killSwitch: boolean
+  cedarDsl: string
+}
+
+export type MarketQuoteEntry = {
+  id: string
+  side: 'ask' | 'bid' | 'my_ask'
+  priceSats: number
+  domain: string
+  title: string
+  hubName: string
+  hubUrl: string
+  counterparty: string
+  relevantToShelf: boolean
+  shard?: string
+  records?: number
+  sealed?: boolean
+  fillableNow?: boolean
+  policyScore: number
+  policyMatch: boolean
+  withinPolicyCap: boolean
+  matchesPolicyDomain: boolean
+  policyReasons: string[]
+  violatedRules: string[]
+}
+
+export type RealDealPoint = {
+  id: string
+  at: number
+  role: 'seller' | 'buyer'
+  deltaSats: number
+  priceSats: number
+  shard: string
+  cause: string
+  txid?: string
+}
+
+type MarketBook = {
+  shelfDomains: string[]
+  activePolicy: ActivePolicySummary
+  bids: MarketQuoteEntry[]
+  offers: MarketQuoteEntry[]
+  quotes: MarketQuoteEntry[]
+  myDeals: RealDealPoint[]
+  hubDepth: HubDepthEntry[]
+  summary: {
+    listedCount: number
+    totalNotebooks: number
+    shelfMinAsk: number
+    shelfMaxAsk: number
+    shelfMedianAsk: number
+    allMinAsk: number
+    allMaxAsk: number
+    matchingBidsCount: number
+    compliantOffersCount: number
+    totalEarnedSats: number
+    totalSpentSats: number
+    netSats: number
+    activeOffers: number
+    openRequests: number
+    onlineHubs: number
+  }
+}
+
+export type NetworkOffer = {
+  id: string
+  title: string
+  summary: string
+  domain: string
+  sellerHandle: string
+  sellerPub: string
+  hubUrl: string
+  hubName: string
+  priceSats: number
+  records: number
+  sealed: boolean
+  updatedAt: number
+  deliveredText: string
+}
+
+type AnchorPolicy = {
+  mode: 'auto' | 'manual'
+  cadenceSec: number
+}
+
 export type FeedFragment = {
   shard: string
   seq: number
@@ -18,6 +169,11 @@ export type FeedFragment = {
   chirpUrl?: string
   mpeRoot?: string
   commitHash?: string
+  activeBranch?: string
+  branches?: string[]
+  origin?: 'authored' | 'bought'
+  purchase?: PurchaseProvenance
+  revisions?: FragmentRevision[]
 }
 
 export type RepoAnchorSummary = {
@@ -345,7 +501,7 @@ type CommodityTickerResponse = {
   advisoryNote: string
 }
 
-export type PeerInfo = {
+type PeerInfo = {
   pub: string
   handle?: string
   publicUrl?: string
@@ -370,6 +526,7 @@ type UnmatchedWant = {
   query: string
   maxSats: number
   seenAt: number
+  hubUrl?: string
 }
 
 type PolicyRow = {
@@ -382,6 +539,7 @@ type PolicyRow = {
   policy: {
     roles: string[]
     domains?: string[]
+    sortPreference?: PolicySortPreference
     limits: Record<string, number>
     seller?: Record<string, unknown>
     aiMatching?: Record<string, unknown>
@@ -674,7 +832,8 @@ export type State = {
     reserveUtxos?: number
     defaultUtxos?: number
     walletMode?: string
-    custody?: 'bsv-desktop' | 'embedded' | string
+    custody?: 'brc100-readonly' | 'bsv-desktop' | 'embedded' | string
+    brc100?: import('./custodyZk').Brc100WalletState
     baskets?: AssetBasketSummary[]
     basketItems?: number
     basketLockedSats?: number
@@ -684,11 +843,10 @@ export type State = {
   }
   receipts: { count: number; earned: number; earned24h: number; amounts: number[]; list: Receipt[] }
   memory: { shards: number; repos?: number; records: number; anchored: number; unproven: number; coverage: number; prover: string }
-  zk?: {
-    network: string
+  zk?: import('./custodyZk').ZkReadinessState & {
     srsProvenance?: string
-    srsSynthetic: boolean
-    groth16Production: boolean
+    srsSynthetic?: boolean
+    groth16Production?: boolean
     compiledCircuits?: string[]
     cacheDir?: string
   }
@@ -700,6 +858,10 @@ export type State = {
   feed?: FeedFragment[]
   ai?: AIStatus | null
   market: ListedShard[]
+  networkOffers?: NetworkOffer[]
+  marketBook?: MarketBook
+  hubs?: HubCatalogEntry[]
+  anchorPolicy?: AnchorPolicy
   ticker?: CommodityTickerResponse
   marketTape?: MarketTapeEvent[]
   economics?: EconomicsState
@@ -801,9 +963,10 @@ export type BoxCatalogItem = {
   outputSchema?: unknown
   domains?: string[]
   updatedAt?: number
+  hubUrl?: string
 }
 
-type VerifiedSpan = {
+export type VerifiedSpan = {
   start: number
   end: number
   sourceIndex: number
@@ -821,6 +984,11 @@ export type CitedSource = {
   matchedQuote?: string
   settled?: boolean
   anchorTxid?: string
+  blockHeight?: number
+  rev?: number
+  branch?: string
+  origin?: 'authored' | 'bought'
+  purchase?: PurchaseProvenance
   author?: string
   authorHandle?: string
   authorPub?: string
@@ -829,17 +997,68 @@ export type CitedSource = {
   createdAt?: number
 }
 
+export type PlaygroundToolTrace = {
+  tool: string
+  ms: number
+  detail: string
+}
+
+export type PlaygroundRecalledFragment = {
+  shard: string
+  seq: number
+  text: string
+  origin?: 'authored' | 'bought'
+  purchase?: PurchaseProvenance
+  settled: boolean
+  branch?: string
+  rev?: number
+}
+
+export type PlaygroundTurn = {
+  id: string
+  question: string
+  createdAt: number
+  clientId: string
+  clientLabel: string
+  clientProtocol: string
+  mode: 'local' | 'live-llm'
+  modelLabel: string
+  scope: 'all' | 'mine' | 'bought'
+  mcpApp?: {
+    resourceUri: string
+    mimeType: string
+    toolName: string
+  }
+  grounded: boolean
+  verdict: 'green' | 'amber' | 'red' | 'ungrounded' | string
+  answer: string
+  receiptToken?: string
+  verifyUrl?: string
+  verifiedSpans?: VerifiedSpan[]
+  sources?: CitedSource[]
+  citationsChecked?: number
+  citationsMined?: number
+  truthNote?: string
+  recalledFragments?: PlaygroundRecalledFragment[]
+  toolTrace?: PlaygroundToolTrace[]
+  error?: string
+}
+
+export type { Brc100Provider, Brc100WalletState } from './custodyZk'
+
 export type VerifyReceiptPayload = {
   ok?: boolean
   kind?: 'memory' | 'box' | string
   verdict?: 'green' | 'amber' | 'red' | string
   reason?: string
+  error?: string
   truthNote?: string
   receiptToken?: string
   citationsChecked?: number
   citationsMined?: number
   verifiedSpans?: VerifiedSpan[]
   sources?: CitedSource[]
+  zkAttestation?: import('./custodyZk').ZkAttestationResult | null
   receipt?: {
     answer?: string
     token?: string
@@ -861,13 +1080,11 @@ export type VerifyReceiptPayload = {
   }
 }
 
-export type StageLens = 'remember' | 'anchor' | 'prove' | 'verify' | 'market'
+export type StageLens = 'playground' | 'memories' | 'market' | 'verify'
 
 export type UtilitySheet = 'none' | 'apps' | 'wallet' | 'settings'
 
 export type ThreadNode =
   | { kind: 'fact'; shard: string; seq: number }
-  | { kind: 'seal'; key: string }
   | { kind: 'proof'; key: string; token?: string }
-  | { kind: 'market'; sub: 'claim' | 'want' | 'listing' | 'bounty' | 'deal' | 'peer'; id: string }
   | null

@@ -4,14 +4,32 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <meta name="description" content="Provable AI Memory: versioned Memories, clickable Receipts, tradable Capsules, and pay-per-call WASM Boxes." />
-    <meta name="theme-color" content="#161312" />
+    <meta name="theme-color" content="#141110" />
+    <script>
+      ;(function () {
+        try {
+          var p = localStorage.getItem('nektar.theme')
+          var r = p === 'light' || p === 'dark' ? p : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+          document.documentElement.dataset.theme = r
+          document.documentElement.style.colorScheme = r
+          var m = document.querySelector('meta[name="theme-color"]')
+          if (m) m.content = r === 'light' ? '#faf8f5' : '#141110'
+        } catch (e) {}
+      })()
+    </script>
     <title>nektar · Provable AI Memory</title>
     <link rel="manifest" href="/manifest.json" />
-    <link rel="icon" type="image/svg+xml" href="/assets/favicon-BGP_bZPa.svg" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
     <link rel="icon" type="image/x-icon" href="/favicon.ico" />
     <link rel="apple-touch-icon" href="/icon-192.png" />
-    <script type="module" crossorigin src="/assets/index-DyhJot8Y.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-BSs5-gHn.css">
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script type="module" crossorigin src="/assets/index-JevDG0c7.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-BLPXDW-B.css">
   </head>
   <body>
     <div id="app"></div>

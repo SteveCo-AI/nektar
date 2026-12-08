@@ -30,6 +30,10 @@
   let showProof = $state(false)
   let exporting = $state(false)
 
+  // Floating correlated-memory preview position relative to .answer-stage
+  let stageEl = $state<HTMLDivElement | null>(null)
+  let popPos = $state<{ x: number; y: number; below: boolean; sourceIndex: number } | null>(null)
+
   const isBox = $derived(data.kind === 'box' || (token || data.receiptToken || '').startsWith('nektarx1.'))
   const effectiveToken = $derived(token || data.receiptToken || data.receipt?.token || '')
   const effectiveUrl = $derived(
@@ -44,45 +48,58 @@
     Boolean((data.citationsMined ?? 0) > 0 || (data.sources ?? []).some((s) => Boolean(s.anchorTxid)))
   )
 
-  const stampTitle = $derived(
-    isBox
-      ? data.verdict === 'green'
-        ? 'Verified tool result'
-        : 'Verification failed'
-      : data.verdict === 'green'
-        ? 'Verified & unaltered'
-        : data.verdict === 'amber'
-          ? hasBroadcastAnchor
-            ? 'Time-stamped (confirming)'
-            : 'Signed locally'
-          : 'Not valid'
+  const zkAtt = $derived(data.zkAttestation ?? null)
+  const zkTone = $derived<'ok' | 'amber' | 'bad'>(
+    !zkAtt ? 'amber' : !zkAtt.policyAllowed ? 'bad' : zkAtt.mainnetEligible ? 'ok' : 'amber'
+  )
+  const zkTierLabel = $derived(
+    !zkAtt ? '' : zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 · BN254 Groth16' : 'Gear 1 · BN254 PLONK'
   )
 
-  const stampDetail = $derived(
+  const okHeadline = $derived(
     isBox
       ? data.verdict === 'green'
-        ? 'Signed output matches its verified input.'
-        : data.reason || 'Tool check failed.'
-      : data.verdict === 'green'
-        ? 'Recorded, unaltered, and sealed in time.'
-        : data.verdict === 'amber'
-          ? hasBroadcastAnchor
-            ? 'Signed and broadcast, awaiting block seal.'
-            : 'Signed locally and unaltered, waiting for next seal.'
-          : data.reason || 'Proof failed verification or was superseded.'
+        ? 'OK · Verified tool output'
+        : 'Verification failed'
+      : zkAtt && !zkAtt.policyAllowed
+        ? 'Blocked by ZK audit gate'
+        : data.verdict === 'green'
+          ? 'OK · Verified & unaltered'
+          : data.verdict === 'amber'
+            ? hasBroadcastAnchor
+              ? 'Signed · Confirming seal'
+              : 'OK · Signed locally'
+            : 'Integrity check failed'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
 
+  // Build smooth phrase-level segments by merging adjacent verified words from the same correlated memory
   const segments = $derived.by<Segment[]>(() => {
     const answer = data.receipt?.answer ?? ''
     if (!answer) return []
     const spans = (data.verifiedSpans ?? []).slice().sort((a, b) => a.start - b.start)
     if (!spans.length) return [{ verified: false, text: answer }]
+
+    const merged: Array<{ start: number; end: number; sourceIndex: number }> = []
+    for (const sp of spans) {
+      if (sp.start < 0 || sp.end > answer.length || sp.start >= sp.end) continue
+      const prev = merged[merged.length - 1]
+      if (prev && sp.start < prev.end) continue
+      if (prev && prev.sourceIndex === sp.sourceIndex) {
+        const gap = answer.slice(prev.end, sp.start)
+        // Merge words from the same source when separated only by whitespace or short punctuation/connectors
+        if (/^[\s,;:()–—-]{1,4}$/.test(gap) || /^\s+(?:of|for|in|on|to|at|by|the|a|an|is|was|for|and|or|under|with|after)\s+$/i.test(gap)) {
+          prev.end = sp.end
+          continue
+        }
+      }
+      merged.push({ start: sp.start, end: sp.end, sourceIndex: sp.sourceIndex })
+    }
+
     const out: Segment[] = []
     let pos = 0
-    for (const sp of spans) {
-      if (sp.start < pos || sp.end > answer.length) continue
+    for (const sp of merged) {
       if (sp.start > pos) out.push({ verified: false, text: answer.slice(pos, sp.start) })
       out.push({ verified: true, text: answer.slice(sp.start, sp.end), sourceIndex: sp.sourceIndex })
       pos = sp.end
@@ -93,11 +110,40 @@
 
   const sources = $derived<CitedSource[]>(data.sources ?? [])
 
-  function isDuplicateSnippet(snip?: string): boolean {
-    const s = (snip ?? '').trim().toLowerCase()
-    const a = (data.receipt?.answer ?? '').trim().toLowerCase()
-    if (!s || !a) return false
-    return a.includes(s) || s.includes(a)
+  const hoveredSource = $derived<CitedSource | null>(
+    popPos ? sources.find((s) => s.index === popPos!.sourceIndex) ?? null : null
+  )
+
+  function showPopoverForEl(el: HTMLElement, sourceIndex?: number) {
+    if (!sourceIndex) return
+    hoveredCite = sourceIndex
+    if (!stageEl) {
+      popPos = { x: 16, y: 0, below: true, sourceIndex }
+      return
+    }
+    const stageRect = stageEl.getBoundingClientRect()
+    const rects = el.getClientRects()
+    const baseRect = el.getBoundingClientRect()
+    // Default to below the hovered phrase so the green OK bar and hero text above stay completely unobstructed
+    const placeBelow = baseRect.bottom + 180 <= window.innerHeight || baseRect.top < 240
+    const anchorRect =
+      rects.length > 0 ? (placeBelow ? rects[rects.length - 1] : rects[0]) : baseRect
+    const cardW = Math.min(340, Math.max(240, stageRect.width - 16))
+    const centerX = anchorRect.left - stageRect.left + anchorRect.width / 2
+    const clampedX = Math.max(cardW / 2, Math.min(stageRect.width - cardW / 2, centerX))
+    const relTop = anchorRect.top - stageRect.top
+    const relBottom = anchorRect.bottom - stageRect.top
+    popPos = {
+      x: clampedX,
+      y: placeBelow ? relBottom + 10 : relTop - 10,
+      below: placeBelow,
+      sourceIndex
+    }
+  }
+
+  function clearPopover() {
+    hoveredCite = null
+    popPos = null
   }
 
   async function copy(val: string, label: string) {
@@ -127,27 +173,33 @@
 </script>
 
 <div class="xray" class:borderless>
-  <div class="stamp {verdictColor}" class:stamp-in={stampAnimate}>
-    <div class="stamp-ico" aria-hidden="true">
-      {#if verdictColor === 'ok'}
-        <svg viewBox="0 0 24 24" width="16" height="16">
-          <path d="M5 13l4 4L19 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-        </svg>
-      {:else if verdictColor === 'amber'}
-        <svg viewBox="0 0 24 24" width="16" height="16">
-          <circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2" />
-          <path d="M12 8v4l2.5 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-        </svg>
-      {:else}
-        <svg viewBox="0 0 24 24" width="16" height="16">
-          <path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
-        </svg>
+  <!-- Single Compact Green OK Status Header (Replaces bulky 3-node box) -->
+  <div class="ok-bar {verdictColor}" class:stamp-in={stampAnimate} role="status" aria-live="polite">
+    <span class="ok-glyph {verdictColor}" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="15" height="15">
+        {#if verdictColor === 'ok'}
+          <path d="M5.5 12.5l4.2 4.2L18.5 7.5" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
+        {:else if verdictColor === 'amber'}
+          <path d="M12 7v5l3.5 2.2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" />
+        {:else}
+          <path d="M7 7l10 10M17 7L7 17" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+        {/if}
+      </svg>
+    </span>
+
+    <strong class="ok-title {verdictColor}">{okHeadline}</strong>
+
+    <span class="ok-meta mut sm mono num">
+      {#if !isBox && sources.length > 0}
+        {sources.length} {sources.length === 1 ? 'memory' : 'memories'}
+        {#if (data.citationsMined ?? 0) > 0}· Sealed{/if}
+        {#if zkAtt}
+          · <span class={zkTone}>{zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 Groth16' : 'Gear 1 PLONK'}</span>
+        {/if}
+      {:else if isBox && data.receipt?.paidSats}
+        {data.receipt.paidSats} sats
       {/if}
-    </div>
-    <div class="stamp-txt">
-      <strong>{stampTitle}</strong>
-      <span>{stampDetail}</span>
-    </div>
+    </span>
   </div>
 
   {#if isBox}
@@ -161,42 +213,122 @@
       {/if}
     </div>
   {:else if data.receipt?.answer}
-    <p class="answer" class:xray-on={xray}>
-      {#each segments as seg}
-        {#if seg.verified}
-          <button
-            type="button"
-            class="v-word"
-            class:active={activeCite === seg.sourceIndex}
-            onmouseenter={() => (hoveredCite = seg.sourceIndex ?? null)}
-            onmouseleave={() => (hoveredCite = null)}
-            onclick={() => {
-              pinnedCite = pinnedCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null)
-              const src = sources.find((s) => s.index === seg.sourceIndex)
-              if (src && onOpenSource) onOpenSource(src.shard, src.seq)
-            }}
-          >
-            {seg.text}
-          </button>
-        {:else}
-          <span class="ai-glue">{seg.text}</span>
-        {/if}
-      {/each}
-    </p>
-  {:else if data.reason && verdictColor !== 'bad'}
+    <!-- Hero-Scale Verified Answer with Hover Floating Correlated Memory Preview -->
+    <div class="answer-stage" bind:this={stageEl}>
+      <p class="answer-hero" class:xray-on={xray}>
+        {#each segments as seg, idx (idx)}
+          {#if seg.verified}
+            <button
+              type="button"
+              class="v-phrase"
+              class:active={activeCite === seg.sourceIndex}
+              onmouseenter={(e) => showPopoverForEl(e.currentTarget, seg.sourceIndex)}
+              onfocus={(e) => showPopoverForEl(e.currentTarget, seg.sourceIndex)}
+              onmouseleave={clearPopover}
+              onblur={clearPopover}
+              onclick={() => {
+                pinnedCite = pinnedCite === seg.sourceIndex ? null : (seg.sourceIndex ?? null)
+                const src = sources.find((s) => s.index === seg.sourceIndex)
+                if (src && onOpenSource) onOpenSource(src.shard, src.seq)
+              }}
+            >
+              {seg.text}
+            </button>
+          {:else}
+            <span class="ai-glue">{seg.text}</span>
+          {/if}
+        {/each}
+      </p>
+
+      {#if segments.some((s) => s.verified)}
+        <p class="hover-hint mut sm">
+          Hover any highlighted phrase to inspect its correlated memory · Click to open its Git tree
+        </p>
+      {/if}
+
+      <!-- Floating Preview Card Right Beside Hovered Phrase -->
+      {#if popPos && hoveredSource}
+        <div
+          class="mem-popover"
+          class:below={popPos.below}
+          role="tooltip"
+          style={`left: ${popPos.x}px; top: ${popPos.y}px;`}
+        >
+          <div class="mp-top">
+            {#if hoveredSource.origin === 'bought'}
+              <span class="mp-kicker ok">BOUGHT · {hoveredSource.purchase?.sellerHandle ?? 'MARKET'}</span>
+            {:else}
+              <span class="mp-kicker">CORRELATED MEMORY</span>
+            {/if}
+            <span class="mp-state mono" class:ok={hoveredSource.settled} class:amber={!hoveredSource.settled}>
+              {hoveredSource.settled ? 'Sealed ✓' : 'Local draft'}
+            </span>
+          </div>
+          <div class="mp-head">
+            <strong>{prettyMemoryName(hoveredSource.shard)}</strong>
+            <span class="mut mono xs">
+              #{hoveredSource.seq}
+              {#if hoveredSource.rev}· v{hoveredSource.rev}{/if}
+              {#if hoveredSource.branch && hoveredSource.branch !== 'main'}· {hoveredSource.branch}{/if}
+            </span>
+          </div>
+          {#if hoveredSource.snippet}
+            <p class="mp-snip">“{hoveredSource.snippet}”</p>
+          {/if}
+          <div class="mp-foot xs mut mono num">
+            {#if hoveredSource.origin === 'bought' && hoveredSource.purchase}
+              <span>{hoveredSource.purchase.hubName} · {hoveredSource.purchase.priceSats}s</span>
+            {:else if hoveredSource.blockHeight}
+              <span>Block #{hoveredSource.blockHeight.toLocaleString()}</span>
+            {:else if hoveredSource.anchorTxid}
+              <span>Seal {shortSha(hoveredSource.anchorTxid)}</span>
+            {:else}
+              <span>Signed locally</span>
+            {/if}
+            <span class="amber">Click phrase to open →</span>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {:else if data.reason}
     <p class="reason">{data.reason}</p>
+  {/if}
+
+  {#if zkAtt}
+    <section class="zk-block {zkTone}" aria-label="Zero-Knowledge Proof attestation" data-testid="receipt-zk-attestation">
+      <div class="zk-top">
+        <span class="zk-left">
+          <span class="zk-kicker">ZK PROOF</span>
+          <span class="mut2" aria-hidden="true">·</span>
+          <span class="zk-tier mono">{zkTierLabel}</span>
+        </span>
+        <span class="zk-qual mono num {zkTone}">
+          {zkAtt.policyAllowed ? zkAtt.trustQualifier : `Blocked · ${zkAtt.trustQualifier}`}
+        </span>
+      </div>
+      <div class="zk-meta mono xs num">
+        <span>Circuit <strong class="ink2">{zkAtt.zkCircuitId}</strong></span>
+        {#if zkAtt.covenantName}
+          <span class="mut2">·</span>
+          <span>Covenant <strong class="ink2">{zkAtt.covenantName}</strong></span>
+        {/if}
+        <span class="mut2">·</span>
+        <span title={zkAtt.zkProofCommit}>Commit <strong class="ink2">{shortHash(zkAtt.zkProofCommit, 10, 6)}</strong></span>
+      </div>
+      <p class="zk-note">{zkAtt.policyNote}</p>
+    </section>
   {/if}
 
   <div class="act-bar">
     {#if effectiveToken && !isBox}
       <button type="button" class="act-pri" disabled={exporting} onclick={() => void exportBundle()}>
-        {exporting ? 'Exporting…' : 'Download proof'}
+        {exporting ? 'Exporting…' : 'Download .receipt.json'}
       </button>
     {/if}
     {#if !isBox && segments.some((s) => s.verified)}
       <label class="xray-chk">
         <input type="checkbox" bind:checked={xray} />
-        <span>Highlight proven words</span>
+        <span>Dim unverified words</span>
       </label>
     {/if}
     {#if effectiveToken}
@@ -208,8 +340,8 @@
   </div>
 
   {#if sources.length > 0}
-    <div class="sources" role="list">
-      <div class="src-head">Cited memories</div>
+    <div class="sources" role="list" aria-label="Cited source memories">
+      <div class="src-head">Correlated memories ({sources.length})</div>
       {#each sources as src (src.index)}
         <button
           type="button"
@@ -220,10 +352,16 @@
           onclick={() => onOpenSource?.(src.shard, src.seq)}
         >
           <div class="src-top">
-            <span class="src-name">{prettyMemoryName(src.shard)}</span>
+            <span class="src-name">
+              {prettyMemoryName(src.shard)}
+              {#if src.origin === 'bought'}
+                <span class="ok xs mono">· Bought{src.purchase?.sellerHandle ? ` (${src.purchase.sellerHandle})` : ''}</span>
+              {/if}
+              <span class="mut mono xs">#{src.seq}{src.rev ? ` · v${src.rev}` : ''}</span>
+            </span>
             <span class="src-state" class:ok={src.settled}>{src.settled ? 'Sealed' : 'Local'} →</span>
           </div>
-          {#if src.snippet && !isDuplicateSnippet(src.snippet)}
+          {#if src.snippet}
             <p class="src-snip">{src.snippet}</p>
           {/if}
         </button>
@@ -233,9 +371,9 @@
 
   <div class="x-foot">
     <p class="honesty">
-      {data.truthNote || 'Confirms recorded and unaltered, never objective truth.'}
+      {data.truthNote || 'Proofs confirm recorded and unaltered — never objective truth.'}
     </p>
-    <button type="button" class="tech-btn" onclick={() => (showProof = !showProof)}>
+    <button type="button" class="tech-btn" aria-expanded={showProof} onclick={() => (showProof = !showProof)}>
       {showProof ? 'Hide details ▾' : 'Technical details ▸'}
     </button>
   </div>
@@ -253,6 +391,14 @@
       {#if data.citationsChecked !== undefined}
         <dt>Citations</dt>
         <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} sealed</dd>
+      {/if}
+      {#if zkAtt}
+        <dt>ZK Scheme</dt>
+        <dd>{zkAtt.zkScheme} · {zkAtt.zkCircuitId}</dd>
+        <dt>ZK Commit</dt>
+        <dd>{shortHash(zkAtt.zkProofCommit, 16, 10)}</dd>
+        <dt>ZK Audit</dt>
+        <dd>{zkAtt.trustQualifier}</dd>
       {/if}
       {#if data.receipt?.inputSha256}
         <dt>Input hash</dt>
@@ -274,8 +420,8 @@
   .xray {
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
-    padding: 1rem;
+    gap: 1.1rem;
+    padding: 1.25rem;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
@@ -287,102 +433,183 @@
     border-radius: 0;
   }
 
-  .stamp {
+  /* Compact Single Green OK Indicator */
+  .ok-bar {
     display: flex;
     align-items: center;
-    gap: 0.7rem;
-    padding: 0.7rem 0.85rem;
-    border-radius: var(--radius);
-    border: 1px solid var(--line);
-    background: var(--surf);
+    gap: 0.6rem;
+    padding-bottom: 0.8rem;
+    border-bottom: 1px solid var(--line);
   }
-  .stamp.ok {
-    border-color: var(--ok-line);
-    background: var(--ok-soft);
-  }
-  .stamp.amber {
-    border-color: var(--amber-line);
-    background: var(--amber-soft);
-  }
-  .stamp.bad {
-    border-color: var(--bad-line);
-    background: var(--bad-soft);
-  }
-  .stamp.stamp-in {
-    animation: pop 240ms var(--ease);
+  .ok-bar.stamp-in {
+    animation: pop 220ms var(--ease);
   }
   @keyframes pop {
     0% {
       opacity: 0;
-      transform: scale(1.03);
+      transform: translateY(2px);
     }
     100% {
       opacity: 1;
-      transform: scale(1);
+      transform: translateY(0);
     }
   }
-  .stamp-ico {
-    width: 28px;
-    height: 28px;
+  .ok-glyph {
+    width: 26px;
+    height: 26px;
     border-radius: 50%;
-    border: 1.5px solid currentColor;
     display: grid;
     place-items: center;
     flex-shrink: 0;
   }
-  .stamp.ok .stamp-ico,
-  .stamp.ok strong {
+  .ok-glyph.ok {
+    background: var(--ok-soft-hi);
+    border: 1.5px solid var(--ok);
     color: var(--ok);
   }
-  .stamp.amber .stamp-ico,
-  .stamp.amber strong {
+  .ok-glyph.amber {
+    background: var(--amber-soft);
+    border: 1.5px solid var(--amber);
     color: var(--amber);
   }
-  .stamp.bad .stamp-ico,
-  .stamp.bad strong {
+  .ok-glyph.bad {
+    background: var(--bad-soft);
+    border: 1.5px solid var(--bad);
     color: var(--bad);
   }
-  .stamp-txt {
-    display: flex;
-    flex-direction: column;
-    gap: 0.08rem;
-  }
-  .stamp-txt strong {
-    font-size: var(--text-body);
+  .ok-title {
+    font-size: 14.5px;
     font-weight: 600;
+    letter-spacing: -0.01em;
   }
-  .stamp-txt span {
-    font-size: var(--text-sm);
-    color: var(--ink2);
+  .ok-title.ok {
+    color: var(--ok);
+  }
+  .ok-title.amber {
+    color: var(--amber);
+  }
+  .ok-title.bad {
+    color: var(--bad);
+  }
+  .ok-meta {
+    margin-left: auto;
   }
 
-  .answer {
+  /* Hero Grounded Answer Text + Floating Hover Popover */
+  .answer-stage {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 0.25rem 0 0.2rem;
+  }
+  .answer-hero {
     margin: 0;
-    font-size: var(--text-body);
-    line-height: 1.68;
+    font-size: 1.28rem;
+    font-weight: 450;
+    line-height: 1.66;
+    letter-spacing: -0.012em;
     color: var(--ink);
   }
-  .v-word {
-    background: none;
+  .v-phrase {
+    display: inline;
+    text-align: left;
+    background: transparent;
     border: 0;
-    border-bottom: 1.5px dotted var(--amber);
+    border-radius: 3px;
     color: var(--ink);
     font: inherit;
-    padding: 0 1px 1px;
+    padding: 0.02rem 0.1rem;
     cursor: pointer;
-    transition: background-color 140ms var(--ease);
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+    text-decoration: underline;
+    text-decoration-color: var(--amber-line);
+    text-underline-offset: 4px;
+    text-decoration-thickness: 1.5px;
+    transition: background-color 140ms var(--ease), text-decoration-color 140ms var(--ease), color 140ms var(--ease);
   }
-  .v-word:hover,
-  .v-word.active {
-    background: var(--amber-soft);
-    border-bottom-style: solid;
+  .v-phrase:hover,
+  .v-phrase:focus-visible,
+  .v-phrase.active {
+    background: var(--amber-soft-hi);
+    text-decoration-color: var(--amber);
+    outline: none;
   }
   .ai-glue {
     transition: opacity 180ms var(--ease);
   }
-  .answer.xray-on .ai-glue {
-    opacity: 0.24;
+  .answer-hero.xray-on .ai-glue {
+    opacity: 0.22;
   }
+  .hover-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--mut2);
+  }
+
+  /* Floating Correlated Memory Preview Card */
+  .mem-popover {
+    position: absolute;
+    z-index: 40;
+    width: min(340px, calc(100% - 8px));
+    transform: translate(-50%, -100%);
+    pointer-events: none;
+    background: var(--popover-bg);
+    border: 1px solid var(--amber-line);
+    border-radius: 10px;
+    padding: 0.72rem 0.85rem;
+    box-shadow: var(--shadow-pop);
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+    animation: pop 130ms var(--ease);
+  }
+  .mem-popover.below {
+    transform: translate(-50%, 0);
+  }
+  .mp-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .mp-kicker {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.07em;
+    color: var(--mut);
+  }
+  .mp-kicker.ok {
+    color: var(--ok);
+  }
+  .mp-state {
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .mp-head {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    font-size: 13.5px;
+    color: var(--ink);
+  }
+  .mp-snip {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--ink2);
+  }
+  .mp-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-top: 0.35rem;
+    border-top: 1px solid var(--line);
+  }
+
   .reason {
     margin: 0;
     color: var(--ink2);
@@ -397,10 +624,10 @@
   }
   .act-pri {
     background: var(--amber);
-    color: #141110;
+    color: var(--on-amber);
     border: 0;
     border-radius: 7px;
-    padding: 0.38rem 0.78rem;
+    padding: 0.38rem 0.82rem;
     font-size: var(--text-sm);
     font-weight: 600;
     cursor: pointer;
@@ -437,30 +664,29 @@
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
-    padding-top: 0.65rem;
+    padding-top: 0.7rem;
     border-top: 1px solid var(--line);
   }
   .src-head {
-    font-size: var(--text-sm);
+    font-size: 12px;
     color: var(--mut);
-    margin-bottom: 0.15rem;
+    margin-bottom: 0.12rem;
   }
   .src-row {
     width: 100%;
     text-align: left;
     background: none;
-    border: 0;
-    border-left: 2px solid transparent;
-    border-radius: 0 7px 7px 0;
-    padding: 0.45rem 0.6rem;
+    border: 1px solid transparent;
+    border-radius: 8px;
+    padding: 0.48rem 0.65rem;
     color: inherit;
     cursor: pointer;
     transition: background-color 140ms var(--ease), border-color 140ms var(--ease);
   }
   .src-row:hover,
   .src-row.glow {
-    background: var(--surf);
-    border-left-color: var(--amber);
+    background: var(--bg-deep);
+    border-color: var(--amber-line);
   }
   .src-top {
     display: flex;
@@ -471,6 +697,9 @@
   .src-name {
     font-weight: 600;
     color: var(--ink);
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.35rem;
   }
   .src-state {
     color: var(--mut);
@@ -480,7 +709,7 @@
   }
   .src-snip {
     margin: 0.2rem 0 0;
-    font-size: var(--text-sm);
+    font-size: 12.5px;
     color: var(--mut);
     line-height: 1.45;
   }
@@ -541,7 +770,7 @@
     display: grid;
     grid-template-columns: 96px minmax(0, 1fr);
     gap: 0.28rem 0.65rem;
-    font-size: var(--text-sm);
+    font-size: 12.5px;
   }
   .tech-kv dt {
     color: var(--mut2);
@@ -551,7 +780,82 @@
     color: var(--ink2);
     word-break: break-all;
   }
+  .zk-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.36rem;
+    padding: 0.72rem 0.2rem;
+    border-top: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+  .zk-block.bad {
+    border-top-color: var(--bad-line);
+    border-bottom-color: var(--bad-line);
+  }
+  .zk-top {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.45rem 0.75rem;
+    flex-wrap: wrap;
+  }
+  .zk-left {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .zk-kicker {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--mut);
+  }
+  .zk-tier {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .zk-qual {
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .zk-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.42rem;
+    flex-wrap: wrap;
+    color: var(--mut);
+  }
+  .zk-note {
+    margin: 0;
+    font-size: 12.5px;
+    line-height: 1.48;
+    color: var(--ink2);
+  }
+  .xs {
+    font-size: 11.5px;
+  }
+  .sm {
+    font-size: var(--text-sm);
+  }
+  .ok {
+    color: var(--ok);
+  }
+  .amber {
+    color: var(--amber);
+  }
+  .bad {
+    color: var(--bad);
+  }
   .mut {
     color: var(--mut);
+  }
+  .mut2 {
+    color: var(--mut2);
+  }
+  .ink2 {
+    color: var(--ink2);
+    font-weight: 500;
   }
 </style>

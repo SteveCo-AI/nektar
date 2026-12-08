@@ -85,10 +85,14 @@ func (a *App) handlePublicCard(w http.ResponseWriter, r *http.Request) {
 <meta name="twitter:title" content="Nektar v0.1 — Verifiable AI Agent">
 <meta name="twitter:description" content="%v checkable receipts · %v sats earned on BSV %s — One shared, verifiable brain for all your AI agents.">
 <meta name="twitter:image" content="https://nektar.run/og-card.jpg?v=2">
-<style>body{font-family:system-ui,sans-serif;max-width:680px;margin:2rem auto;padding:1rem;background:#120e0c;color:#ece7e4}
-.card{background:#211b17;border:1px solid #3a2f28;border-radius:14px;padding:1.5rem;margin-bottom:1rem}
-h1{color:#f7991b;margin:0 0 .4rem}.sub{color:#a89a8e;margin-top:0}code{color:#f7991b;word-break:break-all}a{color:#f7991b}
-pre{background:#120e0c;border:1px solid #3a2f28;border-radius:8px;padding:.75rem;overflow-x:auto;font-size:.82rem}</style></head><body>
+<script>(function(){try{var p=localStorage.getItem('nektar.theme');var r=(p==='light'||p==='dark')?p:(window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark');document.documentElement.dataset.theme=r;}catch(e){}})();</script>
+<style>:root{color-scheme:dark;--bg:#141110;--card:#1d1a18;--line:#3a2f28;--ink:#f4efe6;--mut:#9e958a;--amber:#f59e0b}
+@media (prefers-color-scheme:light){:root:not([data-theme=dark]){color-scheme:light;--bg:#faf8f5;--card:#ffffff;--line:#e5ddd3;--ink:#1c1714;--mut:#6c6258;--amber:#b45309}}
+:root[data-theme=light]{color-scheme:light;--bg:#faf8f5;--card:#ffffff;--line:#e5ddd3;--ink:#1c1714;--mut:#6c6258;--amber:#b45309}
+body{font-family:system-ui,sans-serif;max-width:680px;margin:2rem auto;padding:1rem;background:var(--bg);color:var(--ink)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:1.5rem;margin-bottom:1rem}
+h1{color:var(--amber);margin:0 0 .4rem}.sub{color:var(--mut);margin-top:0}code{color:var(--amber);word-break:break-all}a{color:var(--amber)}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:.75rem;overflow-x:auto;font-size:.82rem}</style></head><body>
 <div class="card"><h1>Nektar v0.1 Verifiable Agent</h1>
 <p class="sub">One shared, verifiable brain for all your AI agents — encrypted, Git-versioned memory &amp; BSV knowledge market.</p>
 <p><strong>Identity:</strong> <code>%s</code></p>
@@ -378,7 +382,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		a.renderVerifyInspectorHTML(w, r, ver, canEdit)
 		return
 	}
-	writeJSON(w, http.StatusOK, ver)
+	a.writeVerifyReceiptJSON(w, ver)
 }
 
 func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {

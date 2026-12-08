@@ -106,7 +106,7 @@
     position: fixed;
     inset: 0;
     z-index: 80;
-    background: rgb(17 14 13 / 72%);
+    background: var(--backdrop-strong);
     backdrop-filter: blur(4px);
     display: flex;
     align-items: flex-start;
@@ -118,7 +118,7 @@
     background: var(--surf);
     border: 1px solid var(--line2);
     border-radius: var(--radius-lg);
-    box-shadow: 0 24px 64px rgb(0 0 0 / 68%);
+    box-shadow: var(--shadow-card);
     overflow: hidden;
   }
   .ptop {

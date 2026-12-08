@@ -57,10 +57,13 @@ type SellCapsuleInput struct {
 	Domains     []string `json:"domains,omitempty" jsonschema:"Market discovery domains"`
 	Domain      string   `json:"domain,omitempty" jsonschema:"Single market discovery domain"`
 	PriceSats   uint64   `json:"priceSats,omitempty" jsonschema:"Price in satoshis (default 50)"`
-	Description string   `json:"description,omitempty" jsonschema:"Human-readable OfferAd summary shown to buyers"`
-	Desc        string   `json:"desc,omitempty" jsonschema:"Alias for description"`
-	OntologyID  string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
-	ExportPath  string   `json:"exportPath,omitempty" jsonschema:"Optional local file path to export a shareable .nkt Capsule"`
+	Description    string   `json:"description,omitempty" jsonschema:"Human-readable OfferAd summary shown to buyers"`
+	Desc           string   `json:"desc,omitempty" jsonschema:"Alias for description"`
+	OntologyID     string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
+	UsageRights    string   `json:"usageRights,omitempty" jsonschema:"Optional usage rights (commercial|internal|citation_only|inference_only|distill_resellable)"`
+	FreshnessClass string   `json:"freshnessClass,omitempty" jsonschema:"Optional freshness class (live|daily|weekly|static|ephemeral|versioned|evergreen)"`
+	Active         *bool    `json:"active,omitempty" jsonschema:"Optional listing active flag (default true)"`
+	ExportPath     string   `json:"exportPath,omitempty" jsonschema:"Optional local file path to export a shareable .nkt Capsule"`
 }
 
 // ImportCapsuleInput drives the 1-call `importCapsule` verb across MCP, REST, A2A, and CLI (`nektar import`).
@@ -518,15 +521,20 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	}
 	desc := firstNonEmpty(in.Description, in.Desc, fmt.Sprintf("Verified %s capsule (%s)", doms[0], repo))
 	armRes, err := tb.broker.ArmSell(ctx, market.SellInput{
-		Shard:       repo,
-		Domains:     doms,
-		PriceSats:   price,
-		Description: desc,
-		OntologyID:  strings.TrimSpace(in.OntologyID),
-		AllowRaw:    true,
+		Shard:          repo,
+		Domains:        doms,
+		PriceSats:      price,
+		FreshnessClass: strings.TrimSpace(in.FreshnessClass),
+		UsageRights:    strings.TrimSpace(in.UsageRights),
+		Description:    desc,
+		OntologyID:     strings.TrimSpace(in.OntologyID),
+		AllowRaw:       true,
 	})
 	if err != nil {
 		return nil, err
+	}
+	if in.Active != nil && !*in.Active {
+		_ = tb.mem.DB().SetSellListingActive(repo, false)
 	}
 
 	out := map[string]any{

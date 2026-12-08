@@ -108,7 +108,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 			"coverage": coverage,
 			"prover":   "SPV + Rúnar + Mangle + gnark BN254",
 		},
-		"zk":          a.mem.ZKEngine().Status(),
+		"zk":          a.buildDashboardZKReadiness(),
 		"repos":       repos,
 		"feed":        a.buildDashboardFeedForCaller(ctx, isOp, repos),
 		"ai":          a.buildDashboardAIStatus(),
@@ -136,6 +136,25 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		},
 	}
 	a.attachRetentionHooks(ctx, out, netSec.unmatchedWants, listings)
+	claimableList, _ := out["claimable"].([]ClaimableMatch)
+	hubsSnap := a.buildDashboardHubSnapshot(netSec)
+	netOffers := a.buildNetworkOffers(ctx, netSec.peers, hubsSnap)
+	activeCedar := a.buildActiveCedarPolicy(policies)
+	spentToday, _ := a.mem.DB().DailySpend("market_daily_spend") //nolint:contextcheck // store.DB has no ctx
+	out["anchorPolicy"] = a.getAnchorPolicy()
+	out["hubs"] = hubsSnap
+	out["networkOffers"] = netOffers
+	out["marketBook"] = a.buildDashboardMarketBook(marketBookBuildInput{
+		ActivePolicy:   activeCedar,
+		Listings:       listings,
+		NetOffers:      netOffers,
+		Claimable:      claimableList,
+		Wants:          netSec.unmatchedWants,
+		Deals:          deals,
+		Hubs:           hubsSnap,
+		TotalNotebooks: len(repos),
+		SpentToday:     spentToday,
+	})
 	a.stateCache.Set(sKey, out, 200*time.Millisecond)
 	return out
 }
@@ -202,6 +221,7 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 		"defaultUtxos":     balBreakdown.DefaultCount,
 		"walletMode":       a.mem.Chain().WalletMode(),
 		"custody":          custody,
+		"brc100":           a.buildBrc100WalletState(bal, balBreakdown.ConfirmedSats),
 		"baskets":          assetBaskets,
 		"basketItems":      basketItems,
 		"basketLockedSats": basketLockedSats,
@@ -328,13 +348,18 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 		unsettledKeys[fmt.Sprintf("%s#%d", ua.Shard, ua.N)] = true
 	}
 	anchorHeight := make(map[string]int64, len(repos)*2)
+	repoBranches := make(map[string][]string, len(repos))
 	for _, r := range repos {
+		if len(r.Branches) > 0 {
+			repoBranches[r.Repo] = append([]string(nil), r.Branches...)
+		}
 		for _, anc := range r.Anchors {
 			if anc.BlockHeight > 0 {
 				anchorHeight[fmt.Sprintf("%s#%d", r.Repo, anc.N)] = anc.BlockHeight
 			}
 		}
 	}
+	boughtMap := buildBoughtProvenanceMap(a.mem.DB())
 	feedRows := make([]map[string]any, 0, len(frags))
 	for _, f := range frags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
@@ -343,27 +368,42 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 		batchKey := fmt.Sprintf("%s#%d", f.Shard, f.BatchN)
 		// Fail closed if unsettled anchor lookup errored or fragment has no recorded anchor txid.
 		settled := uErr == nil && f.BatchN >= 0 && f.AnchorTxID != "" && !unsettledKeys[batchKey]
-		feedRows = append(feedRows, map[string]any{
-			"shard":       f.Shard,
-			"seq":         f.Seq,
-			"hdp":         f.HDP,
-			"text":        txt,
-			"encrypted":   encrypted,
-			"borgGroup":   f.BorgGroup,
-			"level":       f.Level,
-			"class":       f.Class,
-			"batchN":      f.BatchN,
-			"anchorTxid":  f.AnchorTxID,
-			"blockHeight": anchorHeight[batchKey],
-			"settled":     settled,
-			"tainted":     f.Tainted,
-			"createdAt":   f.CreatedAt,
-			"path":        f.Path,
-			"mediaType":   f.MediaType,
-			"chirpUrl":    f.ChirpURL,
-			"mpeRoot":     f.MPERoot,
-			"commitHash":  f.CommitHash,
-		})
+		activeBranch := readActiveBranchKV(a.mem.DB(), f.Shard)
+		branches := repoBranches[f.Shard]
+		if len(branches) == 0 {
+			branches = []string{"main"}
+		}
+		origin, purch := fragmentOriginAndPurchase(f.Shard, "", boughtMap)
+		revs := a.buildFragmentRevisions(ctx, isOperator, f, activeBranch, unsettledKeys, anchorHeight)
+		row := map[string]any{
+			"shard":        f.Shard,
+			"seq":          f.Seq,
+			"hdp":          f.HDP,
+			"text":         txt,
+			"encrypted":    encrypted,
+			"borgGroup":    f.BorgGroup,
+			"level":        f.Level,
+			"class":        f.Class,
+			"batchN":       f.BatchN,
+			"anchorTxid":   f.AnchorTxID,
+			"blockHeight":  anchorHeight[batchKey],
+			"settled":      settled,
+			"tainted":      f.Tainted,
+			"createdAt":    f.CreatedAt,
+			"path":         f.Path,
+			"mediaType":    f.MediaType,
+			"chirpUrl":     f.ChirpURL,
+			"mpeRoot":      f.MPERoot,
+			"commitHash":   f.CommitHash,
+			"activeBranch": activeBranch,
+			"branches":     branches,
+			"origin":       origin,
+			"revisions":    revs,
+		}
+		if purch != nil {
+			row["purchase"] = purch
+		}
+		feedRows = append(feedRows, row)
 	}
 	return feedRows
 }

@@ -88,13 +88,13 @@ func TestSEP1865NonceGuardedSpendApprovalAndMarketSearch(t *testing.T) {
 		t.Fatalf("ExecWalletStatus JSON: %v", err)
 	}
 
-	// 5. Market Explorer & Provenance Inspector HTML contain the upgraded SPV/BPS/Pipeline sections.
+	// 5. Market Explorer & Grounded Answer MCP Apps contain expected interactive sections.
 	mktHTML := buildMCPAppMarketExplorerHTML()
 	if !strings.Contains(mktHTML, "callTool('market'") || !strings.Contains(mktHTML, "Ranked Capsule Offers") {
 		t.Fatal("market-explorer HTML missing MECE market call / Ranked Capsule Offers UI")
 	}
-	provHTML := buildMCPAppProvenanceHTML()
-	if !strings.Contains(provHTML, "Composable Memory") || !strings.Contains(provHTML, "buildPipelineDAGHTML") {
-		t.Fatal("provenance-inspector HTML missing Composable Pipeline Trace UI")
+	groundedHTML := buildMCPAppGroundedAnswerHTML()
+	if !strings.Contains(groundedHTML, "CORRELATED MEMORY") || !strings.Contains(groundedHTML, "ui/notifications/tool-result") {
+		t.Fatal("grounded-answer HTML missing SEP-1865 correlated memory attribution UI")
 	}
 }

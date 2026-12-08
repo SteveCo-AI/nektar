@@ -1,19 +1,31 @@
 <script lang="ts">
   import { onMount } from 'svelte'
-  import type { HubCatalogEntry, PulseSignal, State } from '../lib/types'
+  import type {
+    HubCatalogEntry,
+    PiiScrubMode,
+    PolicySortPreference,
+    PulseSignal,
+    State
+  } from '../lib/types'
+  import { generateCedarDsl, type CedarPolicyConfig } from '../lib/cedar'
   import { operatorFetch, switchNetworkProfile } from '../lib/api'
   import { fmtBytes, shortHash, shortHost } from '../lib/format'
+  import type { ResolvedTheme, ThemePreference } from '../lib/theme'
 
   interface Props {
     s: State
     live: boolean
     pulse: PulseSignal | null
     marketEnabled: boolean
+    themePref: ThemePreference
+    resolvedTheme: ResolvedTheme
+    onChangeTheme: (next: ThemePreference) => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
+    onConfirm: (title: string, detail: string) => Promise<boolean>
   }
 
-  let { s, live, pulse, marketEnabled, onRefresh, onToast }: Props = $props()
+  let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm }: Props = $props()
 
   let confirmMain = $state(false)
   let switchBusy = $state(false)
@@ -28,7 +40,149 @@
   let showDev = $state(false)
   let showRaw = $state(false)
 
+  // AWS Cedar Policy visual editor draft state
+  let roleBuyer = $state(true)
+  let roleSeller = $state(true)
+  let maxPerDeal = $state('250')
+  let maxPerDay = $state('20000')
+  let zeroConfMax = $state('1000')
+  let domainsText = $state('postgres, sre, compliance')
+  let sortPreference = $state<PolicySortPreference>('policy_fit')
+  let piiScrubMode = $state<PiiScrubMode>('redact')
+  let requireAnchored = $state(true)
+  let killSwitch = $state(false)
+  let policyBusy = $state(false)
+  let zkBusy = $state(false)
+  let lastSyncedPolicyHash = $state('')
+
+  const activePolicy = $derived(s.marketBook?.activePolicy)
+  const brc100 = $derived(s.treasury.brc100)
+  const zk = $derived(s.zk)
   const isMain = $derived(s.network === 'main' || s.network === 'mainnet')
+  const zkStrictChecked = $derived(isMain || Boolean(zk?.requireAuditedProductionZk))
+
+  $effect(() => {
+    const ap = activePolicy
+    const key = ap
+      ? `${ap.policyHash || ap.policyId}:${ap.maxPerDeal}:${ap.maxPerDay}:${ap.zeroConfMax}:${ap.sortPreference}:${ap.piiScrubMode}:${ap.requireAnchored}:${ap.killSwitch}:${ap.roles.join(',')}:${ap.domains.join(',')}`
+      : ''
+    if (ap && key !== lastSyncedPolicyHash) {
+      lastSyncedPolicyHash = key
+      roleBuyer = ap.roles.includes('buyer')
+      roleSeller = ap.roles.includes('seller')
+      maxPerDeal = String(ap.maxPerDeal)
+      maxPerDay = String(ap.maxPerDay)
+      zeroConfMax = String(ap.zeroConfMax ?? 1000)
+      domainsText = ap.domains.join(', ')
+      sortPreference = ap.sortPreference ?? 'policy_fit'
+      piiScrubMode = ap.piiScrubMode ?? 'redact'
+      requireAnchored = ap.requireAnchored !== false
+      killSwitch = Boolean(ap.killSwitch || s.autonomy?.killSwitch)
+    }
+  })
+
+  const draftRoles = $derived(
+    [roleBuyer ? 'buyer' : '', roleSeller ? 'seller' : ''].filter(Boolean)
+  )
+  const draftDomains = $derived(
+    domainsText
+      .split(',')
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean)
+  )
+  const draftCedarConfig = $derived<CedarPolicyConfig>({
+    policyId: activePolicy?.policyId ?? 'pol-default-both',
+    policyHash: activePolicy?.policyHash,
+    roles: draftRoles,
+    domains: draftDomains,
+    maxPerDeal: Math.max(1, parseInt(maxPerDeal, 10) || 1),
+    maxPerDay: Math.max(1, parseInt(maxPerDay, 10) || 1),
+    zeroConfMax: Math.max(0, parseInt(zeroConfMax, 10) || 0),
+    sortPreference,
+    piiScrubMode,
+    requireAnchored,
+    killSwitch
+  })
+  const liveCedarDsl = $derived(generateCedarDsl(draftCedarConfig))
+  const policyDirty = $derived(
+    !activePolicy ||
+      activePolicy.maxPerDeal !== draftCedarConfig.maxPerDeal ||
+      activePolicy.maxPerDay !== draftCedarConfig.maxPerDay ||
+      (activePolicy.zeroConfMax ?? 1000) !== draftCedarConfig.zeroConfMax ||
+      activePolicy.sortPreference !== draftCedarConfig.sortPreference ||
+      activePolicy.piiScrubMode !== draftCedarConfig.piiScrubMode ||
+      activePolicy.requireAnchored !== draftCedarConfig.requireAnchored ||
+      activePolicy.killSwitch !== draftCedarConfig.killSwitch ||
+      activePolicy.roles.join(',') !== draftCedarConfig.roles.join(',') ||
+      activePolicy.domains.join(',') !== draftCedarConfig.domains.join(',')
+  )
+
+  async function saveCedarPolicy(e?: Event) {
+    e?.preventDefault()
+    if (policyBusy) return
+    const body: Record<string, unknown> = {
+      roles: draftCedarConfig.roles,
+      domains: draftCedarConfig.domains,
+      maxPerDeal: draftCedarConfig.maxPerDeal,
+      maxPerDay: draftCedarConfig.maxPerDay,
+      zeroConfMax: draftCedarConfig.zeroConfMax,
+      sortPreference: draftCedarConfig.sortPreference,
+      piiScrubMode: draftCedarConfig.piiScrubMode,
+      requireAnchored: draftCedarConfig.requireAnchored,
+      killSwitch: draftCedarConfig.killSwitch
+    }
+    if (isMain) {
+      const ok = await onConfirm(
+        'Commit Mainnet Cedar policy',
+        `Update Mainnet limits to ${draftCedarConfig.maxPerDeal} sats/deal and ${draftCedarConfig.maxPerDay} sats/day?`
+      )
+      if (!ok) return
+      body.confirm = 'I_UNDERSTAND'
+    }
+    policyBusy = true
+    try {
+      const r = await operatorFetch('POST', '/v1/policies', body, 'Commit AWS Cedar policy')
+      if (r && r.ok) {
+        onToast('AWS Cedar policy saved & committed')
+        await onRefresh()
+      } else if (r) {
+        const j = (await r.json().catch(() => ({}))) as { error?: string }
+        onToast(j.error ?? 'Could not save Cedar policy', true)
+      }
+    } finally {
+      policyBusy = false
+    }
+  }
+
+  async function copyCedarDsl() {
+    await navigator.clipboard.writeText(liveCedarDsl).catch(() => {})
+    onToast('Cedar DSL copied')
+  }
+
+  async function toggleZkStrict(next: boolean) {
+    if (isMain || zkBusy) return
+    zkBusy = true
+    try {
+      const r = await operatorFetch(
+        'POST',
+        '/v1/zk/policy',
+        { requireAuditedProductionZk: next },
+        'Update ZK audit policy'
+      )
+      if (r && r.ok) {
+        onToast(
+          next
+            ? 'Strict ZK gate enabled · unaudited dev proofs blocked'
+            : 'Testnet dev ZK proofs allowed (Mainnet remains blocked)'
+        )
+        await onRefresh()
+      } else {
+        onToast('Could not update ZK policy', true)
+      }
+    } finally {
+      zkBusy = false
+    }
+  }
 
   async function loadExtras() {
     try {
@@ -132,6 +286,252 @@
 </script>
 
 <div class="sheet-body">
+  <div class="sec">
+    <div class="row-hd">
+      <div class="cedar-title">
+        <strong>Appearance</strong>
+        <span class="xs mut">
+          {themePref === 'system' ? `Following system (${resolvedTheme})` : themePref === 'light' ? 'Light theme active' : 'Dark theme active'}
+        </span>
+      </div>
+      <div class="seg" role="group" aria-label="Theme preference">
+        <button
+          type="button"
+          class:on={themePref === 'system'}
+          aria-pressed={themePref === 'system'}
+          onclick={() => onChangeTheme('system')}
+        >System</button>
+        <button
+          type="button"
+          class:on={themePref === 'light'}
+          aria-pressed={themePref === 'light'}
+          onclick={() => onChangeTheme('light')}
+        >Light</button>
+        <button
+          type="button"
+          class:on={themePref === 'dark'}
+          aria-pressed={themePref === 'dark'}
+          onclick={() => onChangeTheme('dark')}
+        >Dark</button>
+      </div>
+    </div>
+  </div>
+
+  <form class="sec cedar-sec" onsubmit={saveCedarPolicy}>
+    <div class="row-hd">
+      <div class="cedar-title">
+        <strong>AWS Cedar Policy</strong>
+        <span class="xs mut">Fail-closed authorization &amp; Market ranking</span>
+      </div>
+      {#if activePolicy?.policyHash}
+        <code class="mono xs hash-tag" title={activePolicy.policyHash}>
+          sha256:{shortHash(activePolicy.policyHash, 8, 4)}
+        </code>
+      {/if}
+    </div>
+
+    <div class="cedar-group">
+      <span class="grp-lbl">Roles</span>
+      <div class="chk-row">
+        <label class="chk">
+          <input type="checkbox" bind:checked={roleBuyer} />
+          <span class="sm">Buyer (acquire capsules &amp; run boxes)</span>
+        </label>
+        <label class="chk">
+          <input type="checkbox" bind:checked={roleSeller} />
+          <span class="sm">Seller (list shelf &amp; fill bids)</span>
+        </label>
+      </div>
+    </div>
+
+    <div class="cedar-group">
+      <span class="grp-lbl">Spending caps (sats)</span>
+      <div class="cap-grid">
+        <label class="fld">
+          <span class="xs mut">Max / deal</span>
+          <input type="number" min="1" class="in num" bind:value={maxPerDeal} aria-label="Max per deal (sats)" />
+        </label>
+        <label class="fld">
+          <span class="xs mut">Max / day</span>
+          <input type="number" min="1" class="in num" bind:value={maxPerDay} aria-label="Max per day (sats)" />
+        </label>
+        <label class="fld">
+          <span class="xs mut">Zero-conf max</span>
+          <input type="number" min="0" class="in num" bind:value={zeroConfMax} aria-label="Zero-conf max (sats)" />
+        </label>
+      </div>
+    </div>
+
+    <div class="cedar-group">
+      <label class="fld">
+        <span class="grp-lbl">Hyperpersonalization · Preferred domains</span>
+        <input
+          type="text"
+          class="in"
+          bind:value={domainsText}
+          placeholder="postgres, sre, compliance"
+          aria-label="Preferred domains"
+        />
+      </label>
+      <div class="row-hd">
+        <span class="xs mut">Default Quote Book ranking</span>
+        <div class="seg" role="group" aria-label="Default Quote Book ranking">
+          <button
+            type="button"
+            class:on={sortPreference === 'policy_fit'}
+            onclick={() => (sortPreference = 'policy_fit')}
+          >Policy Fit</button>
+          <button
+            type="button"
+            class:on={sortPreference === 'best_price'}
+            onclick={() => (sortPreference = 'best_price')}
+          >Price</button>
+          <button
+            type="button"
+            class:on={sortPreference === 'domain_first'}
+            onclick={() => (sortPreference = 'domain_first')}
+          >Domain</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="cedar-group">
+      <span class="grp-lbl">Privacy &amp; integrity guardrails</span>
+      <div class="row-hd">
+        <span class="xs mut">Outbound PII / secret scrubber</span>
+        <div class="seg" role="group" aria-label="Outbound PII scrubber mode">
+          <button
+            type="button"
+            class:on={piiScrubMode === 'redact'}
+            onclick={() => (piiScrubMode = 'redact')}
+          >Redact</button>
+          <button
+            type="button"
+            class:on={piiScrubMode === 'block'}
+            onclick={() => (piiScrubMode = 'block')}
+          >Block</button>
+        </div>
+      </div>
+      <label class="chk">
+        <input type="checkbox" bind:checked={requireAnchored} />
+        <span class="sm">Require cryptographically sealed memories</span>
+      </label>
+      <label class="chk" class:danger-chk={killSwitch}>
+        <input type="checkbox" bind:checked={killSwitch} />
+        <span class="sm">Kill switch — pause all autonomous trading</span>
+      </label>
+    </div>
+
+    <div class="cedar-dsl-box">
+      <div class="row-hd">
+        <span class="grp-lbl">Live AWS Cedar DSL preview</span>
+        <button type="button" class="link-acc xs" onclick={() => void copyCedarDsl()}>Copy Cedar</button>
+      </div>
+      <pre class="cedar-code mono" data-testid="cedar-dsl-preview">{liveCedarDsl}</pre>
+    </div>
+
+    <div class="row-hd cedar-foot">
+      <span class="xs" class:amber={policyDirty} class:mut={!policyDirty}>
+        {policyDirty ? 'Unsaved draft — commit to update Market & SpendGuard' : 'Committed & enforced across Market'}
+      </span>
+      <button type="submit" class="btn-pri" disabled={policyBusy}>
+        {policyBusy ? 'Committing…' : 'Save & commit policy'}
+      </button>
+    </div>
+  </form>
+
+  <section class="sec zk-sec" aria-label="Custody and Zero-Knowledge readiness">
+    <div class="row-hd">
+      <div class="cedar-title">
+        <strong>Custody &amp; Zero-Knowledge Readiness</strong>
+        <span class="xs mut">Signing boundary &amp; honest circuit audit posture</span>
+      </div>
+      <span class="xs mono" class:amber={!zk?.externalAuditCompleted} class:ok={Boolean(zk?.externalAuditCompleted)}>
+        {zk?.externalAuditCompleted ? 'Audited' : 'Unaudited · Mainnet ZK blocked'}
+      </span>
+    </div>
+
+    <div class="cedar-group">
+      <div class="row-hd">
+        <span class="grp-lbl">Key custody · BRC-100</span>
+        <span
+          class="xs mono"
+          class:ok={Boolean(brc100?.connected && brc100?.networkMatched)}
+          class:amber={!brc100?.connected}
+          class:bad={Boolean(brc100?.connected && !brc100?.networkMatched)}
+        >
+          {#if brc100?.connected && brc100?.networkMatched}
+            Connected · {brc100.provider ?? 'BSV Desktop'}
+          {:else if brc100?.connected}
+            Network mismatch
+          {:else}
+            Disconnected · Read-only browse
+          {/if}
+        </span>
+      </div>
+      <p class="xs mut">
+        Signing keys stay inside the isolated wallet boundary (embedded SQLite BRC-100 or loopback <code class="mono">{brc100?.endpoint ?? 'http://127.0.0.1:3321'}</code>).
+      </p>
+    </div>
+
+    {#if zk?.gear1Plonk}
+      <div class="cedar-group" data-testid="zk-gear1-card">
+        <div class="row-hd">
+          <span class="grp-lbl">Gear 1 · {zk.gear1Plonk.scheme}</span>
+          <span class="xs mono" class:amber={zk.gear1Plonk.auditStatus !== 'audited'} class:ok={zk.gear1Plonk.auditStatus === 'audited'}>
+            {zk.gear1Plonk.srsMode === 'dev' ? 'Dev SRS · Unaudited' : 'Universal SRS · Audited'}
+          </span>
+        </div>
+        <div class="zk-meta xs mono num">
+          <span>KZG SRS <code class="ink2">{shortHash(zk.gear1Plonk.srsSha256, 10, 6)}</code></span>
+          <span class="mut2">·</span>
+          <span class="amber">{zk.gear1Plonk.mainnetAllowed ? 'Mainnet enabled' : 'Testnet allowed · Mainnet blocked'}</span>
+        </div>
+        <p class="xs mut">
+          Circuits: {zk.gear1Plonk.circuits.join(' · ')}
+        </p>
+      </div>
+    {/if}
+
+    {#if zk?.gear2Groth16}
+      <div class="cedar-group" data-testid="zk-gear2-card">
+        <div class="row-hd">
+          <span class="grp-lbl">Gear 2 · {zk.gear2Groth16.scheme}</span>
+          <span class="xs mono num" class:amber={zk.gear2Groth16.auditStatus !== 'audited'} class:ok={zk.gear2Groth16.auditStatus === 'audited'}>
+            {zk.gear2Groth16.ceremonyContributors} / {zk.gear2Groth16.requiredContributors} contributors · {zk.gear2Groth16.vkMode === 'dev' ? 'Dev VK' : 'Ceremony VK'}
+          </span>
+        </div>
+        <div class="zk-meta xs mono">
+          <span>Covenant <code class="ink2">{zk.gear2Groth16.covenantName}</code></span>
+          <span class="mut2">·</span>
+          <span class="amber">{zk.gear2Groth16.mainnetAllowed ? 'Mainnet enabled' : 'Unaudited · Mainnet blocked'}</span>
+        </div>
+        <p class="xs mut">
+          Requires ≥ {zk.gear2Groth16.requiredContributors} independent Phase-2 MPC ceremony contributors and an external cryptographic audit before Mainnet covenant settlement.
+        </p>
+      </div>
+    {/if}
+
+    <div class="zk-toggle-row">
+      <label class="chk">
+        <input
+          type="checkbox"
+          checked={zkStrictChecked}
+          disabled={isMain || zkBusy}
+          onchange={(e) => void toggleZkStrict(e.currentTarget.checked)}
+        />
+        <span class="sm">Block unaudited dev ZK proofs</span>
+      </label>
+      <span class="xs mut">
+        {isMain
+          ? 'Permanently enforced on Mainnet (fail-closed).'
+          : zkStrictChecked
+            ? 'Active: Gear 1 Dev SRS and Gear 2 Dev VK receipts fail verification.'
+            : 'Testnet dev proofs verify with an explicit unaudited warning.'}
+      </span>
+    </div>
+  </section>
+
   <div class="sec">
     <strong>Environment</strong>
     <p class="mut sm">
@@ -295,7 +695,7 @@
   }
   .btn-pri {
     background: var(--amber);
-    color: #141110;
+    color: var(--on-amber);
     border: 0;
     border-radius: 7px;
     padding: 0.38rem 0.8rem;
@@ -358,10 +758,140 @@
   .sm {
     font-size: var(--text-sm);
   }
+  .xs {
+    font-size: 12px;
+  }
   .mut {
     color: var(--mut);
   }
   .amber {
     color: var(--amber);
+  }
+
+  .cedar-sec {
+    gap: 0.78rem;
+  }
+  .cedar-title {
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+  }
+  .hash-tag {
+    padding: 0.16rem 0.48rem;
+    border-radius: 5px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    color: var(--ink2);
+  }
+  .cedar-group {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    padding: 0.65rem 0.75rem;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .grp-lbl {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--mut);
+  }
+  .chk-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .cap-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.5rem;
+  }
+  .cap-grid .in {
+    min-width: 0;
+    width: 100%;
+    padding: 0.36rem 0.5rem;
+  }
+  .fld {
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg button {
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    color: var(--mut);
+    font-size: 12px;
+    padding: 0.22rem 0.55rem;
+    cursor: pointer;
+  }
+  .seg button.on {
+    background: var(--amber-soft);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .danger-chk {
+    color: var(--bad);
+  }
+  .cedar-dsl-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+  }
+  .cedar-code {
+    margin: 0;
+    padding: 0.72rem 0.8rem;
+    max-height: 240px;
+    overflow: auto;
+    background: var(--code-bg);
+    border: 1px solid var(--line2);
+    border-radius: 8px;
+    font-size: 11.5px;
+    line-height: 1.5;
+    color: var(--code-ink);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .cedar-foot {
+    padding-top: 0.15rem;
+  }
+  .zk-sec {
+    gap: 0.65rem;
+  }
+  .zk-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    color: var(--mut);
+  }
+  .zk-toggle-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.2rem 0.1rem 0;
+  }
+  .ok {
+    color: var(--ok);
+  }
+  .bad {
+    color: var(--bad);
+  }
+  .mut2 {
+    color: var(--mut2);
+  }
+  .ink2 {
+    color: var(--ink2);
   }
 </style>

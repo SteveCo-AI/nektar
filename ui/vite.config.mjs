@@ -4,6 +4,7 @@ import { svelte } from '@sveltejs/vite-plugin-svelte'
 const target = process.env.NEKTAR_API_URL || 'http://127.0.0.1:18420'
 
 export default defineConfig({
+  publicDir: 'public',
   plugins: [svelte()],
   server: {
     host: '127.0.0.1',
@@ -12,6 +13,7 @@ export default defineConfig({
     proxy: {
       '/state': target,
       '/events': target,
+      '/mcp': target,
       '/v1': target,
       '/verify': target,
       '/manifest.json': target,

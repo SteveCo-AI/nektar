@@ -54,7 +54,10 @@ type MCPClaim struct {
 }
 
 type MCPGroundedAnswerInput struct {
-	Claims               []MCPClaim `json:"claims" jsonschema:"Claims grounded to recalled fragments"`
+	Claims               []MCPClaim `json:"claims,omitempty" jsonschema:"Claims grounded to recalled fragments"`
+	Question             string     `json:"question,omitempty" jsonschema:"Optional factual question to recall and ground automatically"`
+	Scope                string     `json:"scope,omitempty" jsonschema:"Optional memory scope when question is provided: all | mine | bought"`
+	Memory               string     `json:"memory,omitempty" jsonschema:"Optional Memory name filter when question is provided"`
 	Mode                 string     `json:"mode,omitempty" jsonschema:"remove (strip ungrounded, default) | flag"`
 	AutoAnchor           bool       `json:"autoAnchor,omitempty" jsonschema:"Anchor receipt and cited memories on BSV"`
 	AllowUnanchoredDraft bool       `json:"allowUnanchoredDraft,omitempty" jsonschema:"Allow local unanchored fragments"`
@@ -241,6 +244,9 @@ func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (a
 }
 
 func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAnswerInput) (any, error) {
+	if len(in.Claims) == 0 && strings.TrimSpace(in.Question) != "" {
+		return tb.RunPlaygroundLocal(ctx, in.Question, in.Scope, in.Memory)
+	}
 	claims := make([]reasoning.Claim, 0, len(in.Claims))
 	for _, c := range in.Claims {
 		claims = append(claims, reasoning.Claim{

@@ -209,6 +209,19 @@ func (q *dirtyShardQueue) requeue(shard string) {
 	q.mu.Unlock()
 }
 
+func isAutoAnchorMode(rt *runtimeBundle) bool {
+	if rt == nil || rt.mem == nil || rt.mem.DB() == nil {
+		return true
+	}
+	var st struct {
+		Mode string `json:"mode"`
+	}
+	if ok, err := rt.mem.DB().GetJSON("anchor_policy_v1", &st); err == nil && ok && strings.EqualFold(strings.TrimSpace(st.Mode), "manual") {
+		return false
+	}
+	return true
+}
+
 func runDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
 	seedDirtyUnanchoredShards(hCtx, rt, q)
 	tickDur := 5 * time.Second
@@ -227,9 +240,13 @@ func runDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, wfClient *ma
 				return
 			case <-time.After(250 * time.Millisecond):
 			}
-			flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+			if isAutoAnchorMode(rt) {
+				flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+			}
 		case <-cadenceTick.C:
-			flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+			if isAutoAnchorMode(rt) {
+				flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+			}
 		}
 	}
 }
@@ -290,6 +307,9 @@ type localAnchorFlushState struct {
 }
 
 func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBundle, q *dirtyShardQueue) {
+	if !isAutoAnchorMode(rt) {
+		return
+	}
 	batch := q.drain()
 	if len(batch) == 0 || hCtx.Err() != nil {
 		return

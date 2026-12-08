@@ -1,10 +1,10 @@
-/* Nektar Espresso & Honey — Calm Cross-Connected Workspace Tokens
- * Linear-inspired restraint: warm obsidian surfaces, whisper-quiet borders,
- * single purposeful honey accent, zero shouting chrome.
+/* Nektar Espresso & Honey / Warm Paper & Honey — Calm Cross-Connected Workspace Tokens
+ * Linear-inspired restraint: warm obsidian (dark) or warm alabaster (light) surfaces,
+ * whisper-quiet borders, single purposeful honey accent, zero shouting chrome.
  */
 html {
   scrollbar-gutter: stable;
-  background: #141110;
+  background: var(--bg);
 }
 
 *,
@@ -13,15 +13,33 @@ html {
   box-sizing: border-box;
 }
 
-:root {
+:root,
+:root[data-theme='dark'] {
   color-scheme: dark;
   --bg: #141110;
   --bg-deep: #0f0d0c;
   --surf: #1d1a18;
   --surf2: #262220;
   --hover: #2d2826;
+  --header-bg: rgb(20 17 16 / 92%);
+  --backdrop: rgb(0 0 0 / 55%);
+  --backdrop-strong: rgb(17 14 13 / 72%);
+  --drop-bg: rgb(20 17 16 / 84%);
+  --popover-bg: #1a1715;
+  --code-bg: #100e0d;
+  --code-ink: #e7dfd4;
+
+  --shadow-card: 0 24px 60px rgb(0 0 0 / 65%);
+  --shadow-sheet: -16px 0 48px rgb(0 0 0 / 55%);
+  --shadow-pop: 0 14px 36px rgb(0 0 0 / 55%);
+  --shadow-toast: 0 12px 30px rgb(0 0 0 / 50%);
+
   --line: rgb(246 241 231 / 8%);
   --line2: rgb(246 241 231 / 15%);
+  --line-subtle: rgb(255 245 230 / 2.2%);
+  --row-hover: rgb(29 26 24 / 65%);
+  --book-hover: rgb(255 255 255 / 4%);
+
   --ink: #f4efe6;
   --ink2: #d4cbc0;
   --mut: #9e958a;
@@ -30,15 +48,39 @@ html {
   --amber: #f59e0b;
   --amber-hi: #fbbf24;
   --amber-soft: rgb(245 158 11 / 11%);
+  --amber-soft-hi: rgb(245 158 11 / 18%);
   --amber-line: rgb(245 158 11 / 32%);
+  --amber-ink: #fde68a;
+  --on-amber: #141110;
 
   --ok: #4ade80;
   --ok-soft: rgb(74 222 128 / 10%);
+  --ok-soft-hi: rgb(74 222 128 / 20%);
   --ok-line: rgb(74 222 128 / 30%);
+  --ok-ink: #bbf7d0;
 
   --bad: #f87171;
   --bad-soft: rgb(248 113 113 / 11%);
-  --bad-line: rgb(248 113 113 / 34%);
+  --bad-soft-subtle: rgb(248 113 113 / 4%);
+  --bad-line: rgb(248 113 113 / 36%);
+  --bad-ink: #fecaca;
+  --danger-bg: #dc2626;
+  --danger-hover: #b91c1c;
+  --on-danger: #ffffff;
+
+  --mine-bg: rgb(245 240 232 / 5%);
+  --mine-line: rgb(245 240 232 / 30%);
+  --mine-depth: rgb(245 240 232 / 14%);
+
+  --diff-add-bg: rgb(74 222 128 / 9%);
+  --diff-add-ink: #bbf7d0;
+  --diff-del-bg: rgb(248 113 113 / 9%);
+  --diff-del-ink: #fecaca;
+
+  --toast-bg: #f4efe6;
+  --toast-ink: #141110;
+  --toast-err-bg: #f87171;
+  --toast-err-ink: #141110;
 
   /* Strict 3-size body scale */
   --text-sm: 13px;
@@ -50,11 +92,109 @@ html {
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #faf8f5;
+  --bg-deep: #f2ede6;
+  --surf: #ffffff;
+  --surf2: #f4efe8;
+  --hover: #ebe4da;
+  --header-bg: rgb(250 248 245 / 92%);
+  --backdrop: rgb(24 19 16 / 34%);
+  --backdrop-strong: rgb(24 19 16 / 46%);
+  --drop-bg: rgb(250 248 245 / 88%);
+  --popover-bg: #ffffff;
+  --code-bg: #f4efe8;
+  --code-ink: #29221d;
+
+  --shadow-card: 0 20px 50px rgb(24 19 16 / 14%);
+  --shadow-sheet: -12px 0 36px rgb(24 19 16 / 14%);
+  --shadow-pop: 0 12px 32px rgb(24 19 16 / 16%);
+  --shadow-toast: 0 10px 26px rgb(24 19 16 / 20%);
+
+  --line: rgb(32 24 18 / 9%);
+  --line2: rgb(32 24 18 / 16%);
+  --line-subtle: rgb(32 24 18 / 3%);
+  --row-hover: rgb(32 24 18 / 4.5%);
+  --book-hover: rgb(32 24 18 / 4%);
+
+  --ink: #1c1714;
+  --ink2: #443b34;
+  --mut: #6c6258;
+  --mut2: #8a7f74;
+
+  --amber: #b45309;
+  --amber-hi: #d97706;
+  --amber-soft: rgb(180 83 9 / 10%);
+  --amber-soft-hi: rgb(180 83 9 / 17%);
+  --amber-line: rgb(180 83 9 / 32%);
+  --amber-ink: #92400e;
+  --on-amber: #ffffff;
+
+  --ok: #15803d;
+  --ok-soft: rgb(21 128 61 / 10%);
+  --ok-soft-hi: rgb(21 128 61 / 19%);
+  --ok-line: rgb(21 128 61 / 28%);
+  --ok-ink: #166534;
+
+  --bad: #dc2626;
+  --bad-soft: rgb(220 38 38 / 9%);
+  --bad-soft-subtle: rgb(220 38 38 / 3.5%);
+  --bad-line: rgb(220 38 38 / 30%);
+  --bad-ink: #991b1b;
+  --danger-bg: #dc2626;
+  --danger-hover: #b91c1c;
+  --on-danger: #ffffff;
+
+  --mine-bg: rgb(28 23 20 / 4.5%);
+  --mine-line: rgb(28 23 20 / 24%);
+  --mine-depth: rgb(28 23 20 / 10%);
+
+  --diff-add-bg: rgb(21 128 61 / 10%);
+  --diff-add-ink: #166534;
+  --diff-del-bg: rgb(220 38 38 / 10%);
+  --diff-del-ink: #991b1b;
+
+  --toast-bg: #1c1714;
+  --toast-ink: #faf8f5;
+  --toast-err-bg: #dc2626;
+  --toast-err-ink: #ffffff;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    color-scheme: light;
+    --bg: #faf8f5;
+    --bg-deep: #f2ede6;
+    --surf: #ffffff;
+    --surf2: #f4efe8;
+    --hover: #ebe4da;
+    --header-bg: rgb(250 248 245 / 92%);
+    --backdrop: rgb(24 19 16 / 34%);
+    --backdrop-strong: rgb(24 19 16 / 46%);
+    --drop-bg: rgb(250 248 245 / 88%);
+    --popover-bg: #ffffff;
+    --code-bg: #f4efe8;
+    --code-ink: #29221d;
+    --line: rgb(32 24 18 / 9%);
+    --line2: rgb(32 24 18 / 16%);
+    --ink: #1c1714;
+    --ink2: #443b34;
+    --mut: #6c6258;
+    --mut2: #8a7f74;
+    --amber: #b45309;
+    --amber-hi: #d97706;
+    --on-amber: #ffffff;
+    --ok: #15803d;
+    --bad: #dc2626;
+  }
+}
+
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
-  font-family: 'Segoe UI Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif;
   font-size: var(--text-body);
   line-height: 1.54;
   -webkit-font-smoothing: antialiased;
@@ -63,7 +203,7 @@ body {
 .mono,
 code,
 pre {
-  font-family: ui-monospace, 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+  font-family: 'JetBrains Mono', ui-monospace, 'SFMono-Regular', Consolas, monospace;
   font-variant-numeric: tabular-nums;
 }
 

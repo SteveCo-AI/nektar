@@ -2,6 +2,13 @@ package server
 
 import "strings"
 
+const (
+	// MCPAppWalletSwitchboardURI is the SEP-1865 MCP App UI resource URI for 1-Toggle Mainnet/Testnet & SpendGuard control.
+	MCPAppWalletSwitchboardURI = "ui://nektar/wallet-switchboard" //nolint:gosec // MCP App resource URI, not a credential
+	// MCPAppMarketExplorerURI is the SEP-1865 MCP App UI resource URI for Capsule & WASM Box discovery and 1-click invocation.
+	MCPAppMarketExplorerURI = "ui://nektar/market-explorer"
+)
+
 // buildMCPAppWalletSwitchboardHTML returns the self-contained SEP-1865 HTML app (`ui://nektar/wallet-switchboard`)
 // providing 1-click Mainnet (:18420 Emerald) <-> Testnet (:18430 Amber) profile switching, live sats & pre-split
 // fuel UTXO pool gauges, deterministic address QR matrix, interactive SpendGuard sliders, nonce-guarded 1-click

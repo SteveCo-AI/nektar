@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import type {
     BoxCatalogItem,
+    DockClient,
     FeedFragment,
     PulseSignal,
     StageLens,
@@ -13,27 +14,28 @@
     buildNotebooks,
     buildSeals,
     deduplicateFacts,
-    deduplicateReceipts,
-    deduplicateWants,
     describeFact,
-    humanFreshness,
-    humanUsageRights,
-    isInternalToolRecord,
-    peerDisplayName,
-    receiptKey,
-    trustLabelForPeer
+    isInternalToolRecord
   } from '../lib/graph'
   import { downloadReceiptBundle, operatorJSON, postJSON, proveReceiptBundle } from '../lib/api'
-  import { agoMs, agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
+  import { canSignWithBrc100 } from '../lib/custodyZk'
+  import { agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
+  import type { ResolvedTheme } from '../lib/theme'
   import ThreadPanel from './ThreadPanel.svelte'
   import ReceiptXRay from './ReceiptXRay.svelte'
+  import MarketDashboard from './MarketDashboard.svelte'
+  import PlaygroundView from './PlaygroundView.svelte'
 
   interface Props {
     s: State
+    dockedApps: DockClient[]
     pulse: PulseSignal | null
     lens: StageLens
     marketEnabled: boolean
+    theme: ResolvedTheme
     notebookFilter: string
+    queuedCount: number
+    countdownSec: number
     initialVerifyToken: string
     incomingFiles: File[]
     incomingCapsule: File | null
@@ -42,7 +44,10 @@
     onClearIncoming: () => void
     onNotebookFilterChange: (nb: string) => void
     onSelectLens: (l: StageLens) => void
-    onFireWire: (wire: string) => void
+    onOpenAppsSheet: () => void
+    onOpenWalletSheet: () => void
+    onOpenSettingsSheet: () => void
+    onRefreshDock: () => Promise<void>
     onForgetFact: (shard: string, seq: number) => void
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
@@ -50,10 +55,14 @@
 
   let {
     s,
+    dockedApps,
     pulse,
     lens,
     marketEnabled,
+    theme,
     notebookFilter,
+    queuedCount,
+    countdownSec,
     initialVerifyToken,
     incomingFiles,
     incomingCapsule,
@@ -62,7 +71,10 @@
     onClearIncoming,
     onNotebookFilterChange,
     onSelectLens,
-    onFireWire,
+    onOpenAppsSheet,
+    onOpenWalletSheet,
+    onOpenSettingsSheet,
+    onRefreshDock,
     onForgetFact,
     onRefresh,
     onToast
@@ -70,10 +82,8 @@
 
   let selected = $state<ThreadNode>(null)
   let history = $state<ThreadNode[]>([])
-  let activeBox = $state<BoxCatalogItem | null>(null)
 
   function selectNode(next: ThreadNode, push = false) {
-    activeBox = null
     if (push && selected) history = [...history, selected]
     else if (!push) history = []
     selected = next
@@ -83,26 +93,30 @@
     if (history.length === 0) return
     const prev = history[history.length - 1]
     history = history.slice(0, -1)
-    activeBox = null
     selected = prev
   }
 
   const notebooks = $derived(buildNotebooks(s))
   const seals = $derived(buildSeals(s))
-  const totalEntries = $derived(Math.max(s.memory?.records ?? 0, (s.feed ?? []).length))
-  const anchoredEntries = $derived(s.memory?.anchored ?? 0)
-  const queuedEntries = $derived(Math.max(0, s.memory?.unproven ?? totalEntries - anchoredEntries))
+  const anchorMode = $derived(s.anchorPolicy?.mode ?? 'auto')
+  const cadenceSec = $derived(s.anchorPolicy?.cadenceSec ?? 20)
+  const ringCirc = 2 * Math.PI * 6
+  const ringOffset = $derived(
+    queuedCount > 0 && anchorMode === 'auto'
+      ? ringCirc * (1 - Math.max(0, Math.min(cadenceSec, cadenceSec - countdownSec)) / cadenceSec)
+      : 0
+  )
 
   const listedByShard = $derived.by(() => {
     const m = new Map<string, State['market'][number]>()
     for (const l of s.market ?? []) m.set(l.shard, l)
     return m
   })
-  const matchedShards = $derived(new Set((s.claimable ?? []).map((c) => c.matchShard)))
 
-  // Remember lens state
+  // Memories state
   let rememberText = $state('')
   let rememberBusy = $state(false)
+  let originFilter = $state<'all' | 'mine' | 'bought'>('all')
   let filterOpen = $state(false)
   let searchQuery = $state('')
   let remoteFeed = $state<FeedFragment[] | null>(null)
@@ -112,27 +126,44 @@
   let importBusy = $state(false)
   let fileInputEl = $state<HTMLInputElement | null>(null)
 
-  // Anchor lens state
-  let anchoring = $state(false)
-
-  // Prove lens state
+  // Inline Ask & Cite drawer inside Memories (replaces separate Prove tab)
+  let askOpen = $state(false)
   let askQuery = $state('')
   let askBusy = $state(false)
   let askNoMatch = $state('')
-  let proving = $state(false)
 
-  // Verify lens state (standalone external verifier — zero duplicate local list!)
+  // Anchor timing controls & BRC-100 signing gate
+  let anchoring = $state(false)
+  let policyBusy = $state(false)
+  let proving = $state(false)
+  let brc100Prompt = $state<string | null>(null)
+  const brc100Gate = $derived(canSignWithBrc100(s.treasury.brc100, s.network))
+  $effect(() => {
+    if (brc100Gate.allowed) brc100Prompt = null
+  })
+
+  // Verify view state
   let verifyInput = $state('')
   let verifyBusy = $state(false)
   let verifyErr = $state('')
   let externalVerify = $state<{ data: VerifyReceiptPayload; token: string; url: string } | null>(null)
   let verifyPickerEl = $state<HTMLInputElement | null>(null)
 
-  // Market lens state (Storefront first so published Memory Cards shine!)
-  let marketQuery = $state('')
-  let marketMaxSats = $state('100')
+  const verifySamples = $derived.by(() => {
+    const list = s.receipts?.list ?? []
+    const spv = list.find((r) => r.token && !r.zkTier)
+    const g1 = list.find((r) => r.token && r.zkTier === 'gear1_plonk')
+    const g2 = list.find((r) => r.token && r.zkTier === 'gear2_groth16')
+    return [
+      spv?.token ? { id: 'spv', label: 'Standard SPV', token: spv.token } : null,
+      g1?.token ? { id: 'g1', label: 'Gear 1 · PLONK', token: g1.token } : null,
+      g2?.token ? { id: 'g2', label: 'Gear 2 · Groth16', token: g2.token } : null
+    ].filter((x): x is { id: string; label: string; token: string } => Boolean(x))
+  })
+
+  // Market dashboard highlight state & WASM tools catalog
+  let marketHighlightShard = $state('')
   let marketBusy = $state(false)
-  let marketTab = $state<'storefront' | 'requests' | 'deals' | 'tools'>('storefront')
   let boxes = $state<BoxCatalogItem[]>([])
 
   async function loadBoxes() {
@@ -181,68 +212,44 @@
     return () => clearTimeout(t)
   })
 
-  // Strictly unique human memories (no internal skills/WASM binaries or identical duplicates!)
-  const visibleFacts = $derived.by(() => {
+  const allCleanFacts = $derived.by(() => {
     const base = isFiltered && remoteFeed !== null ? remoteFeed : (s.feed ?? [])
     const q = searchQuery.trim().toLowerCase()
     const filtered = base.filter((f) => {
       if (isInternalToolRecord(f)) return false
       if (notebookFilter && f.shard !== notebookFilter) return false
       if (!q) return true
-      return `${f.shard} ${f.text}`.toLowerCase().includes(q)
+      return `${f.shard} ${f.text} ${f.purchase?.sellerHandle ?? ''} ${f.purchase?.offerTitle ?? ''}`.toLowerCase().includes(q)
     })
     return deduplicateFacts(filtered)
   })
 
-  const uniqueReceipts = $derived(deduplicateReceipts(s.receipts?.list ?? []))
-  const claimable = $derived(s.claimable ?? [])
-  const uniqueWants = $derived(deduplicateWants(s.net.unmatchedWants ?? []))
-  const listings = $derived(s.market ?? [])
-  const bounties = $derived(s.automation?.standingOrders ?? [])
-  const deals = $derived(s.automation?.deals ?? [])
-  const peers = $derived(s.net.peers ?? [])
-
-  function pickDefaultForMarketTab(tab: typeof marketTab) {
-    history = []
-    activeBox = null
-    if (tab === 'storefront') {
-      if (listings.length > 0) selected = { kind: 'market', sub: 'listing', id: listings[0].shard }
-      else if (claimable.length > 0) {
-        const c = claimable[0]
-        selected = { kind: 'market', sub: 'claim', id: c.id || c.bountyId || `${c.matchShard}#${c.matchSeq}` }
-      } else if (peers.length > 0) selected = { kind: 'market', sub: 'peer', id: peers[0].pub }
-      else selected = null
-    } else if (tab === 'requests') {
-      if (claimable.length > 0) {
-        const c = claimable[0]
-        selected = { kind: 'market', sub: 'claim', id: c.id || c.bountyId || `${c.matchShard}#${c.matchSeq}` }
-      } else if (uniqueWants.length > 0) selected = { kind: 'market', sub: 'want', id: uniqueWants[0].want.wantId }
-      else if (bounties.length > 0) selected = { kind: 'market', sub: 'bounty', id: bounties[0].orderId }
-      else selected = null
-    } else if (tab === 'deals') {
-      selected = deals.length > 0 ? { kind: 'market', sub: 'deal', id: deals[0].op } : null
-    } else if (tab === 'tools') {
-      selected = null
-      activeBox = boxes[0] ?? null
+  const originCounts = $derived.by(() => {
+    let bought = 0
+    let mine = 0
+    for (const grp of allCleanFacts) {
+      if (grp.fact.origin === 'bought') bought += 1
+      else mine += 1
     }
-  }
+    return { all: allCleanFacts.length, mine, bought }
+  })
 
-  // Auto-select the exact first visible item whenever lens changes
+  const visibleFacts = $derived.by(() => {
+    if (originFilter === 'bought') return allCleanFacts.filter((g) => g.fact.origin === 'bought')
+    if (originFilter === 'mine') return allCleanFacts.filter((g) => g.fact.origin !== 'bought')
+    return allCleanFacts
+  })
+
   let lastLens = $state<StageLens | null>(null)
   $effect(() => {
-    if (lens === lastLens && (selected !== null || activeBox !== null || lens === 'verify')) return
+    if (lens === lastLens && (selected !== null || lens !== 'memories')) return
     lastLens = lens
     history = []
-    activeBox = null
-    if (lens === 'remember' && visibleFacts.length > 0) {
+    if (lens === 'memories' && visibleFacts.length > 0) {
       selected = { kind: 'fact', shard: visibleFacts[0].fact.shard, seq: visibleFacts[0].fact.seq }
-    } else if (lens === 'anchor' && seals.length > 0) {
-      selected = { kind: 'seal', key: seals[0].key }
-    } else if (lens === 'prove' && uniqueReceipts.length > 0) {
-      selected = { kind: 'proof', key: receiptKey(uniqueReceipts[0].receipt), token: uniqueReceipts[0].receipt.token }
     } else if (lens === 'market') {
-      if (listings.length === 0 && claimable.length === 0 && uniqueWants.length > 0) marketTab = 'requests'
-      pickDefaultForMarketTab(marketTab)
+      void loadBoxes()
+      selected = null
     } else {
       selected = null
     }
@@ -278,6 +285,22 @@
     }
   })
 
+  async function setAnchorMode(mode: 'auto' | 'manual') {
+    if (policyBusy || anchorMode === mode) return
+    policyBusy = true
+    try {
+      const r = await operatorJSON<{ ok?: boolean; error?: string }>('POST', '/v1/anchor/policy', { mode }, 'Update anchor schedule')
+      if (!r || !r.ok) {
+        if (r) onToast(r.data.error ?? 'Could not update anchor schedule', true)
+        return
+      }
+      onToast(mode === 'auto' ? `Auto-seal enabled (${cadenceSec}s)` : 'Manual sealing enabled')
+      await onRefresh()
+    } finally {
+      policyBusy = false
+    }
+  }
+
   async function saveFact(e?: Event) {
     e?.preventDefault()
     const text = rememberText.trim()
@@ -295,10 +318,9 @@
         return
       }
       rememberText = ''
-      onFireWire('1-2')
       await onRefresh()
       if (r.data.seq) selectNode({ kind: 'fact', shard: r.data.shard || shard, seq: r.data.seq })
-      onToast('Saved · sealing automatically')
+      onToast(anchorMode === 'auto' ? 'Saved · sealing in next batch' : 'Saved as local draft')
     } finally {
       rememberBusy = false
     }
@@ -324,7 +346,6 @@
         return
       }
       importOpen = false
-      onFireWire('1-2')
       onToast(`Imported ${res.data.createdFragments ?? docs.length} items`)
       await onRefresh()
     } finally {
@@ -349,7 +370,6 @@
       }
       importSource = ''
       importOpen = false
-      onFireWire('1-2')
       onToast(`Imported ${res.data.createdFragments ?? 1} items`)
       await onRefresh()
     } finally {
@@ -389,22 +409,32 @@
 
   async function anchorShard(shard?: string) {
     if (anchoring) return
+    if (!brc100Gate.allowed) {
+      brc100Prompt =
+        brc100Gate.reason ??
+        'BRC-100 Wallet required to sign on-chain seals — connect to approve transactions.'
+      return
+    }
     const targets = shard
       ? [shard]
-      : Array.from(new Set((s.feed ?? []).filter((f) => !f.anchorTxid && !f.settled).map((f) => f.shard))).slice(0, 4)
-    if (targets.length === 0) targets.push('default')
+      : Array.from(new Set((s.feed ?? []).filter((f) => !f.anchorTxid && !f.settled).map((f) => f.shard))).slice(0, 6)
+    if (targets.length === 0) return
     anchoring = true
     try {
       for (const sh of targets) {
         const r = await operatorJSON('POST', '/v1/tools/anchor', { shard: sh }, `Seal ${prettyMemoryName(sh)}`)
         if (!r) return
+        if (r.status === 409) {
+          brc100Prompt = r.data.error ?? 'Connect BRC-100 Wallet to sign seals.'
+          return
+        }
         if (!r.ok) {
           onToast(r.data.error ?? 'Sealing failed', true)
           return
         }
       }
-      onFireWire('2-3')
-      onToast('Sealed in time')
+      brc100Prompt = null
+      onToast('Sealed & ready to prove')
       await onRefresh()
     } finally {
       anchoring = false
@@ -424,9 +454,8 @@
         return
       }
       const fname = downloadReceiptBundle(res.bundle, `${f.shard}-${f.seq}`)
-      onFireWire('3-4')
       await verifyBundleObject(res.bundle, false)
-      onToast(`Proof ready (${fname})`)
+      onToast(`Downloaded ${fname}`)
       await onRefresh()
     } finally {
       proving = false
@@ -440,15 +469,16 @@
     askBusy = true
     askNoMatch = ''
     try {
-      const rec = await postJSON<{ results?: Array<{ shard?: string; seq?: number; text?: string }>; error?: string }>(
-        '/v1/tools/recall',
-        { query: q, limit: 6 }
-      )
+      const rec = await postJSON<{
+        results?: Array<{ shard?: string; seq?: number; text?: string }>
+        items?: Array<{ shard?: string; seq?: number; text?: string }>
+        error?: string
+      }>('/v1/tools/recall', { query: q, limit: 6 })
       if (!rec.ok) {
         onToast(rec.data.error ?? 'Recall failed', true)
         return
       }
-      const hits = rec.data.results ?? []
+      const hits = rec.data.results ?? rec.data.items ?? []
       if (hits.length === 0) {
         askNoMatch = q
         return
@@ -466,10 +496,10 @@
       }
       const tok = ga.data.receiptToken
       askQuery = ''
-      onFireWire('3-4')
+      askOpen = false
       await onRefresh()
-      selectNode({ kind: 'proof', key: tok, token: tok })
-      onToast('Proof created')
+      selectNode({ kind: 'proof', key: tok, token: tok }, true)
+      onToast('Grounded proof created')
     } finally {
       askBusy = false
     }
@@ -492,6 +522,7 @@
         receiptToken?: string
         answer?: string
         truthNote?: string
+        verifiedSpans?: Array<{ start: number; end: number; sourceIndex: number; text?: string }>
         citations?: Array<{ shard: string; seq: number; anchorTxId?: string; blockHeight?: number; unanchoredDraft?: boolean; preview?: string }>
       }
       if (!r.ok && j.error) {
@@ -511,13 +542,15 @@
           receiptToken: j.receiptToken,
           citationsChecked: cites.length,
           citationsMined: cites.filter((c) => Boolean(c.anchorTxId) && !c.unanchoredDraft).length,
+          verifiedSpans: j.verifiedSpans,
           sources: cites.map((c, idx) => ({
             index: idx + 1,
             shard: c.shard,
             seq: c.seq,
             snippet: c.preview,
             settled: Boolean(c.blockHeight && c.blockHeight > 0),
-            anchorTxid: c.anchorTxId
+            anchorTxid: c.anchorTxId,
+            blockHeight: c.blockHeight
           })),
           receipt: { answer: j.answer, token: j.receiptToken }
         }
@@ -568,37 +601,62 @@
 
   async function askMarket(e?: Event, overrideQuestion?: string) {
     e?.preventDefault()
-    const q = (overrideQuestion ?? marketQuery).trim()
+    const q = (overrideQuestion ?? '').trim()
     if (!q || marketBusy) return
+    if (!brc100Gate.allowed) {
+      onToast(brc100Gate.reason ?? 'Connect BRC-100 Wallet to post buyer bids', true)
+      onOpenWalletSheet()
+      return
+    }
     marketBusy = true
     try {
-      const maxSats = Math.max(1, parseInt(marketMaxSats, 10) || 100)
       const r = await postJSON<{ ok?: boolean; mode?: string; error?: string }>('/v1/tools/buyCapsule', {
         question: q,
         domains: ['general'],
-        maxSats
+        maxSats: 150
       })
+      if (r.status === 409) {
+        onToast(r.data.error ?? 'Connect BRC-100 Wallet to sign', true)
+        onOpenWalletSheet()
+        return
+      }
       if (!r.ok || r.data.ok === false) {
         onToast(r.data.error ?? 'Market request failed', true)
         return
       }
-      marketQuery = ''
       askNoMatch = ''
-      onFireWire('4-5')
-      const isBounty = r.data.mode === 'bounty_posted' || r.data.mode === 'bounty'
-      onToast(isBounty ? 'Standing request posted to Market' : 'Verified knowledge acquired')
+      onToast('Buyer request posted to connected hubs')
       await onRefresh()
     } finally {
       marketBusy = false
     }
   }
 
+  function openShelfForShard(shard: string) {
+    marketHighlightShard = shard
+    onSelectLens('market')
+  }
+
+  function openMemoryInWorkspace(shard: string, seq?: number) {
+    originFilter = 'all'
+    if (notebookFilter && notebookFilter !== shard) onNotebookFilterChange('')
+    onSelectLens('memories')
+    const list = s.feed ?? []
+    const hit = (seq ? list.find((f) => f.shard === shard && f.seq === seq) : null) ?? list.find((f) => f.shard === shard)
+    if (hit) selectNode({ kind: 'fact', shard: hit.shard, seq: hit.seq })
+  }
+
+  function inspectReceiptInVerify(tok: string) {
+    if (!tok) return
+    verifyInput = tok
+    onSelectLens('verify')
+    void verifyTokenOrJson(tok)
+  }
+
   function isSelected(n: ThreadNode): boolean {
     if (!selected || !n || selected.kind !== n.kind) return false
     if (selected.kind === 'fact' && n.kind === 'fact') return selected.shard === n.shard && selected.seq === n.seq
-    if (selected.kind === 'seal' && n.kind === 'seal') return selected.key === n.key
     if (selected.kind === 'proof' && n.kind === 'proof') return selected.key === n.key
-    if (selected.kind === 'market' && n.kind === 'market') return selected.sub === n.sub && selected.id === n.id
     return false
   }
 </script>
@@ -630,9 +688,25 @@
   }}
 />
 
-{#if lens === 'verify'}
-  <!-- Dedicated, zero-duplication Verify portal (never repeats local proofs!) -->
-  <section class="verify-solo" aria-label="Verify external proof">
+{#if lens === 'playground'}
+  <PlaygroundView
+    {s}
+    {dockedApps}
+    {marketEnabled}
+    {theme}
+    onOpenMemory={openMemoryInWorkspace}
+    onInspectReceipt={inspectReceiptInVerify}
+    {onOpenAppsSheet}
+    {onRefreshDock}
+    onAskMarket={async (q) => {
+      onSelectLens('market')
+      await askMarket(undefined, q)
+    }}
+    {onRefresh}
+    {onToast}
+  />
+{:else if lens === 'verify'}
+  <section class="verify-solo" aria-label="Verify cryptographic proof">
     <form
       class="omnibar"
       onsubmit={(e) => {
@@ -640,23 +714,45 @@
         void verifyTokenOrJson(verifyInput)
       }}
     >
+      <label class="sr-only" for="verify-input">Proof code or receipt JSON</label>
       <input
+        id="verify-input"
         type="text"
         class="omni-in"
         bind:value={verifyInput}
-        placeholder="Paste a proof code (nektarr1.) or drop any .receipt.json file…"
+        placeholder="Paste a proof code (nektarr1.) or drop a .receipt.json file…"
         disabled={verifyBusy}
       />
       <button type="button" class="sub-btn" disabled={verifyBusy} onclick={() => verifyPickerEl?.click()}>
         Choose file
       </button>
       {#if verifyInput.trim()}
-        <button type="submit" class="omni-go" disabled={verifyBusy}>{verifyBusy ? '…' : 'Check'}</button>
+        <button type="submit" class="omni-go" disabled={verifyBusy}>{verifyBusy ? '…' : 'Verify'}</button>
       {/if}
     </form>
 
     {#if verifyErr}
       <p class="bad sm">{verifyErr}</p>
+    {/if}
+
+    {#if verifySamples.length > 0}
+      <div class="sample-row" role="group" aria-label="Sample local receipts">
+        <span class="mut sm">Inspect local proof:</span>
+        {#each verifySamples as sample, idx (sample.id)}
+          {#if idx > 0}<span class="mut sm" aria-hidden="true">·</span>{/if}
+          <button
+            type="button"
+            class="sample-btn"
+            class:active={externalVerify?.token === sample.token}
+            onclick={() => {
+              verifyInput = sample.token
+              void verifyTokenOrJson(sample.token)
+            }}
+          >
+            {sample.label}
+          </button>
+        {/each}
+      </div>
     {/if}
 
     {#if externalVerify}
@@ -665,26 +761,47 @@
         token={externalVerify.token}
         verifyUrl={externalVerify.url}
         stampAnimate
-        onOpenSource={(shard, seq) => {
-          onSelectLens('remember')
-          const hit = (s.feed ?? []).find((f) => f.shard === shard && (!seq || f.seq === seq))
-          if (hit) selectNode({ kind: 'fact', shard: hit.shard, seq: hit.seq })
-        }}
+        onOpenSource={(shard, seq) => openMemoryInWorkspace(shard, seq)}
         {onToast}
       />
     {:else}
       <button type="button" class="drop-area" onclick={() => verifyPickerEl?.click()}>
+        <svg viewBox="0 0 120 36" width="120" height="36" class="drop-chain" aria-hidden="true">
+          <line x1="26" y1="18" x2="52" y2="18" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3" />
+          <line x1="68" y1="18" x2="94" y2="18" stroke="currentColor" stroke-width="1.5" stroke-dasharray="3 3" />
+          <circle cx="18" cy="18" r="7" fill="none" stroke="currentColor" stroke-width="1.6" />
+          <circle cx="60" cy="18" r="7" fill="none" stroke="currentColor" stroke-width="1.6" />
+          <circle cx="102" cy="18" r="7" fill="none" stroke="currentColor" stroke-width="1.6" />
+        </svg>
         <strong>Drop a .receipt.json proof file here</strong>
-        <span>Checks origin, integrity, and Bitcoin time-stamp completely offline.</span>
+        <span>Verifies content integrity, Merkle inclusion, ZK attestations, and time-stamp offline.</span>
       </button>
     {/if}
   </section>
+{:else if lens === 'market' && marketEnabled}
+  <section class="market-solo" aria-label="Market dashboard">
+    <MarketDashboard
+      {s}
+      {boxes}
+      {anchoring}
+      highlightShard={marketHighlightShard}
+      onAnchorShard={(sh) => anchorShard(sh)}
+      onOpenMemory={openMemoryInWorkspace}
+      onOpenPolicySettings={onOpenSettingsSheet}
+      {onOpenWalletSheet}
+      {onRefresh}
+      {onToast}
+    />
+  </section>
 {:else}
   <div class="split">
-    <section class="list-col" aria-label="Workspace list">
-      {#if lens === 'remember'}
+    <section class="list-col" aria-label="Memories list">
+      {#if lens === 'memories'}
+        <!-- Capture Omnibar -->
         <form class="omnibar" onsubmit={saveFact}>
+          <label class="sr-only" for="remember-input">Remember a fact</label>
           <input
+            id="remember-input"
             type="text"
             class="omni-in"
             bind:value={rememberText}
@@ -694,12 +811,26 @@
           <button
             type="button"
             class="omni-ico"
+            class:on={askOpen}
+            onclick={() => { askOpen = !askOpen; if (askOpen) { filterOpen = false; importOpen = false } }}
+            title="Ask & cite across memories"
+            aria-label="Ask and cite"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path d="M9.5 9a2.5 2.5 0 1 1 3.8 2.1c-.8.5-1.3 1.1-1.3 2.1v.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <circle cx="12" cy="17.2" r="1" fill="currentColor" />
+              <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="omni-ico"
             class:on={filterOpen || Boolean(notebookFilter)}
-            onclick={() => (filterOpen = !filterOpen)}
-            title="Filter memories"
+            onclick={() => { filterOpen = !filterOpen; if (filterOpen) { askOpen = false; importOpen = false } }}
+            title="Search & filter memories"
             aria-label="Filter memories"
           >
-            <svg viewBox="0 0 24 24" width="15" height="15">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
               <circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="1.8" />
               <path d="M20 20l-3.5-3.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
             </svg>
@@ -708,11 +839,11 @@
             type="button"
             class="omni-ico"
             class:on={importOpen}
-            onclick={() => (importOpen = !importOpen)}
-            title="Import files, folder, or .nkt"
+            onclick={() => { importOpen = !importOpen; if (importOpen) { askOpen = false; filterOpen = false } }}
+            title="Import files, URL, or .nkt capsule"
             aria-label="Import"
           >
-            <svg viewBox="0 0 24 24" width="15" height="15">
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
               <path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
             </svg>
           </button>
@@ -721,9 +852,113 @@
           {/if}
         </form>
 
+        <!-- Compact Seal Heartbeat & Cadence Control (Auto 20s vs Manual + Seal Now) -->
+        <div class="seal-bar" role="region" aria-label="Anchor schedule">
+          <div class="sb-left">
+            {#if queuedCount > 0}
+              <svg viewBox="0 0 16 16" width="16" height="16" class="cadence-ring" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" class="cr-bg" />
+                {#if anchorMode === 'auto'}
+                  <circle cx="8" cy="8" r="6" class="cr-fg" stroke-dasharray={ringCirc} stroke-dashoffset={ringOffset} />
+                {/if}
+              </svg>
+              <span class="sb-status">
+                <strong class="amber num">{queuedCount} {queuedCount === 1 ? 'draft' : 'drafts'}</strong>
+                <span class="mut">
+                  {#if anchorMode === 'auto' && brc100Gate.allowed}
+                    · sealing in <span class="mono">{countdownSec}s</span>
+                  {:else if anchorMode === 'auto'}
+                    · awaiting BRC-100 signer
+                  {:else}
+                    · held locally
+                  {/if}
+                </span>
+              </span>
+            {:else}
+              <span class="sealed-dot" aria-hidden="true"></span>
+              <span class="sb-status mut">All memories sealed</span>
+            {/if}
+          </div>
+
+          <div class="sb-right">
+            <div class="seg" role="group" aria-label="Anchoring mode">
+              <button
+                type="button"
+                class:on={anchorMode === 'auto'}
+                aria-pressed={anchorMode === 'auto'}
+                disabled={policyBusy}
+                onclick={() => void setAnchorMode('auto')}
+              >
+                Auto {cadenceSec}s
+              </button>
+              <button
+                type="button"
+                class:on={anchorMode === 'manual'}
+                aria-pressed={anchorMode === 'manual'}
+                disabled={policyBusy}
+                onclick={() => void setAnchorMode('manual')}
+              >
+                Manual
+              </button>
+            </div>
+            {#if queuedCount > 0}
+              <button type="button" class="seal-now" disabled={anchoring} onclick={() => void anchorShard()}>
+                {anchoring ? 'Sealing…' : 'Seal now'}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if brc100Prompt && !brc100Gate.allowed}
+          <div class="brc-gate-bar" role="status" aria-live="polite">
+            <span class="bg-dot" aria-hidden="true"></span>
+            <span class="bg-txt sm">{brc100Prompt}</span>
+            <div class="bg-acts">
+              <button type="button" class="seal-now" onclick={onOpenWalletSheet}>Connect BRC-100</button>
+              <button type="button" class="bg-dismiss" onclick={() => (brc100Prompt = null)} aria-label="Dismiss wallet prompt">×</button>
+            </div>
+          </div>
+        {/if}
+
+        {#if askOpen}
+          <form class="sub-bar" onsubmit={askWithProof}>
+            <label class="sr-only" for="cross-ask">Ask across all memories</label>
+            <input
+              id="cross-ask"
+              type="text"
+              class="sub-in"
+              bind:value={askQuery}
+              placeholder="Ask a question across your memories to generate a grounded proof…"
+              disabled={askBusy}
+            />
+            <button type="submit" class="omni-go" disabled={askBusy || !askQuery.trim()}>
+              {askBusy ? '…' : 'Cite'}
+            </button>
+          </form>
+          {#if askNoMatch}
+            <div class="sub-bar">
+              <span class="mut sm">No local memory matched "{firstLine(askNoMatch, 44)}".</span>
+              {#if marketEnabled}
+                <button
+                  type="button"
+                  class="sub-btn accent"
+                  disabled={marketBusy}
+                  onclick={() => {
+                    const q = askNoMatch
+                    onSelectLens('market')
+                    void askMarket(undefined, q)
+                  }}
+                >
+                  Ask Market →
+                </button>
+              {/if}
+            </div>
+          {/if}
+        {/if}
+
         {#if filterOpen}
           <div class="sub-bar">
-            <input type="search" class="sub-in" bind:value={searchQuery} placeholder="Search memories…" />
+            <input type="search" class="sub-in" bind:value={searchQuery} placeholder="Search memories…" aria-label="Search memories" />
             {#if notebooks.length > 1}
               <select
                 class="sub-sel"
@@ -747,6 +982,7 @@
               class="sub-in"
               bind:value={importSource}
               placeholder="Paste URL or folder path…"
+              aria-label="Import source URL or path"
               onkeydown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
@@ -763,12 +999,45 @@
           </div>
         {/if}
 
+        <!-- Origin Scope Filter (All | Mine | Bought) -->
+        <div class="origin-bar" role="group" aria-label="Filter memories by origin">
+          <button
+            type="button"
+            class="ob-btn"
+            class:on={originFilter === 'all'}
+            aria-pressed={originFilter === 'all'}
+            onclick={() => (originFilter = 'all')}
+          >
+            All <span class="mono num">{originCounts.all}</span>
+          </button>
+          <button
+            type="button"
+            class="ob-btn"
+            class:on={originFilter === 'mine'}
+            aria-pressed={originFilter === 'mine'}
+            onclick={() => (originFilter = 'mine')}
+          >
+            Mine <span class="mono num">{originCounts.mine}</span>
+          </button>
+          <button
+            type="button"
+            class="ob-btn"
+            class:on={originFilter === 'bought'}
+            class:has-bought={originCounts.bought > 0}
+            aria-pressed={originFilter === 'bought'}
+            onclick={() => (originFilter = 'bought')}
+          >
+            Bought <span class="mono num">{originCounts.bought}</span>
+          </button>
+        </div>
+
+        <!-- Clean, Unboxed Memory Rows -->
         <div class="rows" role="listbox" aria-label="Saved memories">
           {#each visibleFacts as grp (`${grp.fact.shard}#${grp.fact.seq}`)}
             {@const f = grp.fact}
             {@const info = describeFact(f)}
-            {@const listing = marketEnabled ? listedByShard.get(f.shard) : undefined}
-            {@const wanted = marketEnabled && matchedShards.has(f.shard)}
+            {@const revCount = f.revisions?.length ?? 1}
+            {@const listed = listedByShard.get(f.shard)}
             {@const active = isSelected({ kind: 'fact', shard: f.shard, seq: f.seq })}
             <button
               type="button"
@@ -778,326 +1047,34 @@
               class:active
               onclick={() => selectNode({ kind: 'fact', shard: f.shard, seq: f.seq })}
             >
+              <span class="mem-glyph" class:sealed={info.sealed} class:draft={!info.sealed} aria-hidden="true"></span>
               <div class="mr-main">
-                <span class="mr-txt" class:dim={info.locked}>
-                  {#if info.locked}
-                    <svg viewBox="0 0 24 24" width="13" height="13" class="lock-ico" aria-hidden="true">
-                      <rect x="5" y="11" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8" />
-                      <path d="M8 11V7a4 4 0 0 1 8 0v4" fill="none" stroke="currentColor" stroke-width="1.8" />
-                    </svg>
-                  {/if}
-                  {info.title}
-                </span>
+                <span class="mr-txt" class:dim={info.locked}>{info.title}</span>
                 <span class="mr-sub">
-                  <span class="dot" class:ok={info.sealed} class:amber={info.broadcast}></span>
-                  <span>{prettyMemoryName(f.shard)}</span>
-                  {#if listing?.active}<span class="ok num">· On Market ({listing.offers || `${fmtSats(listing.priceSats ?? 0)} sats`})</span>{/if}
-                  {#if wanted}<span class="amber">· Buyer match</span>{/if}
-                  {#if grp.count > 1}<span class="num">· ×{grp.count}</span>{/if}
+                  {#if f.origin === 'bought'}
+                    <span class="bought-tag">Bought</span>
+                    {#if f.purchase?.sellerHandle}<span class="ok">· {f.purchase.sellerHandle}</span>{/if}
+                    {#if f.purchase?.priceSats}<span class="mono num">· {fmtSats(f.purchase.priceSats)}s</span>{/if}
+                    <span>· {prettyMemoryName(f.shard)}</span>
+                  {:else}
+                    <span>{prettyMemoryName(f.shard)}</span>
+                    <span class="mono">· v{revCount}</span>
+                    {#if f.activeBranch && f.activeBranch !== 'main'}<span class="amber mono">· {f.activeBranch}</span>{/if}
+                    {#if listed?.active}<span class="ok">· On Market</span>{/if}
+                  {/if}
+                  {#if !info.sealed}<span class="amber">· Draft</span>{/if}
                   {#if f.createdAt}<span>· {agoUnix(f.createdAt)}</span>{/if}
                 </span>
               </div>
             </button>
           {:else}
-            <div class="empty">Type anything above to save your first verifiable memory.</div>
-          {/each}
-        </div>
-      {:else if lens === 'anchor'}
-        <div class="omnibar static">
-          <span class="hb-txt">
-            {#if queuedEntries > 0}
-              <span class="amber num">{queuedEntries} waiting</span> · sealing automatically
-            {:else}
-              Everything sealed · automatic 20s sealing
-            {/if}
-          </span>
-          <button type="button" class="omni-go" disabled={anchoring} onclick={() => void anchorShard()}>
-            {anchoring ? 'Sealing…' : 'Seal now'}
-          </button>
-        </div>
-
-        <div class="rows" role="listbox" aria-label="Time-stamp seals">
-          {#each seals as b (b.key)}
-            {@const active = isSelected({ kind: 'seal', key: b.key })}
-            <button
-              type="button"
-              role="option"
-              aria-selected={active}
-              class="row"
-              class:active
-              onclick={() => selectNode({ kind: 'seal', key: b.key })}
-            >
-              <span class="dot" class:ok={b.settled} class:amber={!b.settled}></span>
-              <span class="row-txt">
-                {prettyMemoryName(b.repo)}
-                <span class="mut"> · {b.count} {b.count === 1 ? 'item' : 'items'}</span>
-              </span>
-              <span class="row-end">
-                {#if b.createdAt}<span class="cue">{agoUnix(b.createdAt)}</span>{/if}
-              </span>
-            </button>
-          {:else}
-            <div class="empty">No time-stamps sealed yet.</div>
-          {/each}
-        </div>
-      {:else if lens === 'prove'}
-        <form class="omnibar" onsubmit={askWithProof}>
-          <input
-            type="text"
-            class="omni-in"
-            bind:value={askQuery}
-            placeholder="Ask your memories to create a proof…"
-            disabled={askBusy}
-          />
-          {#if askQuery.trim()}
-            <button type="submit" class="omni-go" disabled={askBusy}>{askBusy ? '…' : 'Prove'}</button>
-          {/if}
-        </form>
-
-        {#if askNoMatch}
-          <div class="sub-bar">
-            <span class="mut sm">Nothing in your memories matched "{firstLine(askNoMatch, 48)}".</span>
-            {#if marketEnabled}
-              <button
-                type="button"
-                class="sub-btn accent"
-                disabled={marketBusy}
-                onclick={() => {
-                  const q = askNoMatch
-                  onSelectLens('market')
-                  void askMarket(undefined, q)
-                }}
-              >
-                Ask the Market →
-              </button>
-            {/if}
-          </div>
-        {/if}
-
-        <div class="rows" role="listbox" aria-label="Proof cards">
-          {#each uniqueReceipts as grp (receiptKey(grp.receipt))}
-            {@const r = grp.receipt}
-            {@const key = receiptKey(r)}
-            {@const active = isSelected({ kind: 'proof', key })}
-            <button
-              type="button"
-              role="option"
-              aria-selected={active}
-              class="row"
-              class:active
-              onclick={() => selectNode({ kind: 'proof', key, token: r.token })}
-            >
-              <span class="dot" class:ok={r.verdict === 'green' || r.anchored} class:amber={r.verdict !== 'red' && !r.anchored} class:bad={r.verdict === 'red'}></span>
-              <span class="row-txt">{firstLine(r.answer || `Citation from ${r.shards.map(prettyMemoryName).join(', ')}`, 100)}</span>
-              <span class="row-end">
-                {#if grp.count > 1}<span class="cue num">×{grp.count}</span>{/if}
-                {#if r.at}<span class="cue">{agoUnix(Math.floor(r.at / 1000))}</span>{/if}
-              </span>
-            </button>
-          {:else}
-            <div class="empty">Ask a question above or select any memory to create a proof.</div>
-          {/each}
-        </div>
-      {:else if lens === 'market' && marketEnabled}
-        <form class="omnibar" onsubmit={(e) => void askMarket(e)}>
-          <input
-            type="text"
-            class="omni-in"
-            bind:value={marketQuery}
-            placeholder="Ask the network for verified knowledge…"
-            disabled={marketBusy}
-          />
-          {#if marketQuery.trim()}
-            <input type="number" min="1" class="sats-mini" bind:value={marketMaxSats} title="Max sats" aria-label="Max sats" />
-            <button type="submit" class="omni-go" disabled={marketBusy}>{marketBusy ? '…' : 'Ask'}</button>
-          {/if}
-        </form>
-
-        <div class="quiet-tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={marketTab === 'storefront'}
-            class:on={marketTab === 'storefront'}
-            onclick={() => { marketTab = 'storefront'; pickDefaultForMarketTab('storefront') }}
-          >
-            Published ({listings.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={marketTab === 'requests'}
-            class:on={marketTab === 'requests'}
-            onclick={() => { marketTab = 'requests'; pickDefaultForMarketTab('requests') }}
-          >
-            Buyer requests ({claimable.length + uniqueWants.length + bounties.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={marketTab === 'deals'}
-            class:on={marketTab === 'deals'}
-            onclick={() => { marketTab = 'deals'; pickDefaultForMarketTab('deals') }}
-          >
-            Deals ({deals.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={marketTab === 'tools'}
-            class:on={marketTab === 'tools'}
-            onclick={() => { marketTab = 'tools'; void loadBoxes(); pickDefaultForMarketTab('tools') }}
-          >
-            Tools ({boxes.length})
-          </button>
-        </div>
-
-        {#if marketTab === 'storefront'}
-          {#if listings.length > 0}
-            <div class="card-grid" role="listbox" aria-label="Published Market cards">
-              {#each listings as l (l.shard)}
-                {@const active = isSelected({ kind: 'market', sub: 'listing', id: l.shard })}
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={active}
-                  class="shelf-card"
-                  class:active
-                  onclick={() => selectNode({ kind: 'market', sub: 'listing', id: l.shard })}
-                >
-                  <div class="sc-top">
-                    <span class="sc-title">
-                      <span class="dot" class:ok={l.active}></span>
-                      <strong>{prettyMemoryName(l.shard)}</strong>
-                    </span>
-                    <span class="sc-price num">{l.offers || `${fmtSats(l.priceSats ?? 0)} sats`}</span>
-                  </div>
-                  <div class="sc-meta">
-                    {#if l.grade}<span>Grade {l.grade}</span>{/if}
-                    <span>{l.records} {l.records === 1 ? 'record' : 'records'}</span>
-                    <span>{humanFreshness(l.freshnessClass)}</span>
-                    <span>{humanUsageRights(l.usageRights)}</span>
-                  </div>
-                  {#if l.domains?.length}
-                    <div class="sc-tags">
-                      {#each l.domains.slice(0, 4) as dom}<span>#{dom}</span>{/each}
-                    </div>
-                  {/if}
-                  {#if l.works > 0}
-                    <div class="sc-earned ok num">{l.works} {l.works === 1 ? 'sale' : 'sales'} · +{fmtSats(l.earned)} sats</div>
-                  {/if}
-                </button>
-              {/each}
+            <div class="empty">
+              {originFilter === 'bought'
+                ? 'No bought memories yet. Acquire an offer from the Market tab and it appears here immediately.'
+                : 'Type above to capture your first verifiable memory.'}
             </div>
-          {:else if peers.length > 0}
-            <div class="rows">
-              {#each peers as p (p.pub)}
-                {@const tr = trustLabelForPeer(s, p.pub)}
-                <button
-                  type="button"
-                  class="row"
-                  class:active={isSelected({ kind: 'market', sub: 'peer', id: p.pub })}
-                  onclick={() => selectNode({ kind: 'market', sub: 'peer', id: p.pub })}
-                >
-                  <span class="dot" class:ok={tr.tone === 'ok'} class:amber={tr.tone === 'amber'}></span>
-                  <span class="row-txt">{peerDisplayName(p)}</span>
-                  <span class="row-end"><span class="cue">{tr.label}</span></span>
-                </button>
-              {/each}
-            </div>
-          {:else}
-            <div class="empty">No memories published to Market yet. Select any memory in Remember to preview and publish it as a Market Card.</div>
-          {/if}
-        {:else if marketTab === 'requests'}
-          <div class="rows" role="listbox" aria-label="Buyer requests">
-            {#each claimable as c (c.id || c.bountyId || `${c.matchShard}#${c.matchSeq}`)}
-              {@const cid = c.id || c.bountyId || `${c.matchShard}#${c.matchSeq}`}
-              <button
-                type="button"
-                class="row"
-                class:active={isSelected({ kind: 'market', sub: 'claim', id: cid })}
-                onclick={() => selectNode({ kind: 'market', sub: 'claim', id: cid })}
-              >
-                <span class="dot ok"></span>
-                <span class="row-txt">{firstLine(c.question, 95)} <span class="ok">· match</span></span>
-                <span class="row-end"><span class="cue ok num">+{fmtSats(c.rewardSats || 50)}</span></span>
-              </button>
-            {/each}
-            {#each uniqueWants as grp (grp.want.wantId)}
-              {@const w = grp.want}
-              <button
-                type="button"
-                class="row"
-                class:active={isSelected({ kind: 'market', sub: 'want', id: w.wantId })}
-                onclick={() => selectNode({ kind: 'market', sub: 'want', id: w.wantId })}
-              >
-                <span class="dot amber"></span>
-                <span class="row-txt">{firstLine(w.query, 95)}</span>
-                <span class="row-end">
-                  {#if grp.count > 1}<span class="cue num">×{grp.count}</span>{/if}
-                  <span class="cue amber num">{fmtSats(w.maxSats)}</span>
-                </span>
-              </button>
-            {/each}
-            {#each bounties as o (o.orderId)}
-              <button
-                type="button"
-                class="row"
-                class:active={isSelected({ kind: 'market', sub: 'bounty', id: o.orderId })}
-                onclick={() => selectNode({ kind: 'market', sub: 'bounty', id: o.orderId })}
-              >
-                <span class="dot"></span>
-                <span class="row-txt">{firstLine(o.query || (o.domains ?? []).join(', '), 95)} <span class="mut">· my request</span></span>
-                <span class="row-end"><span class="cue num">{fmtSats(o.maxSats)}</span></span>
-              </button>
-            {/each}
-            {#if claimable.length === 0 && uniqueWants.length === 0 && bounties.length === 0}
-              <div class="empty">No open buyer requests right now.</div>
-            {/if}
-          </div>
-        {:else if marketTab === 'deals'}
-          <div class="rows" role="listbox" aria-label="Completed deals">
-            {#each deals as d (d.op)}
-              <button
-                type="button"
-                class="row"
-                class:active={isSelected({ kind: 'market', sub: 'deal', id: d.op })}
-                onclick={() => selectNode({ kind: 'market', sub: 'deal', id: d.op })}
-              >
-                <span class="dot" class:ok={d.role === 'seller'}></span>
-                <span class="row-txt">
-                  {d.role === 'seller' ? 'Sold' : 'Acquired'} · {firstLine(d.deliveredText || prettyMemoryName(d.shard || ''), 85)}
-                </span>
-                <span class="row-end">
-                  {#if d.priceSats}<span class="cue num" class:ok={d.role === 'seller'}>{d.role === 'seller' ? '+' : '-'}{fmtSats(d.priceSats)}</span>{/if}
-                  {#if d.at}<span class="cue">{agoMs(d.at)}</span>{/if}
-                </span>
-              </button>
-            {:else}
-              <div class="empty">No completed trades yet.</div>
-            {/each}
-          </div>
-        {:else}
-          <div class="rows" role="listbox" aria-label="Pay-per-call tools">
-            {#each boxes as b (b.name + b.version)}
-              <button
-                type="button"
-                class="row"
-                class:active={activeBox?.name === b.name}
-                onclick={() => {
-                  selected = null
-                  activeBox = b
-                }}
-              >
-                <span class="dot ok"></span>
-                <span class="row-txt">{b.name} <span class="mut">v{b.version}</span></span>
-                <span class="row-end"><span class="cue num">{fmtSats(b.callPriceSats)} sats</span></span>
-              </button>
-            {:else}
-              <div class="empty">No pay-per-call tools published yet.</div>
-            {/each}
-          </div>
-        {/if}
+          {/each}
+        </div>
       {/if}
     </section>
 
@@ -1108,11 +1085,12 @@
       canBack={history.length > 0}
       {marketEnabled}
       {externalVerify}
-      {activeBox}
       {proving}
       {anchoring}
       onBack={goBack}
       onNavigate={(next) => selectNode(next, true)}
+      onOpenShelf={openShelfForShard}
+      onOpenMemory={openMemoryInWorkspace}
       onProveFact={proveFact}
       onAnchorShard={(sh) => anchorShard(sh)}
       {onForgetFact}
@@ -1126,17 +1104,26 @@
   .hidden {
     display: none;
   }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
 
+  /* Verify Solo Portal */
   .verify-solo {
     max-width: 720px;
     margin: 0 auto;
-    padding: 1.8rem 1.4rem 3rem;
+    padding: 2rem 1.4rem 3.2rem;
     display: flex;
     flex-direction: column;
     gap: 1.15rem;
   }
   .drop-area {
-    padding: 3rem 1.5rem;
+    padding: 3.1rem 1.5rem;
     border: 1.5px dashed var(--line2);
     border-radius: var(--radius-lg);
     background: var(--surf);
@@ -1144,57 +1131,123 @@
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.55rem;
     cursor: pointer;
     transition: border-color 140ms var(--ease);
   }
   .drop-area:hover {
     border-color: var(--amber);
   }
+  .drop-chain {
+    color: var(--mut);
+    margin-bottom: 0.2rem;
+  }
   .drop-area span {
     font-size: var(--text-sm);
     color: var(--mut);
   }
+  .sample-row {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    padding: 0 0.2rem;
+  }
+  .sample-btn {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--amber);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .sample-btn:hover,
+  .sample-btn.active {
+    text-decoration: underline;
+    color: var(--ink);
+  }
+  .brc-gate-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+    padding: 0.55rem 0.75rem;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    border-radius: 9px;
+  }
+  .bg-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .bg-txt {
+    flex: 1;
+    min-width: 180px;
+    color: var(--ink2);
+  }
+  .bg-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    margin-left: auto;
+  }
+  .bg-dismiss {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0.1rem 0.25rem;
+  }
+  .bg-dismiss:hover {
+    color: var(--ink);
+  }
 
+  /* Market Full-Width Terminal */
+  .market-solo {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 1.15rem 1.4rem 3rem;
+  }
+
+  /* Split Workspace */
   .split {
     max-width: 1180px;
     margin: 0 auto;
-    padding: 1.2rem 1.4rem 3rem;
+    padding: 1.25rem 1.4rem 3rem;
     display: grid;
-    grid-template-columns: minmax(0, 1.45fr) minmax(320px, 0.95fr);
+    grid-template-columns: minmax(0, 1.32fr) minmax(360px, 1.08fr);
     gap: 0;
     align-items: start;
   }
 
   .list-col {
     min-width: 0;
-    padding-right: 1.4rem;
+    padding-right: 1.5rem;
     border-right: 1px solid var(--line);
     min-height: calc(100vh - 96px);
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
+    gap: 0.75rem;
   }
 
   .omnibar {
     display: flex;
     align-items: center;
     gap: 0.35rem;
-    padding: 0.25rem 0.35rem 0.25rem 0.8rem;
+    padding: 0.25rem 0.35rem 0.25rem 0.85rem;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: 10px;
   }
   .omnibar:focus-within {
     border-color: var(--line2);
-  }
-  .omnibar.static {
-    padding: 0.5rem 0.6rem 0.5rem 0.85rem;
-    justify-content: space-between;
-  }
-  .hb-txt {
-    font-size: var(--text-sm);
-    color: var(--mut);
   }
   .omni-in {
     flex: 1;
@@ -1219,6 +1272,7 @@
     border-radius: 7px;
     color: var(--mut);
     cursor: pointer;
+    flex-shrink: 0;
   }
   .omni-ico:hover,
   .omni-ico.on {
@@ -1227,7 +1281,7 @@
   }
   .omni-go {
     background: var(--amber);
-    color: #141110;
+    color: var(--on-amber);
     border: 0;
     border-radius: 7px;
     padding: 0.36rem 0.78rem;
@@ -1236,15 +1290,98 @@
     cursor: pointer;
     white-space: nowrap;
   }
-  .sats-mini {
-    width: 58px;
+  .omni-go:disabled {
+    opacity: 0.45;
+  }
+
+  /* Seal Heartbeat & Cadence Bar */
+  .seal-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    padding: 0.45rem 0.2rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .sb-left {
+    display: flex;
+    align-items: center;
+    gap: 0.48rem;
+    min-width: 0;
+  }
+  .sb-status {
+    font-size: var(--text-sm);
+  }
+  .cadence-ring {
+    transform: rotate(-90deg);
+    flex-shrink: 0;
+  }
+  .cr-bg {
+    fill: none;
+    stroke: var(--line2);
+    stroke-width: 1.7;
+  }
+  .cr-fg {
+    fill: none;
+    stroke: var(--amber);
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    transition: stroke-dashoffset 450ms linear;
+  }
+  .sealed-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .sb-right {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  /* Segmented Controls */
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px;
+    border-radius: 8px;
     background: var(--bg-deep);
     border: 1px solid var(--line);
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--mut);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 0.24rem 0.55rem;
     border-radius: 6px;
-    color: var(--ink2);
-    padding: 0.28rem 0.4rem;
-    font-size: var(--text-sm);
-    text-align: right;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .seg button.on {
+    background: var(--surf2);
+    color: var(--ink);
+    font-weight: 600;
+  }
+
+  .seal-now {
+    background: var(--amber);
+    color: var(--on-amber);
+    border: 0;
+    border-radius: 6px;
+    padding: 0.28rem 0.65rem;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seal-now:disabled {
+    opacity: 0.45;
   }
 
   .sub-bar {
@@ -1277,6 +1414,7 @@
     padding: 0.36rem 0.72rem;
     font-size: var(--text-sm);
     cursor: pointer;
+    white-space: nowrap;
   }
   .sub-btn:hover {
     border-color: var(--amber);
@@ -1287,70 +1425,102 @@
     color: var(--amber);
   }
 
-  .quiet-tabs {
+  /* Origin Filter Bar (All | Mine | Bought) */
+  .origin-bar {
     display: flex;
     align-items: center;
-    gap: 1rem;
-    padding: 0.15rem 0.2rem;
-    overflow-x: auto;
-    scrollbar-width: none;
+    gap: 0.3rem;
+    padding: 0.1rem 0.1rem 0.2rem;
   }
-  .quiet-tabs button {
-    background: none;
-    border: 0;
-    padding: 0.2rem 0;
-    color: var(--mut2);
-    font-size: var(--text-sm);
+  .ob-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 0.25rem 0.58rem;
+    color: var(--mut);
+    font-size: 12.5px;
     font-weight: 500;
     cursor: pointer;
-    white-space: nowrap;
+    transition: background-color 130ms var(--ease), color 130ms var(--ease), border-color 130ms var(--ease);
   }
-  .quiet-tabs button.on {
+  .ob-btn:hover {
+    color: var(--ink2);
+    background: var(--surf);
+  }
+  .ob-btn.on {
+    background: var(--surf);
+    border-color: var(--line2);
     color: var(--ink);
     font-weight: 600;
   }
+  .ob-btn.has-bought {
+    color: var(--ok);
+  }
+  .ob-btn span {
+    font-size: 11.5px;
+    opacity: 0.78;
+  }
+  .bought-tag {
+    color: var(--ok);
+    font-weight: 600;
+  }
 
-  /* Clean readable Memory rows (full thought readable on the left — never duplicated on the right!) */
+  /* Clean Unboxed List Rows (Zero left accent bars, zero tag soup) */
   .rows {
     display: flex;
     flex-direction: column;
     gap: 2px;
   }
   .mem-row {
-    position: relative;
     width: 100%;
+    display: grid;
+    grid-template-columns: 14px minmax(0, 1fr);
+    gap: 0.65rem;
+    align-items: start;
     padding: 0.78rem 0.85rem;
-    border: 0;
+    border: 1px solid transparent;
     border-radius: 9px;
     background: transparent;
     color: var(--ink);
     text-align: left;
     cursor: pointer;
-    transition: background-color 120ms var(--ease);
+    transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
   }
-  .mem-row:hover,
+  .mem-row:hover {
+    background: var(--row-hover);
+  }
   .mem-row.active {
     background: var(--surf);
+    border-color: var(--line2);
   }
-  .mem-row.active::before,
-  .row.active::before {
-    content: '';
-    position: absolute;
-    left: 0;
-    top: 9px;
-    bottom: 9px;
-    width: 2.5px;
-    border-radius: 2px;
-    background: var(--amber);
+
+  .mem-glyph {
+    width: 8px;
+    height: 8px;
+    margin-top: 6px;
+    border-radius: 50%;
+    justify-self: center;
   }
+  .mem-glyph.sealed {
+    background: var(--ok);
+  }
+  .mem-glyph.draft {
+    border: 1.8px solid var(--amber);
+    background: transparent;
+  }
+
   .mr-main {
     display: flex;
     flex-direction: column;
-    gap: 0.28rem;
+    gap: 0.24rem;
+    min-width: 0;
   }
   .mr-txt {
     font-size: var(--text-body);
-    line-height: 1.5;
+    line-height: 1.48;
     color: var(--ink);
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -1364,160 +1534,20 @@
   .mr-sub {
     display: flex;
     align-items: center;
-    gap: 0.42rem;
-    font-size: var(--text-sm);
-    color: var(--mut2);
-    flex-wrap: wrap;
-  }
-  .lock-ico {
-    vertical-align: -2px;
-    margin-right: 4px;
-    color: var(--mut2);
-  }
-
-  /* Market Storefront Shelf Cards */
-  .card-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
-  }
-  .shelf-card {
-    width: 100%;
-    padding: 0.95rem 1.05rem;
-    border-radius: var(--radius-lg);
-    border: 1px solid var(--line);
-    background: var(--surf);
-    color: var(--ink);
-    text-align: left;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 0.48rem;
-    transition: border-color 140ms var(--ease), background-color 140ms var(--ease);
-  }
-  .shelf-card:hover {
-    border-color: var(--line2);
-  }
-  .shelf-card.active {
-    border-color: var(--amber-line);
-    background: var(--surf2);
-  }
-  .sc-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-  }
-  .sc-title {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    font-size: 15px;
-  }
-  .sc-price {
-    font-size: var(--text-body);
-    font-weight: 700;
-    color: var(--amber);
-    white-space: nowrap;
-  }
-  .sc-meta {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.3rem 0.75rem;
-    font-size: var(--text-sm);
+    gap: 0.38rem;
+    font-size: 12.5px;
     color: var(--mut);
-  }
-  .sc-tags {
-    display: flex;
     flex-wrap: wrap;
-    gap: 0.35rem;
-  }
-  .sc-tags span {
-    font-size: var(--text-sm);
-    color: var(--ink2);
-    background: var(--bg-deep);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    padding: 0.08rem 0.45rem;
-  }
-  .sc-earned {
-    font-size: var(--text-sm);
-    font-weight: 500;
-  }
-
-  .row {
-    position: relative;
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
-    padding: 0.68rem 0.75rem;
-    border: 0;
-    border-radius: 8px;
-    background: transparent;
-    color: var(--ink);
-    text-align: left;
-    cursor: pointer;
-    transition: background-color 120ms var(--ease);
-  }
-  .row:hover,
-  .row.active {
-    background: var(--surf);
-  }
-  .dot {
-    width: 6.5px;
-    height: 6.5px;
-    border-radius: 50%;
-    background: var(--mut2);
-    flex-shrink: 0;
-  }
-  .dot.ok {
-    background: var(--ok);
-  }
-  .dot.amber {
-    background: var(--amber);
-  }
-  .dot.bad {
-    background: var(--bad);
-  }
-  .row-txt {
-    flex: 1;
-    min-width: 0;
-    font-size: var(--text-body);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .row-end {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex-shrink: 0;
-  }
-  .cue {
-    font-size: var(--text-sm);
-    color: var(--mut2);
-    white-space: nowrap;
-  }
-  .cue.ok {
-    color: var(--ok);
-  }
-  .cue.amber {
-    color: var(--amber);
   }
 
   .empty {
-    padding: 3rem 1rem;
-    text-align: center;
+    padding: 2.2rem 0.5rem;
     color: var(--mut);
-    font-size: var(--text-body);
+    font-size: var(--text-sm);
   }
 
   .sm {
     font-size: var(--text-sm);
-  }
-  .mut {
-    color: var(--mut);
   }
   .ok {
     color: var(--ok);
@@ -1528,11 +1558,17 @@
   .bad {
     color: var(--bad);
   }
+  .mut {
+    color: var(--mut);
+  }
 
   @media (max-width: 900px) {
+    .market-solo {
+      padding: 0.9rem 0.9rem 2.5rem;
+    }
     .split {
       grid-template-columns: 1fr;
-      padding: 1rem 1rem 2.5rem;
+      padding: 1rem 1rem 3rem;
     }
     .list-col {
       padding-right: 0;

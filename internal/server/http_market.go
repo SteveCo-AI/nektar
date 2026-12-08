@@ -242,14 +242,19 @@ func (a *App) handlePublicFaucet(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Profile     string                   `json:"profile,omitempty"` // easy | standard | secure
-		Preset      string                   `json:"preset"`
-		Domains     []string                 `json:"domains,omitempty"`
-		MaxPerDeal  uint64                   `json:"maxPerDeal,omitempty"`
-		MaxPerDay   uint64                   `json:"maxPerDay,omitempty"`
-		ZeroConfMax *uint64                  `json:"zeroConfMax,omitempty"`
-		Confirm     string                   `json:"confirm,omitempty"`
-		AIMatching  *market.AIMatchingPolicy `json:"aiMatching,omitempty"`
+		Profile         string                   `json:"profile,omitempty"` // easy | standard | secure
+		Preset          string                   `json:"preset"`
+		Roles           []string                 `json:"roles,omitempty"`
+		Domains         []string                 `json:"domains,omitempty"`
+		MaxPerDeal      uint64                   `json:"maxPerDeal,omitempty"`
+		MaxPerDay       uint64                   `json:"maxPerDay,omitempty"`
+		ZeroConfMax     *uint64                  `json:"zeroConfMax,omitempty"`
+		SortPreference  string                   `json:"sortPreference,omitempty"`
+		PIIScrubMode    string                   `json:"piiScrubMode,omitempty"`
+		RequireAnchored *bool                    `json:"requireAnchored,omitempty"`
+		KillSwitch      *bool                    `json:"killSwitch,omitempty"`
+		Confirm         string                   `json:"confirm,omitempty"`
+		AIMatching      *market.AIMatchingPolicy `json:"aiMatching,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -257,6 +262,20 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.mem.Chain().Mainnet() && in.Confirm != "I_UNDERSTAND" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet policy approval requires confirm=\"I_UNDERSTAND\""})
+		return
+	}
+	a.applyCedarPolicyPrefsPatch(in.SortPreference, in.PIIScrubMode, in.RequireAnchored)
+	if in.KillSwitch != nil && a.mkt != nil && a.mkt.Policy() != nil {
+		if err := a.mkt.Policy().SetKillSwitchChecked(*in.KillSwitch); err != nil { //nolint:contextcheck // spendpolicy has no ctx
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist kill switch: " + err.Error()})
+			return
+		}
+	}
+	// If only UI preferences (sortPreference / piiScrubMode / requireAnchored / killSwitch) were updated without policy cap/role changes:
+	if in.Profile == "" && in.Preset == "" && len(in.Roles) == 0 && len(in.Domains) == 0 && in.MaxPerDeal == 0 && in.MaxPerDay == 0 && in.ZeroConfMax == nil && in.AIMatching == nil {
+		policies, _ := a.mem.DB().ListOperatorPolicies()
+		a.BroadcastDashboardEvent("policy_updated")
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "activePolicy": a.buildActiveCedarPolicy(policies)})
 		return
 	}
 	tier := strings.TrimSpace(in.Profile)
@@ -268,10 +287,7 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unknown policy profile %q (use easy, standard, or secure)", in.Profile)})
 		return
 	}
-	preset := strings.TrimSpace(in.Preset)
-	if preset == "" {
-		preset = prof.Preset
-	}
+	preset := resolvePolicyPreset(in.Preset, in.Roles, prof.Preset)
 	aiPol := in.AIMatching
 	if aiPol == nil {
 		cp := prof.AIMatching
@@ -304,6 +320,50 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 	}
 	a.BroadcastDashboardEvent("policy_approved")
 	writeJSON(w, http.StatusOK, rec)
+}
+
+func (a *App) applyCedarPolicyPrefsPatch(sortPref, piiMode string, reqAnc *bool) {
+	if sortPref == "" && piiMode == "" && reqAnc == nil {
+		return
+	}
+	prefs := a.loadCedarPolicyPrefs()
+	if sortPref == "policy_fit" || sortPref == "best_price" || sortPref == "domain_first" {
+		prefs.SortPreference = sortPref
+	}
+	if piiMode == "redact" || piiMode == "block" {
+		prefs.PIIScrubMode = piiMode
+	}
+	if reqAnc != nil {
+		v := *reqAnc
+		prefs.RequireAnchored = &v
+	}
+	a.saveCedarPolicyPrefs(prefs)
+}
+
+func resolvePolicyPreset(explicitPreset string, roles []string, fallback string) string {
+	if p := strings.TrimSpace(explicitPreset); p != "" {
+		return p
+	}
+	if len(roles) > 0 {
+		hasBuyer, hasSeller := false, false
+		for _, r := range roles {
+			switch strings.ToLower(strings.TrimSpace(r)) {
+			case "buyer":
+				hasBuyer = true
+			case "seller":
+				hasSeller = true
+			}
+		}
+		switch {
+		case hasBuyer && hasSeller:
+			return "both"
+		case hasBuyer:
+			return "buyer"
+		case hasSeller:
+			return "seller"
+		}
+	}
+	return fallback
 }
 
 func (a *App) handleApprovalDecision(w http.ResponseWriter, r *http.Request) {

@@ -64,13 +64,13 @@
 <style>
   .overlay {
     position: fixed; inset: 0; z-index: 90;
-    background: rgb(0 0 0 / 65%); backdrop-filter: blur(4px);
+    background: var(--backdrop-strong); backdrop-filter: blur(4px);
     display: grid; place-items: center; padding: 1rem;
   }
   .modal {
     width: min(420px, 100%); background: var(--surf); border: 1px solid var(--line2);
     border-radius: var(--radius-lg); padding: 1.3rem; display: grid; gap: 0.85rem;
-    box-shadow: 0 24px 60px rgb(0 0 0 / 70%);
+    box-shadow: var(--shadow-card);
   }
   h3 { margin: 0; font-size: 16px; }
   .mut { margin: 0; color: var(--mut); font-size: var(--text-sm); line-height: 1.45; }
@@ -86,7 +86,7 @@
     border-radius: 8px; padding: 0.44rem 0.9rem; font: inherit; font-size: var(--text-sm); font-weight: 500; cursor: pointer;
   }
   .pri {
-    background: var(--amber); color: #161312; border: 0; border-radius: 8px;
+    background: var(--amber); color: var(--on-amber); border: 0; border-radius: 8px;
     padding: 0.44rem 1rem; font: inherit; font-size: var(--text-sm); font-weight: 600; cursor: pointer;
   }
   .pri:disabled { opacity: 0.45; }

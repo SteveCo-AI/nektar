@@ -83,7 +83,7 @@
     padding: 1.75rem;
     max-width: 420px;
     width: 100%;
-    box-shadow: 0 24px 60px rgb(0 0 0 / 65%);
+    box-shadow: var(--shadow-card);
     display: grid;
     gap: 1rem;
   }
@@ -129,7 +129,7 @@
     border: 0;
     border-radius: 8px;
     background: var(--amber);
-    color: #161312;
+    color: var(--on-amber);
     font-weight: 600;
     font-size: var(--text-body);
     cursor: pointer;

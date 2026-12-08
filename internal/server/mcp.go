@@ -43,9 +43,9 @@ func NewMCPServerWithToolbox(tb *Toolbox) *mcp.Server {
 }
 
 func registerMCPMemoryTools(srv *mcp.Server, tb *Toolbox) {
-	provenanceAppMeta := mcp.Meta{
+	groundedAppMeta := mcp.Meta{
 		"ui": map[string]any{
-			"resourceUri": MCPAppProvenanceURI,
+			"resourceUri": MCPAppGroundedAnswerURI,
 			"visibility":  []string{"model", "app"},
 		},
 	}
@@ -53,7 +53,7 @@ func registerMCPMemoryTools(srv *mcp.Server, tb *Toolbox) {
 	// --- 5 Core Provable Memory Tools (`memory` default profile) ---
 	addMCPToolWithMeta(srv, "recall",
 		"Search Memories using 3-way hybrid recall (BM25 + HNSW vectors + graph), time-travel (`atCommit`), or inspect a fragment's Knowledge DAG (`lineageSeq`). Omit `memory` to search across all readable Memories.",
-		provenanceAppMeta,
+		groundedAppMeta,
 		func(ctx context.Context, in MCPRecallInput) (any, error) { return tb.ExecRecallMECE(ctx, in) })
 
 	addMCPTool(srv, "remember",
@@ -62,12 +62,12 @@ func registerMCPMemoryTools(srv *mcp.Server, tb *Toolbox) {
 
 	addMCPToolWithMeta(srv, "groundedAnswer",
 		"Verify claims against recalled memory fragments (quote + Google Mangle Datalog), strip hallucinations, and issue a signed `nektarr1.*` Memory Receipt. Return `linkedAnswer` plus the `receipt:` / `verify:` footer.",
-		provenanceAppMeta,
+		groundedAppMeta,
 		func(ctx context.Context, in MCPGroundedAnswerInput) (any, error) { return tb.ExecGroundedAnswerMECE(ctx, in) })
 
 	addMCPToolWithMeta(srv, "verify",
 		"Verify any Memory Receipt (`nektarr1.*`) or Box Receipt (`nektarx1.*`), or generate SPV / MMR / selective-disclosure / BN254 PLONK ZK proofs (`action: receipt|spv|compact|consistency|fields|zk`).",
-		provenanceAppMeta,
+		groundedAppMeta,
 		func(ctx context.Context, in MCPVerifyInput) (any, error) { return tb.ExecVerifyMECE(ctx, in) })
 
 	addMCPTool(srv, "memory",

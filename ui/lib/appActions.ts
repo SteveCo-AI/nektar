@@ -1,4 +1,5 @@
 import type { MarketTapeEvent, StageLens, State, UtilitySheet } from './types'
+import type { ResolvedTheme, ThemePreference } from './theme'
 import { operatorFetch, postJSON } from './api'
 
 export function createAppEventSource(handlers: {
@@ -82,20 +83,33 @@ export async function decideApprovalAction(id: string, approve: boolean, deps: A
 export function buildAppCommands(ctx: {
   s: State | null
   marketEnabled: boolean
+  resolvedTheme: ResolvedTheme
   selectLens: (l: StageLens) => void
   openSheet: (sh: UtilitySheet) => void
   selectNotebook: (repo: string) => void
+  setTheme: (next: ThemePreference) => void
 }): AppCommandItem[] {
-  const { s, marketEnabled } = ctx
+  const { s, marketEnabled, resolvedTheme } = ctx
   const items: AppCommandItem[] = [
-    { id: 'l-remember', label: 'Remember · Saved memories', hint: 'Pipeline', run: () => ctx.selectLens('remember') },
-    { id: 'l-anchor', label: 'Anchor · Sealed batches', hint: 'Pipeline', run: () => ctx.selectLens('anchor') },
-    { id: 'l-prove', label: 'Prove · Ask & proof cards', hint: 'Pipeline', run: () => ctx.selectLens('prove') },
-    { id: 'l-verify', label: 'Verify · Check a proof file', hint: 'Pipeline', run: () => ctx.selectLens('verify') },
-    ...(marketEnabled ? [{ id: 'l-market', label: 'Market · Requests, listings & deals', hint: 'Pipeline', run: () => ctx.selectLens('market') }] : []),
+    { id: 'l-playground', label: 'Playground · Test hooked AI & memory grounding', hint: 'View', run: () => ctx.selectLens('playground') },
+    { id: 'l-memories', label: 'Memories · Knowledge, history & proofs', hint: 'View', run: () => ctx.selectLens('memories') },
+    ...(marketEnabled ? [{ id: 'l-market', label: 'Market · Live quote book, My Shelf & hubs', hint: 'View', run: () => ctx.selectLens('market') }] : []),
+    { id: 'l-verify', label: 'Verify · Inspect receipt or proof file', hint: 'View', run: () => ctx.selectLens('verify') },
     { id: 'sh-apps', label: 'Connected AI apps', hint: 'Sheet', run: () => ctx.openSheet('apps') },
     { id: 'sh-wallet', label: 'Wallet & safety limits', hint: 'Sheet', run: () => ctx.openSheet('wallet') },
     { id: 'sh-settings', label: 'Settings & network', hint: 'Sheet', run: () => ctx.openSheet('settings') },
+    {
+      id: 'theme-toggle',
+      label: resolvedTheme === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme',
+      hint: 'Theme',
+      run: () => ctx.setTheme(resolvedTheme === 'dark' ? 'light' : 'dark')
+    },
+    {
+      id: 'theme-system',
+      label: 'Theme · Follow System appearance',
+      hint: 'Theme',
+      run: () => ctx.setTheme('system')
+    },
     ...(s?.repos ?? []).slice(0, 12).map((r) => ({
       id: `nb:${r.repo}`,
       label: `Filter notebook: ${r.repo}`,

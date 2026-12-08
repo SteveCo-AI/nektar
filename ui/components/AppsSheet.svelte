@@ -260,7 +260,7 @@
   }
   .btn-pri {
     background: var(--amber);
-    color: #141110;
+    color: var(--on-amber);
     border: 0;
     border-radius: 7px;
     padding: 0.38rem 0.8rem;

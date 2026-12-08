@@ -373,6 +373,22 @@ func (tb *Toolbox) callGroundedAnswerTool(ctx context.Context, rawArgs json.RawM
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return nil, err
 	}
+	if len(in.Claims) == 0 {
+		var draft struct {
+			Question    string                  `json:"question,omitempty"`
+			DraftAnswer string                  `json:"draftAnswer,omitempty"`
+			Citations   []reasoning.FragmentRef `json:"citations,omitempty"`
+		}
+		if json.Unmarshal(rawArgs, &draft) == nil && strings.TrimSpace(draft.DraftAnswer) != "" && len(draft.Citations) > 0 {
+			in.Claims = []reasoning.Claim{{
+				Text:  strings.TrimSpace(draft.DraftAnswer),
+				Cites: draft.Citations,
+			}}
+			in.AllowUnanchoredDraft = true
+		} else if strings.TrimSpace(draft.Question) != "" {
+			return tb.RunPlaygroundLocal(ctx, draft.Question, "all", "")
+		}
+	}
 	return tb.ExecGroundedAnswer(ctx, in)
 }
 
@@ -664,6 +680,7 @@ func (tb *Toolbox) ExecRecall(ctx context.Context, in memory.RecallInput) (map[s
 	resp := map[string]any{
 		"shards":    shards,
 		"items":     items,
+		"results":   items,
 		"fragments": items,
 		"count":     len(items),
 	}

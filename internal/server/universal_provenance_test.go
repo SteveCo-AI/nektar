@@ -186,7 +186,7 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 		return out
 	}
 
-	// 1. tools/list MUST expose _meta.ui.resourceUri == ui://nektar/provenance.html on groundedAnswer and verifyReceipt.
+	// 1. tools/list MUST expose _meta.ui.resourceUri == ui://nektar/grounded-answer on groundedAnswer and verify.
 	listResp := mcpPost(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
 	resObj, _ := listResp["result"].(map[string]any)
 	tools, _ := resObj["tools"].([]any)
@@ -199,8 +199,8 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 		}
 		meta, _ := tm["_meta"].(map[string]any)
 		ui, _ := meta["ui"].(map[string]any)
-		if uri, _ := ui["resourceUri"].(string); uri != MCPAppProvenanceURI {
-			t.Fatalf("tool %s missing SEP-1865 resourceUri %q, got _meta=%+v", name, MCPAppProvenanceURI, meta)
+		if uri, _ := ui["resourceUri"].(string); uri != MCPAppGroundedAnswerURI {
+			t.Fatalf("tool %s missing SEP-1865 resourceUri %q, got _meta=%+v", name, MCPAppGroundedAnswerURI, meta)
 		}
 		if name == "groundedAnswer" {
 			foundGA = true
@@ -213,12 +213,12 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 		t.Fatalf("expected both groundedAnswer (%v) and verify (%v) with MCP App UI meta", foundGA, foundVR)
 	}
 
-	// 2. resources/read on ui://nektar/provenance.html MUST return self-contained text/html;profile=mcp-app with zero external scripts.
+	// 2. resources/read on ui://nektar/grounded-answer MUST return self-contained text/html;profile=mcp-app with zero external URLs.
 	readResp := mcpPost(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
 		"method":  "resources/read",
-		"params":  map[string]any{"uri": MCPAppProvenanceURI},
+		"params":  map[string]any{"uri": MCPAppGroundedAnswerURI},
 	})
 	readRes, _ := readResp["result"].(map[string]any)
 	contents, _ := readRes["contents"].([]any)
@@ -230,12 +230,13 @@ func TestMCPAppProvenanceSEP1865(t *testing.T) {
 		t.Fatalf("expected mimeType %q, got %q", MCPAppMIMEType, mime)
 	}
 	htmlDoc, _ := c0["text"].(string)
-	for _, want := range []string{"ui/initialize", "Dim AI phrasing", "arXiv:2506.13246", "v-word", "wordDiff"} {
+	for _, want := range []string{"ui/initialize", "v-phrase", "CORRELATED MEMORY", "ui/notifications/tool-result", "html.light", "ui/notifications/host-context-changed"} {
 		if !strings.Contains(htmlDoc, want) {
 			t.Fatalf("MCP App HTML missing expected feature %q", want)
 		}
 	}
-	if strings.Contains(htmlDoc, "https://") || strings.Contains(htmlDoc, "http://") {
+	strippedNS := strings.ReplaceAll(htmlDoc, "http://www.w3.org/2000/svg", "")
+	if strings.Contains(strippedNS, "https://") || strings.Contains(strippedNS, "http://") {
 		t.Fatalf("MCP App HTML MUST be 100%% self-contained with zero external URLs for strict CSP compliance")
 	}
 

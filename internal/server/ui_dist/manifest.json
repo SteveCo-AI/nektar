@@ -45,20 +45,24 @@
     ],
     "basketPermissions": [
       {
-        "basket": "nektar-anchors",
-        "description": "Track live Rúnar NektarAnchor memory shard singletons"
+        "basket": "nektar anchors",
+        "description": "Track live Rúnar NektarAnchor memory anchor singletons"
       },
       {
-        "basket": "nektar-vaults",
+        "basket": "nektar vaults",
         "description": "Track funded NektarAgentVault and NektarCheckpointBond covenants"
       },
       {
-        "basket": "nektar-escrows",
+        "basket": "nektar escrows",
         "description": "Track active DisclosureSale market escrow UTXOs"
       },
       {
-        "basket": "nektar-carriers",
+        "basket": "nektar record funding",
         "description": "Track PushDrop overlay carrier announcement slots"
+      },
+      {
+        "basket": "nektar fund",
+        "description": "Track Nektar funding outputs"
       }
     ]
   }

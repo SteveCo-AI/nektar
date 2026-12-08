@@ -64,6 +64,30 @@ func ShouldRequireAuth(listenAddr, publicURL, network string) bool {
 	return core.NormalizeNetwork(network) == "main"
 }
 
+// ShouldAllowLoopbackBRC100Auth reports whether a bare-metal loopback browser dashboard
+// may establish an operator browser session via its local BRC-100 wallet without requiring
+// manual bearer token paste or a single-use CLI pairing link.
+// Always returns false in containers, on non-loopback binds, behind reverse proxies,
+// or whenever explicit auth credentials/pubkeys are configured in the environment.
+func ShouldAllowLoopbackBRC100Auth(listenAddr, publicURL, envAPITok, envOpTok, envOpPub, envAllowedAgents string) bool {
+	if IsContainerEnv() || IsNonLoopbackListen(listenAddr) {
+		return false
+	}
+	if strings.TrimSpace(publicURL) != "" && !isLoopbackURL(publicURL) {
+		return false
+	}
+	if os.Getenv("NEKTAR_TRUST_PROXY") == "1" {
+		return false
+	}
+	if strings.TrimSpace(envAPITok) != "" ||
+		strings.TrimSpace(envOpTok) != "" ||
+		strings.TrimSpace(envOpPub) != "" ||
+		strings.TrimSpace(envAllowedAgents) != "" {
+		return false
+	}
+	return true
+}
+
 // ResolveOrGenerateTokens guarantees persistent mode-0600 http-token and operator-token
 // whenever auth is required without explicit env tokens. Explicit env tokens always win.
 // Returns an error instead of panicking on filesystem or CSPRNG failures.

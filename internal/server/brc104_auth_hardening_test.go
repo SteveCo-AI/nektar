@@ -297,3 +297,199 @@ func TestVerifyRouteRateLimited(t *testing.T) {
 		t.Fatal("expected HTTP 429 rate limit on /v1/verify burst")
 	}
 }
+
+func TestShouldAllowLoopbackBRC100Auth(t *testing.T) {
+	t.Setenv("NEKTAR_CONTAINER", "")
+	t.Setenv("NEKTAR_TRUST_PROXY", "")
+	if !ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "", "", "", "", "") {
+		t.Fatal("bare-metal loopback with no explicit env tokens should allow loopback BRC-100 auth")
+	}
+	if ShouldAllowLoopbackBRC100Auth("0.0.0.0:18420", "", "", "", "", "") {
+		t.Fatal("non-loopback listen must disable loopback BRC-100 auth")
+	}
+	if ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "https://agent.example.com", "", "", "", "") {
+		t.Fatal("non-loopback PublicURL must disable loopback BRC-100 auth")
+	}
+	if ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "", "explicit-api-tok", "", "", "") {
+		t.Fatal("explicit API token must disable loopback BRC-100 auth")
+	}
+	if ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "", "", "explicit-op-tok", "", "") {
+		t.Fatal("explicit operator token must disable loopback BRC-100 auth")
+	}
+	if ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "", "", "", "02abcd", "") {
+		t.Fatal("explicit OperatorPubKey must disable loopback BRC-100 auth")
+	}
+	t.Setenv("NEKTAR_TRUST_PROXY", "1")
+	if ShouldAllowLoopbackBRC100Auth("127.0.0.1:18420", "", "", "", "", "") {
+		t.Fatal("NEKTAR_TRUST_PROXY=1 must disable loopback BRC-100 auth")
+	}
+}
+
+func TestLoopbackBRC100AuthFlowAndGuards(t *testing.T) {
+	// 1. Disabled by default: POST /v1/auth/brc100 returns 403 Forbidden.
+	lockedApp, _ := newTestAuthApp(t, Config{
+		APIToken:      "agent-tok-1",
+		OperatorToken: "op-tok-2",
+	})
+	lockedSrv := httptest.NewServer(lockedApp.Handler())
+	defer lockedSrv.Close()
+
+	reqLocked, _ := http.NewRequest(http.MethodPost, lockedSrv.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqLocked.Header.Set("Content-Type", "application/json")
+	reqLocked.Header.Set("Origin", lockedSrv.URL)
+	reqLocked.Header.Set("X-Nektar-CSRF", "1")
+	respLocked, err := lockedSrv.Client().Do(reqLocked)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respLocked.Body.Close()
+	if respLocked.StatusCode != http.StatusForbidden {
+		t.Fatalf("disabled loopback BRC-100 POST = %d, want 403", respLocked.StatusCode)
+	}
+
+	// 2. Enabled on bare-metal loopback: rejects proxied, cross-origin, missing Origin, and missing CSRF requests.
+	app, _ := newTestAuthApp(t, Config{
+		ListenAddr:         "127.0.0.1:18420",
+		APIToken:           "auto-agent-tok",
+		OperatorToken:      "auto-op-tok",
+		LoopbackBRC100Auth: true,
+	})
+	ts := httptest.NewServer(app.Handler())
+	defer ts.Close()
+
+	// Missing Origin (raw non-browser call) -> 403
+	reqNoOrigin, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqNoOrigin.Header.Set("Content-Type", "application/json")
+	reqNoOrigin.Header.Set("X-Nektar-CSRF", "1")
+	r1, err := ts.Client().Do(reqNoOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing Origin POST /v1/auth/brc100 = %d, want 403", r1.StatusCode)
+	}
+
+	// Cross-origin -> 403
+	reqCross, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqCross.Header.Set("Content-Type", "application/json")
+	reqCross.Header.Set("Origin", "https://evil.example")
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqCross.Header.Set("X-Nektar-CSRF", "1")
+	r2, err := ts.Client().Do(reqCross)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-origin POST /v1/auth/brc100 = %d, want 403", r2.StatusCode)
+	}
+
+	// Proxied X-Forwarded-For -> 403
+	reqProxy, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqProxy.Header.Set("Content-Type", "application/json")
+	reqProxy.Header.Set("Origin", ts.URL)
+	reqProxy.Header.Set("X-Nektar-CSRF", "1")
+	reqProxy.Header.Set("X-Forwarded-For", "203.0.113.5")
+	r3, err := ts.Client().Do(reqProxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusForbidden {
+		t.Fatalf("proxied POST /v1/auth/brc100 = %d, want 403", r3.StatusCode)
+	}
+
+	// Missing X-Nektar-CSRF -> 403
+	reqNoCSRF, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqNoCSRF.Header.Set("Content-Type", "application/json")
+	reqNoCSRF.Header.Set("Origin", ts.URL)
+	r4, err := ts.Client().Do(reqNoCSRF)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusForbidden {
+		t.Fatalf("missing CSRF POST /v1/auth/brc100 = %d, want 403", r4.StatusCode)
+	}
+
+	// Valid same-origin loopback browser unlock -> 200 + opaque SameSite=Strict operator session cookie!
+	reqOK, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/auth/brc100", strings.NewReader(`{"auto":true}`))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Origin", ts.URL)
+	reqOK.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqOK.Header.Set("X-Nektar-CSRF", "1")
+	rOK, err := ts.Client().Do(reqOK)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cookies := rOK.Cookies()
+	rOK.Body.Close()
+	if rOK.StatusCode != http.StatusOK || len(cookies) == 0 {
+		t.Fatalf("valid loopback POST /v1/auth/brc100 status=%d cookies=%+v", rOK.StatusCode, cookies)
+	}
+	if !strings.HasPrefix(cookies[0].Value, browserSessionPrefix) || cookies[0].SameSite != http.SameSiteStrictMode || !cookies[0].HttpOnly {
+		t.Fatalf("expected opaque HttpOnly SameSite=Strict nektar_session cookie, got %+v", cookies[0])
+	}
+
+	// Session cookie unlocks /state and operator /v1/policies cleanly!
+	reqState, _ := http.NewRequest(http.MethodGet, ts.URL+"/state", nil)
+	reqState.AddCookie(cookies[0])
+	stResp, err := ts.Client().Do(reqState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stResp.Body.Close()
+	if stResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /state with BRC-100 loopback session = %d, want 200", stResp.StatusCode)
+	}
+	reqPol, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/policies", nil)
+	reqPol.AddCookie(cookies[0])
+	polResp, err := ts.Client().Do(reqPol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polResp.Body.Close()
+	if polResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/policies with BRC-100 loopback session = %d, want 200", polResp.StatusCode)
+	}
+}
+
+func TestRefreshDesktopBrc100SessionDetectsNetworkSwitch(t *testing.T) {
+	currentNet := "main"
+	mockDesktop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/getNetwork":
+			_, _ = w.Write([]byte(`{"network":"` + currentNet + `"}`))
+		case "/getPublicKey":
+			_, _ = w.Write([]byte(`{"publicKey":"0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockDesktop.Close()
+
+	app, _ := newTestAuthApp(t, Config{})
+	if err := app.saveBrc100Session(brc100SessionRecord{
+		Provider:      "BSV Desktop",
+		Endpoint:      mockDesktop.URL,
+		DesktopProbed: true,
+		WalletNetwork: "main",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Memory-network test node normalizes to "testnet", so initial "main" desktop wallet is mismatched.
+	st1 := app.buildBrc100WalletState(100, 100)
+	if st1.NetworkMatched {
+		t.Fatalf("expected mismatch while desktop=main and node=memory(testnet), got %+v", st1)
+	}
+
+	// Switch mock desktop wallet to "testnet" and force refresh -> must update immediately!
+	currentNet = "testnet"
+	app.refreshDesktopBrc100Session(context.Background(), true)
+	st2 := app.buildBrc100WalletState(100, 100)
+	if !st2.NetworkMatched || st2.WalletNetwork == nil || *st2.WalletNetwork != "testnet" {
+		t.Fatalf("expected live desktop network switch to testnet + NetworkMatched=true, got %+v", st2)
+	}
+}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -134,6 +135,52 @@ func (a *App) saveBrc100Session(rec brc100SessionRecord) error {
 	return a.mem.DB().SetJSON(brc100SessionKVKey, rec)
 }
 
+const brc100DesktopProbeTTL = 2 * time.Second
+
+// refreshDesktopBrc100Session re-probes a connected local BRC-100 desktop wallet (BSV Desktop /
+// Metanet Desktop) so switching networks inside the desktop wallet updates Nektar immediately.
+func (a *App) refreshDesktopBrc100Session(ctx context.Context, force bool) {
+	ch := a.mem.Chain()
+	sess := a.loadBrc100Session()
+	if sess.Disconnected || (!sess.DesktopProbed && ch.WalletMode() != "client") {
+		return
+	}
+	endpoint := firstNonEmpty(sess.Endpoint, nwallet.DefaultDesktopWireURL)
+	if !isLoopbackEndpointURL(endpoint) {
+		return
+	}
+
+	a.brcProbeMu.Lock()
+	if !force && time.Since(a.brcProbeAt) < brc100DesktopProbeTTL {
+		a.brcProbeMu.Unlock()
+		return
+	}
+	a.brcProbeAt = time.Now()
+	a.brcProbeMu.Unlock()
+
+	probe := nwallet.ProbeDesktopWallet(ctx, endpoint)
+	if probe.Available {
+		nextNet := normalizeBrcNet(probe.Network)
+		nextPub := firstNonEmpty(probe.IdentityPub, sess.IdentityPubKey, ch.IdentityPubHex())
+		if !sess.DesktopProbed || sess.WalletNetwork != nextNet || sess.IdentityPubKey != nextPub {
+			sess.DesktopProbed = true
+			sess.WalletNetwork = nextNet
+			sess.IdentityPubKey = nextPub
+			sess.LastConnectedAt = time.Now().UnixMilli()
+			_ = a.saveBrc100Session(sess)
+		}
+		return
+	}
+	if ch.WalletMode() != "client" && sess.DesktopProbed {
+		// Desktop wallet was closed while running embedded mode; fall back cleanly to local BRC-100 SQLite wallet.
+		sess.DesktopProbed = false
+		sess.Provider = "Embedded BRC-100"
+		sess.WalletNetwork = normalizeBrcNet(ch.Network())
+		sess.IdentityPubKey = ch.IdentityPubHex()
+		_ = a.saveBrc100Session(sess)
+	}
+}
+
 func (a *App) buildBrc100WalletState(balSpendable, balConfirmed uint64) Brc100WalletState {
 	ch := a.mem.Chain()
 	nodeNet := normalizeBrcNet(ch.Network())
@@ -216,12 +263,27 @@ func (a *App) handleWalletBrc100Connect(w http.ResponseWriter, r *http.Request) 
 
 	switch {
 	case probe.Available:
+		probeNet := normalizeBrcNet(probe.Network)
+		nodeNet := normalizeBrcNet(ch.Network())
+		resolvedEndpoint := firstNonEmpty(probe.WireURL, endpoint)
+		attachedPub := firstNonEmpty(probe.IdentityPub, ch.IdentityPubHex())
+		// Switch live signing to the external BRC-100 Desktop wallet whenever networks match on testnet/main!
+		if probeNet == nodeNet && ch.Network() != "memory" && ch.Network() != "regtest" {
+			pub, aErr := ch.AttachClientSigner(r.Context(), resolvedEndpoint)
+			if aErr != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": aErr.Error()})
+				return
+			}
+			if pub != "" {
+				attachedPub = pub
+			}
+		}
 		sess = brc100SessionRecord{
 			Provider:        provider,
-			Endpoint:        endpoint,
+			Endpoint:        resolvedEndpoint,
 			DesktopProbed:   true,
-			WalletNetwork:   normalizeBrcNet(probe.Network),
-			IdentityPubKey:  firstNonEmpty(probe.IdentityPub, ch.IdentityPubHex()),
+			WalletNetwork:   probeNet,
+			IdentityPubKey:  attachedPub,
 			Disconnected:    false,
 			LastConnectedAt: nowMs,
 		}
@@ -253,6 +315,9 @@ func (a *App) handleWalletBrc100Connect(w http.ResponseWriter, r *http.Request) 
 }
 
 func (a *App) handleWalletBrc100Disconnect(w http.ResponseWriter, _ *http.Request) {
+	if a.mem != nil && a.mem.Chain() != nil {
+		a.mem.Chain().DetachClientSigner()
+	}
 	sess := a.loadBrc100Session()
 	sess.Disconnected = true
 	if err := a.saveBrc100Session(sess); err != nil {

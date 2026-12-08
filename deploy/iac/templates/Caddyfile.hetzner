@@ -64,6 +64,11 @@ nektar.run {
 		header Cache-Control "no-cache"
 		file_server
 	}
+	@verify_static path /verify/ /verify/index.html
+	handle @verify_static {
+		root * /var/www/nektar
+		file_server
+	}
 	handle /verify* {
 		reverse_proxy 127.0.0.1:18430
 	}

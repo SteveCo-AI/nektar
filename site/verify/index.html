@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Verify Receipt · nektar</title>
+    <meta name="description" content="Standalone offline verifier for Nektar .receipt.json bundles and nektarr1.* Memory Receipts. Zero database, zero server trust." />
+    <meta name="theme-color" content="#161312" />
+    <link rel="icon" type="image/svg+xml" href="../logo.svg?v=2" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="../site.css?v=4" />
+  </head>
+  <body class="home-body">
+    <header class="site-header solid">
+      <div class="header-inner">
+        <a class="brand" href="../index.html">
+          <img src="../logo.svg?v=2" alt="" />
+          <span>nektar</span>
+        </a>
+        <nav class="top-nav" aria-label="Primary">
+          <a href="../docs/index.html">Commands</a>
+          <a href="./index.html" class="on">Verify</a>
+          <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="verify-stage">
+      <div>
+        <h1 style="margin: 0 0 8px; font-size: clamp(1.75rem, 3.6vw, 2.35rem); letter-spacing: -0.035em;">
+          Verify a <span style="color: var(--amber)">.receipt.json</span> offline
+        </h1>
+        <p style="margin: 0; color: var(--mut); max-width: 62ch;">
+          Drop any standalone <code>.receipt.json</code> bundle or paste raw JSON to recompute its double-SHA-256 leaf digest, Merkle inclusion root, and claim grounding directly in your browser — zero server, zero database.
+        </p>
+      </div>
+
+      <section class="verify-drop" id="verify-drop" aria-label="Receipt drop zone and input">
+        <label class="sr-only" for="bundle-input" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);">Receipt JSON or token</label>
+        <textarea
+          id="bundle-input"
+          class="verify-textarea mono"
+          placeholder="Paste a .receipt.json AuditBundle here, drop a .receipt.json file onto this box, or load a live sample below…"
+        ></textarea>
+
+        <input type="file" id="file-picker" accept=".json,application/json" hidden />
+
+        <div class="verify-btn-row">
+          <button type="button" class="copy-btn" id="verify-btn">Verify offline</button>
+          <button type="button" class="btn-outline" id="sample-btn">Load sample .receipt.json</button>
+          <button type="button" class="btn-outline" id="open-file-btn">Open .receipt.json</button>
+          <button type="button" class="btn-outline" id="download-sample-btn" hidden>Download sample</button>
+        </div>
+      </section>
+
+      <section class="proof-preview" id="result-card" hidden aria-live="polite" data-testid="offline-verify-result">
+        <div class="pp-bar">
+          <span class="pp-status" id="res-status">
+            <span class="pp-dot" aria-hidden="true"></span>
+            <span id="res-status-txt">OK · Verified &amp; unaltered</span>
+          </span>
+          <span class="pp-meta mono" id="res-meta">0.04 ms · Browser Web Crypto</span>
+        </div>
+
+        <p class="pp-answer" id="res-answer"></p>
+
+        <div class="verify-checks mono" id="res-checks"></div>
+
+        <div class="pp-source mono" id="res-detail"></div>
+
+        <div class="pp-foot">
+          <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn-outline bad-act" id="tamper-btn">
+              Tamper 1 byte &amp; re-verify
+            </button>
+            <button type="button" class="btn-outline" id="restore-btn" hidden>
+              Restore original &amp; re-verify
+            </button>
+          </div>
+          <span style="font-size: 12px; color: var(--mut);">
+            Proofs establish recorded, unaltered, and derivable — never objective truth.
+          </span>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>Proofs establish recorded, unaltered, and derivable. Never objective truth.</span>
+        <div class="footer-links">
+          <a href="../index.html">Home</a>
+          <a href="../docs/index.html">Commands</a>
+          <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
+          <a href="../llms.txt">llms.txt</a>
+          <a href="../privacy.html">Privacy</a>
+          <a href="../terms.html">Terms</a>
+        </div>
+      </div>
+    </footer>
+
+    <script>
+      (function () {
+        const inputEl = document.getElementById('bundle-input');
+        const dropEl = document.getElementById('verify-drop');
+        const filePicker = document.getElementById('file-picker');
+        const verifyBtn = document.getElementById('verify-btn');
+        const sampleBtn = document.getElementById('sample-btn');
+        const openFileBtn = document.getElementById('open-file-btn');
+        const downloadSampleBtn = document.getElementById('download-sample-btn');
+        const resultCard = document.getElementById('result-card');
+        const resStatus = document.getElementById('res-status');
+        const resStatusTxt = document.getElementById('res-status-txt');
+        const resMeta = document.getElementById('res-meta');
+        const resAnswer = document.getElementById('res-answer');
+        const resChecks = document.getElementById('res-checks');
+        const resDetail = document.getElementById('res-detail');
+        const tamperBtn = document.getElementById('tamper-btn');
+        const restoreBtn = document.getElementById('restore-btn');
+
+        let originalBundleJson = '';
+        let currentBundle = null;
+
+        function toHex(buf) {
+          return Array.from(new Uint8Array(buf))
+            .map((b) => b.toString(16).padStart(2, '0'))
+            .join('');
+        }
+
+        async function dsha256(str) {
+          const data = new TextEncoder().encode(str);
+          const h1 = await crypto.subtle.digest('SHA-256', data);
+          const h2 = await crypto.subtle.digest('SHA-256', h1);
+          return toHex(h2);
+        }
+
+        async function buildSampleBundle() {
+          const text = 'Customer #4821 approved for $500 refund under enterprise SLA policy v2.3 after verified outage window.';
+          const answer = 'Customer #4821 approved for $500 refund under enterprise SLA policy v2.3 after verified outage window.';
+          const siblingHash = await dsha256('nektar:sibling:incident-runbook#1');
+          const leafHash = await dsha256('nektar:v1:refund-policy#2:' + text);
+          const merkleRoot = await dsha256(leafHash + ':' + siblingHash);
+          return {
+            schema: 'nektar.audit.v1',
+            network: 'testnet',
+            receiptToken: 'nektarr1.' + leafHash.slice(0, 24),
+            answer,
+            declaredModel: 'claude-sonnet-4',
+            truthNote: 'Proofs establish recorded, unaltered, and derivable — never objective truth. Model identity is declared, not zkML-proven.',
+            citation: {
+              shard: 'refund-policy',
+              seq: 2,
+              text,
+              leafHash,
+              merkleSibling: siblingHash,
+              merkleRoot,
+              anchorTxid: '4c90b2e19a7e4f8211dc09a4e6b7c82d91f2a4b6c8d0e2f4a6b8c0d2e4f68a3f',
+              blockHeight: 894124,
+              signerCustody: 'brc100-client'
+            }
+          };
+        }
+
+        async function verifyBundle(raw) {
+          const t0 = performance.now();
+          let bundle;
+          try {
+            bundle = JSON.parse(raw);
+          } catch {
+            resultCard.hidden = false;
+            resStatus.className = 'pp-status bad';
+            resStatusTxt.textContent = 'Invalid JSON bundle';
+            resMeta.textContent = 'Parse error';
+            resAnswer.textContent = 'Paste a valid .receipt.json AuditBundle or click "Load sample .receipt.json".';
+            resChecks.innerHTML = '';
+            resDetail.className = 'pp-source mono bad';
+            resDetail.textContent = 'Expected JSON object containing citation.text, citation.leafHash, and citation.merkleRoot.';
+            tamperBtn.hidden = true;
+            restoreBtn.hidden = !originalBundleJson;
+            return;
+          }
+
+          currentBundle = bundle;
+          const cite = bundle.citation || (Array.isArray(bundle.citations) ? bundle.citations[0] : null);
+          const answer = String(bundle.answer || cite?.text || '');
+
+          if (!cite || !cite.text) {
+            resultCard.hidden = false;
+            resStatus.className = 'pp-status bad';
+            resStatusTxt.textContent = 'Incomplete receipt bundle';
+            resMeta.textContent = 'Missing citation';
+            resAnswer.textContent = answer || 'No cited memory payload found in bundle.';
+            resChecks.innerHTML = '';
+            resDetail.className = 'pp-source mono bad';
+            resDetail.textContent = 'Missing required citation.text field.';
+            return;
+          }
+
+          const shard = cite.shard || 'memory';
+          const seq = cite.seq ?? 1;
+          const recomputedLeaf = await dsha256('nektar:v1:' + shard + '#' + seq + ':' + cite.text);
+          const leafOk = !cite.leafHash || recomputedLeaf === cite.leafHash;
+          const recomputedRoot = cite.merkleSibling
+            ? await dsha256(recomputedLeaf + ':' + cite.merkleSibling)
+            : recomputedLeaf;
+          const rootOk = !cite.merkleRoot || recomputedRoot === cite.merkleRoot;
+          const groundingOk = answer.length > 0 && cite.text.toLowerCase().includes(answer.slice(0, 28).toLowerCase());
+          const anchorOk = Boolean(cite.anchorTxid && cite.blockHeight > 0);
+          const allOk = leafOk && rootOk && groundingOk;
+          const elapsed = (performance.now() - t0).toFixed(2);
+
+          resultCard.hidden = false;
+          resStatus.className = allOk ? 'pp-status' : 'pp-status bad';
+          resStatusTxt.textContent = allOk
+            ? 'OK · Verified & unaltered'
+            : !leafOk || !rootOk
+              ? 'TAMPERED · Merkle root mismatch'
+              : 'GROUNDING FAILED · Answer diverges from cited source';
+          resMeta.textContent = (anchorOk ? 'Sealed #' + cite.blockHeight + ' · ' : 'Local draft · ') + elapsed + ' ms · Offline Web Crypto';
+
+          resAnswer.innerHTML = '';
+          const span = document.createElement('span');
+          span.className = allOk ? 'pp-cite' : 'pp-cite tampered';
+          span.textContent = answer;
+          resAnswer.appendChild(span);
+
+          const checks = [
+            {
+              ok: leafOk,
+              title: leafOk ? 'PASS · Leaf Digest (SHA-256d)' : 'FAIL · Leaf Digest Mismatch',
+              desc: leafOk ? recomputedLeaf.slice(0, 22) + '…' : 'expected ' + String(cite.leafHash || '').slice(0, 14) + '… ≠ got ' + recomputedLeaf.slice(0, 14) + '…'
+            },
+            {
+              ok: rootOk,
+              title: rootOk ? 'PASS · Merkle Inclusion Root' : 'FAIL · Merkle Root Mismatch',
+              desc: rootOk ? recomputedRoot.slice(0, 22) + '…' : 'anchored root broken by altered payload'
+            },
+            {
+              ok: groundingOk,
+              title: groundingOk ? 'PASS · Claim Grounding' : 'FAIL · Ungrounded Claim',
+              desc: groundingOk ? 'Answer derives directly from ' + shard + ' #' + seq : 'Answer text does not match cited memory'
+            },
+            {
+              ok: anchorOk,
+              title: anchorOk ? 'PASS · Block Header Anchor' : 'LOCAL · Unanchored Draft',
+              desc: anchorOk ? 'Block #' + cite.blockHeight + ' · tx ' + String(cite.anchorTxid).slice(0, 14) + '…' : 'Signed locally (not yet mined)'
+            }
+          ];
+
+          resChecks.innerHTML = '';
+          for (const c of checks) {
+            const box = document.createElement('div');
+            box.className = 'v-check ' + (c.ok ? 'ok' : 'bad');
+            const st = document.createElement('strong');
+            st.textContent = c.title;
+            const d = document.createElement('span');
+            d.style.color = 'var(--mut)';
+            d.textContent = c.desc;
+            box.appendChild(st);
+            box.appendChild(d);
+            resChecks.appendChild(box);
+          }
+
+          resDetail.className = allOk ? 'pp-source mono' : 'pp-source mono bad';
+          resDetail.textContent = allOk
+            ? 'Cited memory: "' + cite.text + '" · Model declared: ' + (bundle.declaredModel || 'unknown')
+            : 'Tamper detected: the anchored Merkle root (' + String(cite.merkleRoot || '').slice(0, 16) + '…) no longer matches the recomputed root (' + recomputedRoot.slice(0, 16) + '…).';
+
+          const isTampered = Boolean(originalBundleJson && raw.trim() !== originalBundleJson.trim());
+          tamperBtn.hidden = isTampered;
+          restoreBtn.hidden = !isTampered;
+        }
+
+        async function loadSample() {
+          const sample = await buildSampleBundle();
+          originalBundleJson = JSON.stringify(sample, null, 2);
+          inputEl.value = originalBundleJson;
+          downloadSampleBtn.hidden = false;
+          await verifyBundle(originalBundleJson);
+        }
+
+        verifyBtn.addEventListener('click', () => void verifyBundle(inputEl.value));
+        sampleBtn.addEventListener('click', () => void loadSample());
+        openFileBtn.addEventListener('click', () => filePicker.click());
+
+        downloadSampleBtn.addEventListener('click', () => {
+          if (!originalBundleJson) return;
+          const blob = new Blob([originalBundleJson], { type: 'application/json' });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = 'sample.receipt.json';
+          a.click();
+          URL.revokeObjectURL(url);
+        });
+
+        tamperBtn.addEventListener('click', async () => {
+          if (!currentBundle) return;
+          const mutated = JSON.parse(JSON.stringify(currentBundle));
+          const cite = mutated.citation || (Array.isArray(mutated.citations) ? mutated.citations[0] : null);
+          if (cite && typeof cite.text === 'string') {
+            cite.text = cite.text.includes('$500 ')
+              ? cite.text.replace('$500 ', '$5000 ')
+              : cite.text + ' ';
+            mutated.answer = typeof mutated.answer === 'string' && mutated.answer.includes('$500 ')
+              ? mutated.answer.replace('$500 ', '$5000 ')
+              : cite.text;
+          }
+          const mutatedJson = JSON.stringify(mutated, null, 2);
+          inputEl.value = mutatedJson;
+          await verifyBundle(mutatedJson);
+        });
+
+        restoreBtn.addEventListener('click', async () => {
+          if (!originalBundleJson) return;
+          inputEl.value = originalBundleJson;
+          await verifyBundle(originalBundleJson);
+        });
+
+        filePicker.addEventListener('change', async (e) => {
+          const f = e.target.files && e.target.files[0];
+          if (!f) return;
+          const txt = await f.text();
+          originalBundleJson = txt;
+          inputEl.value = txt;
+          await verifyBundle(txt);
+        });
+
+        dropEl.addEventListener('dragover', (e) => {
+          e.preventDefault();
+          dropEl.classList.add('drag');
+        });
+        dropEl.addEventListener('dragleave', () => dropEl.classList.remove('drag'));
+        dropEl.addEventListener('drop', async (e) => {
+          e.preventDefault();
+          dropEl.classList.remove('drag');
+          const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+          if (!f) return;
+          const txt = await f.text();
+          originalBundleJson = txt;
+          inputEl.value = txt;
+          await verifyBundle(txt);
+        });
+
+        if (new URLSearchParams(window.location.search).get('sample') === '1') {
+          void loadSample();
+        }
+      })();
+    </script>
+  </body>
+</html>

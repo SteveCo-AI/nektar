@@ -13,6 +13,7 @@ import (
 )
 
 func (a *App) handleWalletSync(w http.ResponseWriter, r *http.Request) {
+	a.refreshDesktopBrc100Session(r.Context(), true)
 	rep, sErr := a.mem.Chain().SyncFull(r.Context())
 	upgraded, _ := a.mem.RefreshAnchorProofs(r.Context())
 	bal, _ := a.mem.Chain().Balance(r.Context())

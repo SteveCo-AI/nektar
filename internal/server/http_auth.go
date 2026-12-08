@@ -384,6 +384,158 @@ func (a *App) handleAuthSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "isOperator": isOp})
 }
 
+func isDirectLoopbackRequest(r *http.Request) bool {
+	if !isLoopbackRequest(r) {
+		return false
+	}
+	for _, hdr := range []string{"X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Host"} {
+		if strings.TrimSpace(r.Header.Get(hdr)) != "" {
+			return false
+		}
+	}
+	return r.Host == "" || isLoopbackHost(r.Host)
+}
+
+func (a *App) canLoopbackBRC100Auth(r *http.Request) bool {
+	return a.cfg.LoopbackBRC100Auth && isDirectLoopbackRequest(r)
+}
+
+func (a *App) handleAuthMode(w http.ResponseWriter, r *http.Request) {
+	ch := a.mem.Chain()
+	loopbackBRC100 := a.canLoopbackBRC100Auth(r)
+	resp := map[string]any{
+		"authRequired":   a.authConfigured(),
+		"loopbackBrc100": loopbackBRC100,
+		"walletMode":     ch.WalletMode(),
+		"network":        ch.Network(),
+	}
+	if loopbackBRC100 {
+		sess := a.loadBrc100Session()
+		ep := firstNonEmpty(sess.Endpoint, nwallet.DefaultDesktopWireURL)
+		probe := nwallet.ProbeDesktopWallet(r.Context(), ep)
+		resp["desktopAvailable"] = probe.Available
+		resp["desktopEndpoint"] = ep
+		if probe.Available && probe.Network != "" {
+			resp["desktopNetwork"] = normalizeBrcNet(probe.Network)
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (a *App) validateLoopbackBrowserOrigin(w http.ResponseWriter, r *http.Request) bool {
+	if !a.canLoopbackBRC100Auth(r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"ok":    false,
+			"error": "loopback BRC-100 browser unlock is disabled on this server",
+		})
+		return false
+	}
+	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+	if sfs == "cross-site" || sfs == "same-site" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "cross-site request blocked"})
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" || !a.isAllowedOrigin(origin, r) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "same-origin browser Origin header required"})
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("X-Nektar-CSRF")) != "1" {
+		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "missing X-Nektar-CSRF: 1 header"})
+		return false
+	}
+	return true
+}
+
+func (a *App) resolveLoopbackBRC100Auth(ctx context.Context, provider, endpoint string, auto bool) (authKind string, desktopAvail bool, errStatus int, errResp map[string]any) {
+	ch := a.mem.Chain()
+	prev := a.loadBrc100Session()
+	probe := nwallet.ProbeDesktopWallet(ctx, endpoint)
+	nowMs := time.Now().UnixMilli()
+
+	switch {
+	case probe.Available:
+		if !auto || !prev.Disconnected {
+			_ = a.saveBrc100Session(brc100SessionRecord{
+				Provider:        provider,
+				Endpoint:        endpoint,
+				DesktopProbed:   true,
+				WalletNetwork:   normalizeBrcNet(probe.Network),
+				IdentityPubKey:  firstNonEmpty(probe.IdentityPub, ch.IdentityPubHex()),
+				Disconnected:    false,
+				LastConnectedAt: nowMs,
+			})
+		}
+		return "brc100-desktop", true, 0, nil
+	case ch.WalletMode() == "client":
+		msg := firstNonEmpty(probe.Error, fmt.Sprintf("%s not reachable at %s — open your BRC-100 desktop wallet and retry", provider, endpoint))
+		return "", false, http.StatusBadRequest, map[string]any{"ok": false, "desktopRequired": true, "error": msg}
+	default:
+		if strings.TrimSpace(ch.IdentityPubHex()) == "" {
+			return "", false, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "local BRC-100 wallet identity unavailable"}
+		}
+		if !auto || (!prev.Disconnected && prev.IdentityPubKey == "") {
+			_ = a.saveBrc100Session(brc100SessionRecord{
+				Provider:        "Embedded BRC-100",
+				Endpoint:        endpoint,
+				DesktopProbed:   false,
+				WalletNetwork:   normalizeBrcNet(ch.Network()),
+				IdentityPubKey:  ch.IdentityPubHex(),
+				Disconnected:    false,
+				LastConnectedAt: nowMs,
+			})
+		}
+		return "brc100-embedded", false, 0, nil
+	}
+}
+
+func (a *App) handleAuthBRC100(w http.ResponseWriter, r *http.Request) {
+	if !a.validateLoopbackBrowserOrigin(w, r) {
+		return
+	}
+	var in struct {
+		Provider string `json:"provider"`
+		Endpoint string `json:"endpoint"`
+		Auto     bool   `json:"auto"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil && err != io.EOF {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	prev := a.loadBrc100Session()
+	endpoint := firstNonEmpty(strings.TrimSpace(in.Endpoint), prev.Endpoint, nwallet.DefaultDesktopWireURL)
+	if !isLoopbackEndpointURL(endpoint) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "BRC-100 endpoint must be loopback (127.0.0.1 / localhost)"})
+		return
+	}
+	provider := "BSV Desktop"
+	if strings.EqualFold(strings.TrimSpace(in.Provider), "Metanet Desktop") {
+		provider = "Metanet Desktop"
+	}
+
+	authKind, desktopAvail, errStatus, errResp := a.resolveLoopbackBRC100Auth(r.Context(), provider, endpoint, in.Auto)
+	if errStatus != 0 {
+		writeJSON(w, errStatus, errResp)
+		return
+	}
+
+	sessTok, err := a.createBrowserSession(true)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "session creation failed"})
+		return
+	}
+	a.setBrowserSessionCookie(w, r, sessTok)
+	bal, _ := a.mem.Chain().Balance(r.Context())
+	brc := a.buildBrc100WalletState(bal.SpendableSats, bal.ConfirmedSats)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"auth":             authKind,
+		"isOperator":       true,
+		"desktopAvailable": desktopAvail,
+		"brc100":           brc,
+	})
+}
+
 func (a *App) handlePair(w http.ResponseWriter, r *http.Request) {
 	sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
 	if sfs == "cross-site" || sfs == "same-site" {

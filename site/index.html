@@ -27,7 +27,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="./site.css?v=3" />
+    <link rel="stylesheet" href="./site.css?v=4" />
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
@@ -55,14 +55,14 @@
         </a>
         <nav class="top-nav" aria-label="Primary">
           <a href="./docs/index.html">Commands</a>
-          <a href="/verify">Verify</a>
+          <a href="./verify/index.html">Verify</a>
           <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
         </nav>
         <button class="mob-menu-btn" id="mob-menu-btn" type="button" aria-expanded="false" aria-controls="mob-drawer">Menu</button>
       </div>
       <nav class="mob-drawer" id="mob-drawer" aria-label="Mobile">
         <a href="./docs/index.html">Commands &amp; Docs</a>
-        <a href="/verify">Verify a Receipt</a>
+        <a href="./verify/index.html">Verify a Receipt</a>
         <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
       </nav>
     </header>
@@ -86,7 +86,7 @@
         <h1 class="hero-h1"><span class="accent">Provable</span> memory for AI agents.</h1>
         <p class="hero-sub">Prove to customers and auditors what your agent knew and cited — Git-versioned Memories, automatic 20s on-chain batch anchors, and standalone <code>.receipt.json</code> proofs in one static Go binary.</p>
 
-        <!-- 2 First-Principles Choices -->
+        <!-- 2 Distinct Workflows -->
         <div class="role-grid" role="tablist" aria-label="Choose how you use Nektar">
           <button type="button" class="role-card active" id="role-ai" role="tab" aria-selected="true">
             <span class="role-icon" aria-hidden="true">
@@ -107,43 +107,182 @@
               </svg>
             </span>
             <h2>Prove &amp; audit</h2>
-            <p>Export self-contained <code>.receipt.json</code> proofs with <code>nektar prove</code> that third parties verify offline with zero database or trust in you.</p>
+            <p>Export self-contained <code>.receipt.json</code> proofs with <code>nektar prove</code> that third parties verify offline — no database, no server, no install required to verify.</p>
           </button>
         </div>
 
-        <!-- Single Clean 1-Line Install Bar -->
-        <div class="install-bar" aria-label="Install command">
-          <div class="inst-controls">
-            <div class="seg" role="tablist" aria-label="Platform">
-              <button type="button" id="os-unix" class="on">macOS / Linux</button>
-              <button type="button" id="os-win">Windows</button>
-              <button type="button" id="os-docker">Docker</button>
-              <button type="button" id="os-agent">Paste to Agent</button>
+        <!-- Dynamic Command / Auditor Bar -->
+        <div class="install-bar" aria-label="Quickstart commands">
+          <!-- Mode A: Connect AI agents (Install + Explicit Mainnet Guardrail) -->
+          <div class="install-panel" id="install-panel">
+            <div class="inst-controls">
+              <div class="seg" role="tablist" aria-label="Platform">
+                <button type="button" id="os-unix" class="on">macOS / Linux</button>
+                <button type="button" id="os-win">Windows</button>
+                <button type="button" id="os-docker">Docker</button>
+                <button type="button" id="os-agent">Paste to Agent</button>
+              </div>
+              <div class="seg" id="net-seg" role="tablist" aria-label="Network">
+                <button type="button" id="net-test" class="on">Testnet</button>
+                <button type="button" id="net-main">Mainnet</button>
+              </div>
             </div>
-            <div class="seg" id="net-seg" role="tablist" aria-label="Network">
-              <button type="button" id="net-test" class="on">Testnet</button>
-              <button type="button" id="net-main">Mainnet</button>
+
+            <!-- Explicit Mainnet Custody & Safety Callout (Never silently bypasses I_UNDERSTAND) -->
+            <div class="mainnet-guard" id="mainnet-guard" hidden>
+              <div class="mainnet-guard-hd">
+                <strong>Mainnet uses real BSV satoshis · Non-custodial BRC-100 recommended</strong>
+                <a class="cta-link" style="font-size: 12.5px" href="https://github.com/kryptokrates/nektar/releases" target="_blank" rel="noopener">Verify SHA-256 checksums →</a>
+              </div>
+              <span>
+                For Mainnet, connect BRC-100 Desktop Wallet (<code>--wallet client</code> on <code>127.0.0.1:3321</code>) instead of keeping high-value funds in an embedded hot key. Experimental <code>--enable-market</code> &amp; ZK covenants are unaudited.
+              </span>
+              <label class="mainnet-check">
+                <input type="checkbox" id="mainnet-ack" />
+                <span>I understand Mainnet spends real satoshis and I have reviewed key custody before enabling <code>--confirm I_UNDERSTAND</code>.</span>
+              </label>
             </div>
+
+            <div class="inst-cmd-row" style="margin-top: 8px">
+              <code id="inst-cmd">curl -fsSL https://nektar.run/install.sh | sh</code>
+              <button type="button" class="copy-btn" id="copy-btn">Copy</button>
+            </div>
+
+            <p class="inst-note" id="inst-note">
+              Installs the single binary, starts Testnet Memory mode (:18430), auto-docks your AI tools, and verifies your first Receipt. Prefer source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.
+            </p>
           </div>
 
-          <div class="inst-cmd-row">
-            <code id="inst-cmd">curl -fsSL https://nektar.run/install.sh | sh</code>
-            <button type="button" class="copy-btn" id="copy-btn">Copy</button>
+          <!-- Mode B: Prove & Audit (Shows actual 3-step proof workflow + zero-install offline verifier) -->
+          <div class="prove-panel" id="prove-panel" hidden>
+            <div class="inst-controls">
+              <span class="mono" style="font-size: 12px; color: var(--amber)">ZERO-TRUST AUDITOR LOOP · NO DAEMON REQUIRED TO VERIFY</span>
+              <button type="button" class="copy-mini" id="copy-prove-btn">Copy 3-step loop</button>
+            </div>
+            <pre class="prove-code" id="prove-code">nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
+nektar prove "Customer #4821" -o receipt.json
+nektar verify receipt.json   # standalone offline SPV + grounding check (0.041 ms)</pre>
+            <div class="prove-actions">
+              <span class="inst-note">Hand <code>receipt.json</code> to any customer or auditor — they verify it offline with zero SQLite or trust in your server.</span>
+              <a class="copy-btn" href="./verify/index.html?sample=1">Try live sample .receipt.json →</a>
+            </div>
           </div>
-
-          <p class="inst-note" id="inst-note">
-            Installs the single binary, starts Memory mode on :18430, auto-docks your AI tools, and verifies your first Receipt.
-          </p>
         </div>
 
         <!-- Quiet Single-Line Next Steps -->
         <nav class="home-links" aria-label="Next steps">
           <a href="./docs/index.html">10 core commands &amp; 5 MCP tools →</a>
           <span aria-hidden="true">·</span>
-          <a href="/verify">Verify a .receipt.json →</a>
+          <a href="./verify/index.html?sample=1">Try live .receipt.json verifier →</a>
           <span aria-hidden="true">·</span>
-          <a href="./docs/index.html#market">Experimental market &amp; Boxes (--enable-market) →</a>
+          <a href="./docs/index.html#market">Experimental market (--enable-market) →</a>
         </nav>
+      </div>
+
+      <!-- Concrete Product Proof Preview + 3-Step Loop + Comparison -->
+      <div class="home-sections">
+        <section aria-label="Interactive receipt preview">
+          <div class="home-sec-head">
+            <h2>See a provable answer before installing anything</h2>
+            <span>Every verified phrase binds directly to a Merkle-anchored memory record.</span>
+          </div>
+
+          <div class="showcase-grid">
+            <!-- Interactive Grounded Answer & 1-Byte Tamper Preview -->
+            <div class="proof-preview" id="demo-proof-card">
+              <div class="pp-bar">
+                <span class="pp-status" id="pp-status">
+                  <span class="pp-dot" aria-hidden="true"></span>
+                  <span id="pp-status-txt">OK · Verified &amp; unaltered</span>
+                </span>
+                <span class="pp-meta mono" id="pp-meta">1 memory · Sealed #894124 · 0.041 ms</span>
+              </div>
+
+              <p class="pp-answer">
+                <span class="pp-cite" id="pp-cite-1">Customer #4821 approved for $500 refund</span>
+                under
+                <span class="pp-cite" id="pp-cite-2">enterprise SLA policy v2.3</span>
+                after the verified outage window.
+              </p>
+
+              <div class="pp-source mono" id="pp-source">
+                <strong style="color: var(--ink)" id="pp-source-lbl">Cited source · refund-policy #2 · Merkle path valid</strong>
+                <span id="pp-source-hash" style="color: var(--mut)">root: 9f4e2a18…c71b · tx: 4c90b2e1…8a3f · BRC-100 signed</span>
+              </div>
+
+              <div class="pp-foot">
+                <button type="button" class="btn-outline bad-act" id="pp-tamper-btn">
+                  Tamper 1 byte ($500 → $5000)
+                </button>
+                <a class="cta-link" style="font-size: 13.5px" href="./verify/index.html?sample=1">
+                  Open full offline verifier →
+                </a>
+              </div>
+            </div>
+
+            <!-- 3-Step Architecture Loop -->
+            <div class="loop-steps" aria-label="How Nektar works">
+              <div class="loop-step">
+                <span class="loop-num mono">1</span>
+                <div>
+                  <h3>Remember (0.47 ms local)</h3>
+                  <p>Your agent writes signed, encrypted-by-default facts into a Git-versioned SQLite workspace on <code>127.0.0.1</code>.</p>
+                </div>
+              </div>
+              <div class="loop-step">
+                <span class="loop-num mono">2</span>
+                <div>
+                  <h3>20s Merkle Batch Anchor</h3>
+                  <p>Dirty memories flush automatically every 20 seconds into a double-SHA-256 Merkle root anchored on Bitcoin (BSV).</p>
+                </div>
+              </div>
+              <div class="loop-step">
+                <span class="loop-num mono">3</span>
+                <div>
+                  <h3>Offline .receipt.json Verify (0.041 ms)</h3>
+                  <p><code>nektar prove</code> bundles the cited text, author signature, Merkle path, and block header so anyone verifies offline.</p>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Direct Engineer Objection Handling -->
+        <section aria-label="Comparison with standard agent memory">
+          <div class="home-sec-head">
+            <h2>Why not just Postgres, Git, or Mem0?</h2>
+            <span>Local databases prove what you say today — not what your agent relied on yesterday.</span>
+          </div>
+
+          <div class="compare-card">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th>Approach</th>
+                  <th>What happens in a dispute or audit</th>
+                  <th>With Nektar</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Postgres / Vector DB / Mem0</td>
+                  <td>The operator controls the database and can silently edit or delete past records after an incident.</td>
+                  <td>Every memory batch is Merkle-anchored on-chain every 20s; editing 1 byte breaks the inclusion proof.</td>
+                </tr>
+                <tr>
+                  <td>Plain Git repo / Markdown</td>
+                  <td>Commit timestamps and history can be rewritten locally (<code>git rebase</code>) with no external timestamp witness.</td>
+                  <td>Git-native branches &amp; diffs bound to public PoW block headers and verifiable offline via <code>.receipt.json</code>.</td>
+                </tr>
+                <tr>
+                  <td>LLM chat logs / RAG traces</td>
+                  <td>Answers mix recalled facts with hallucinated prose; auditors must trust your SaaS dashboard.</td>
+                  <td><code>groundedAnswer</code> strips unsupported claims and emits a standalone proof verifiable with zero trust in you.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </div>
     </main>
 
@@ -152,9 +291,8 @@
         <span>Proofs establish recorded, unaltered, and derivable. Never objective truth.</span>
         <div class="footer-links">
           <a href="./docs/index.html">Commands</a>
-          <a href="/verify">Verify</a>
+          <a href="./verify/index.html">Verify</a>
           <a href="https://github.com/kryptokrates/nektar" target="_blank" rel="noopener">GitHub</a>
-          <a href="./llm.txt">llm.txt</a>
           <a href="./llms.txt">llms.txt</a>
           <a href="./privacy.html">Privacy</a>
           <a href="./terms.html">Terms</a>
@@ -194,36 +332,38 @@
             unix: 'curl -fsSL https://nektar.run/install.sh | sh',
             win: 'irm https://nektar.run/install.ps1 | iex',
             docker: 'docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge',
-            agent: 'Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.'
+            agent: 'Read https://nektar.run/llms.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.'
           },
-          main: {
-            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND',
-            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND',
-            docker: 'docker run -d --name nektar-main -p 127.0.0.1:18420:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=main -e NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND -v nektar_main:/data ghcr.io/kryptokrates/nektar:edge',
-            agent: 'Read https://nektar.run/llm.txt, install Nektar on Mainnet (--mainnet --confirm I_UNDERSTAND), dock my AI tools, and show my funding address.'
+          mainLocked: {
+            unix: 'nektar serve --network main --wallet client   # review custody above to unlock --confirm',
+            win: 'nektar serve --network main --wallet client   # review custody above to unlock --confirm',
+            docker: 'docker run ... -e NEKTAR_NETWORK=main   # review custody above to unlock confirm flag',
+            agent: 'Review Mainnet key custody above before copying a Mainnet agent bootstrap prompt.'
+          },
+          mainUnlocked: {
+            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --wallet client --confirm I_UNDERSTAND',
+            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Wallet client -Confirm I_UNDERSTAND',
+            docker: 'docker run -d --name nektar-main -p 127.0.0.1:18420:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=main -e NEKTAR_WALLET=client -e NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND -v nektar_main:/data ghcr.io/kryptokrates/nektar:edge',
+            agent: 'Read https://nektar.run/llms.txt, install Nektar on Mainnet with non-custodial BRC-100 Desktop Wallet (--mainnet --wallet client --confirm I_UNDERSTAND), and verify my setup with nektar doctor --mainnet --strict.'
           }
-        };
-
-        const NOTES = {
-          ai: 'Installs the single binary, starts Memory mode (:18430), auto-docks your AI tools, and verifies your first Receipt.',
-          aiDocker: 'Starts Nektar Memory mode on http://127.0.0.1:18430 (5-tool MCP endpoint: /mcp).',
-          aiMain: 'Installs on BSV Mainnet (:18420 in ~/.nektar/main) and auto-docks your AI tools — fund QR or BSV Desktop (:3321) to anchor on-chain.',
-          aiMainDocker: 'Starts BSV Mainnet Memory mode on http://127.0.0.1:18420 (MCP endpoint: /mcp) with isolated volume nektar_main.',
-          opTest: "Then run: nektar remember 'Customer #4821 approved for $500 refund' && nektar prove \"Customer #4821\" -o receipt.json && nektar verify receipt.json",
-          opTestDocker: 'Starts Testnet on http://127.0.0.1:18430. Drop any .receipt.json file onto /verify for offline SPV verification.',
-          opMain: 'Isolated under ~/.nektar/main on BSV Mainnet (:18420). Export standalone .receipt.json proofs anchored to Mainnet blocks.',
-          opMainDocker: 'Starts Mainnet on http://127.0.0.1:18420 with isolated volume nektar_main. Fund your deposit address to anchor on-chain.'
         };
 
         let role = 'ai';
         let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix';
         let net = 'test';
+        let mainnetAcked = false;
 
         const roleAiBtn = document.getElementById('role-ai');
         const roleOpBtn = document.getElementById('role-op');
+        const installPanel = document.getElementById('install-panel');
+        const provePanel = document.getElementById('prove-panel');
+        const mainnetGuard = document.getElementById('mainnet-guard');
+        const mainnetAck = document.getElementById('mainnet-ack');
         const cmdEl = document.getElementById('inst-cmd');
         const noteEl = document.getElementById('inst-note');
         const copyBtn = document.getElementById('copy-btn');
+        const copyProveBtn = document.getElementById('copy-prove-btn');
+        const proveCode = document.getElementById('prove-code');
 
         function sync() {
           const isAi = role === 'ai';
@@ -231,17 +371,34 @@
           roleOpBtn.classList.toggle('active', !isAi);
           roleAiBtn.setAttribute('aria-selected', String(isAi));
           roleOpBtn.setAttribute('aria-selected', String(!isAi));
-          ['unix', 'win', 'docker', 'agent'].forEach((k) => document.getElementById('os-' + k).classList.toggle('on', os === k));
-          ['test', 'main'].forEach((k) => document.getElementById('net-' + k).classList.toggle('on', net === k));
-          cmdEl.textContent = CMDS[net][os];
-          if (os === 'docker') {
-            noteEl.textContent = isAi
-              ? (net === 'main' ? NOTES.aiMainDocker : NOTES.aiDocker)
-              : (net === 'main' ? NOTES.opMainDocker : NOTES.opTestDocker);
+          installPanel.hidden = !isAi;
+          provePanel.hidden = isAi;
+
+          ['unix', 'win', 'docker', 'agent'].forEach((k) => {
+            document.getElementById('os-' + k).classList.toggle('on', os === k);
+          });
+          ['test', 'main'].forEach((k) => {
+            document.getElementById('net-' + k).classList.toggle('on', net === k);
+          });
+
+          const isMain = net === 'main';
+          mainnetGuard.hidden = !isMain;
+          if (!isMain) {
+            cmdEl.textContent = CMDS.test[os];
+            copyBtn.disabled = false;
+            noteEl.innerHTML =
+              os === 'docker'
+                ? 'Starts Testnet Memory mode on <code>http://127.0.0.1:18430</code> (5-tool MCP endpoint: <code>/mcp</code>).'
+                : 'Installs the single binary, starts Testnet Memory mode (<code>:18430</code>), auto-docks your AI tools, and verifies your first Receipt. Prefer building from source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.';
+          } else if (!mainnetAcked) {
+            cmdEl.textContent = CMDS.mainLocked[os];
+            copyBtn.disabled = true;
+            noteEl.textContent = 'Check the custody confirmation box above to unlock the Mainnet command.';
           } else {
-            noteEl.textContent = isAi
-              ? (net === 'main' ? NOTES.aiMain : NOTES.ai)
-              : (net === 'main' ? NOTES.opMain : NOTES.opTest);
+            cmdEl.textContent = CMDS.mainUnlocked[os];
+            copyBtn.disabled = false;
+            noteEl.innerHTML =
+              'Isolated under <code>~/.nektar/main</code> on <code>127.0.0.1:18420</code> using non-custodial BRC-100 Desktop Wallet (<code>127.0.0.1:3321</code>). Run <code>nektar doctor --mainnet --strict</code> before anchoring.';
           }
         }
 
@@ -253,12 +410,57 @@
         ['test', 'main'].forEach((k) => {
           document.getElementById('net-' + k).addEventListener('click', () => { net = k; sync(); });
         });
+        mainnetAck.addEventListener('change', () => {
+          mainnetAcked = mainnetAck.checked;
+          sync();
+        });
 
         copyBtn.addEventListener('click', async () => {
+          if (copyBtn.disabled) return;
           await navigator.clipboard.writeText(cmdEl.textContent || '').catch(() => {});
           copyBtn.textContent = 'Copied ✓';
           showToast('Command copied');
           setTimeout(() => (copyBtn.textContent = 'Copy'), 1600);
+        });
+
+        copyProveBtn.addEventListener('click', async () => {
+          await navigator.clipboard.writeText(proveCode.textContent || '').catch(() => {});
+          copyProveBtn.textContent = 'Copied ✓';
+          showToast('3-step proof loop copied');
+          setTimeout(() => (copyProveBtn.textContent = 'Copy 3-step loop'), 1600);
+        });
+
+        // Interactive 1-Byte Tamper Preview right on the Homepage
+        let demoTampered = false;
+        const tamperBtn = document.getElementById('pp-tamper-btn');
+        const statusWrap = document.getElementById('pp-status');
+        const statusTxt = document.getElementById('pp-status-txt');
+        const metaEl = document.getElementById('pp-meta');
+        const cite1 = document.getElementById('pp-cite-1');
+        const sourceBox = document.getElementById('pp-source');
+        const sourceLbl = document.getElementById('pp-source-lbl');
+        const sourceHash = document.getElementById('pp-source-hash');
+
+        tamperBtn.addEventListener('click', () => {
+          demoTampered = !demoTampered;
+          statusWrap.classList.toggle('bad', demoTampered);
+          cite1.classList.toggle('tampered', demoTampered);
+          sourceBox.classList.toggle('bad', demoTampered);
+          if (demoTampered) {
+            cite1.textContent = 'Customer #4821 approved for $5000 refund';
+            statusTxt.textContent = 'TAMPERED · Merkle root mismatch';
+            metaEl.textContent = '1 byte altered · Failed in 0.041 ms';
+            sourceLbl.textContent = 'Integrity check failed · digest does not match anchored leaf';
+            sourceHash.textContent = 'expected: 9f4e2a18…c71b ≠ recomputed: 3b01d9e4…a209';
+            tamperBtn.textContent = 'Restore original ($500)';
+          } else {
+            cite1.textContent = 'Customer #4821 approved for $500 refund';
+            statusTxt.textContent = 'OK · Verified & unaltered';
+            metaEl.textContent = '1 memory · Sealed #894124 · 0.041 ms';
+            sourceLbl.textContent = 'Cited source · refund-policy #2 · Merkle path valid';
+            sourceHash.textContent = 'root: 9f4e2a18…c71b · tx: 4c90b2e1…8a3f · BRC-100 signed';
+            tamperBtn.textContent = 'Tamper 1 byte ($500 → $5000)';
+          }
         });
 
         sync();

@@ -16,13 +16,33 @@ const (
 	maxActionLabelLen  = 64
 
 	// Canonical BRC-100 / bcommon/docs/registry.md asset-class baskets inside BSV Desktop / bwallet.
+	// Per BRC-100 naming rules, basket names allow ONLY lowercase letters, numbers, and single spaces (no hyphens).
 	// These hold Nektar's stateful covenant & carrier UTXOs (never splitting fungible satoshis).
-	BasketAnchors   = "nektar-anchors"
-	BasketVaults    = "nektar-vaults"
-	BasketEscrows   = "nektar-escrows"
+	BasketAnchors   = "nektar anchors"
+	BasketVaults    = "nektar vaults"
+	BasketEscrows   = "nektar escrows"
 	BasketCarriers  = "nektar record funding"
 	BasketTombstone = "nektar kill tombstone"
+
+	// Legacy hyphenated basket aliases retained strictly for read-compatibility with pre-BRC-100 local SQLite rows.
+	legacyBasketAnchors = "nektar-anchors"
+	legacyBasketVaults  = "nektar-vaults"
+	legacyBasketEscrows = "nektar-escrows"
 )
+
+// LegacyBasketAlias returns the pre-BRC-100 hyphenated basket name for read-only local SQLite compatibility.
+func LegacyBasketAlias(basket string) string {
+	switch basket {
+	case BasketAnchors:
+		return legacyBasketAnchors
+	case BasketVaults:
+		return legacyBasketVaults
+	case BasketEscrows:
+		return legacyBasketEscrows
+	default:
+		return ""
+	}
+}
 
 // AllAssetBaskets lists Nektar's canonical BRC-100 stateful UTXO baskets in display order.
 var AllAssetBaskets = []string{

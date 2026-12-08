@@ -30,7 +30,9 @@ import (
 )
 
 const (
-	Originator = "nektar"
+	// Originator is the canonical DNS hostname presented on every BRC-100 wallet call
+	// (bsvblockchain.com/docs/standards/brc-100: originator must be a canonical DNS hostname).
+	Originator = nwallet.DefaultDesktopOriginator
 )
 
 // NektarWalletProfile is the canonical BRC-43/BRC-100 profile for Nektar v0.1 (bcommon/docs/registry.md: [1, "nektar"], key "fund", basket "nektar fund").
@@ -135,6 +137,7 @@ func (s *SharedMemoryChain) Proof(txid string) (*transaction.MerklePath, uint32,
 // to BSV Desktop, Metanet Desktop, or an external go-wallet-toolbox instance.
 type Port struct {
 	mu              sync.Mutex
+	walletMu        sync.RWMutex
 	tcMu            *sync.Mutex
 	network         string
 	mainnet         bool
@@ -148,7 +151,8 @@ type Port struct {
 	maxUnconfAnc    int
 	guard           *core.SpendGuard
 	wallet          sdkwallet.Interface
-	engine          *nwallet.Engine // non-nil in embedded mode
+	engine          *nwallet.Engine // active embedded engine (nil in client mode)
+	embeddedEngine  *nwallet.Engine // retained when runtime-attached to a BRC-100 desktop signer
 	signer          *bwallet.Signer
 	tracker         chaintracker.ChainTracker
 	witnessed       *WitnessedTracker
@@ -336,8 +340,16 @@ func (p *Port) BroadcasterHealth() []EndpointHealthSnapshot {
 // Close stops background workers cleanly and closes wallet.sqlite and SpendGuard journal handle.
 func (p *Port) Close() error {
 	var firstErr error
-	if p.engine != nil {
-		firstErr = p.engine.Close()
+	p.walletMu.Lock()
+	eng := p.engine
+	if eng == nil {
+		eng = p.embeddedEngine
+	}
+	p.engine = nil
+	p.embeddedEngine = nil
+	p.walletMu.Unlock()
+	if eng != nil {
+		firstErr = eng.Close()
 	}
 	if p.guard != nil {
 		if err := p.guard.Close(); err != nil && firstErr == nil {
@@ -347,24 +359,53 @@ func (p *Port) Close() error {
 	return firstErr
 }
 
-func (p *Port) Network() string                      { return p.network }
-func (p *Port) DataDir() string                      { if p == nil { return "" }; return p.dataDir }
-func (p *Port) Mainnet() bool                        { return p.mainnet }
-func (p *Port) WalletMode() string                   { return p.walletMode }
-func (p *Port) Tracker() chaintracker.ChainTracker   { return p.tracker }
-func (p *Port) WitnessedTracker() *WitnessedTracker  { return p.witnessed }
-func (p *Port) SettleDepth() int                     { return p.settleDepth }
+func (p *Port) Network() string { return p.network }
+func (p *Port) DataDir() string {
+	if p == nil {
+		return ""
+	}
+	return p.dataDir
+}
+func (p *Port) Mainnet() bool { return p.mainnet }
+func (p *Port) WalletMode() string {
+	p.walletMu.RLock()
+	defer p.walletMu.RUnlock()
+	return p.walletMode
+}
+func (p *Port) Tracker() chaintracker.ChainTracker       { return p.tracker }
+func (p *Port) WitnessedTracker() *WitnessedTracker      { return p.witnessed }
+func (p *Port) SettleDepth() int                         { return p.settleDepth }
 func (p *Port) AcceptanceExposure() *acceptance.Exposure { return p.exposure }
 func (p *Port) AcceptanceMonitor() *acceptance.Monitor   { return p.acceptMon }
-func (p *Port) ZeroConfMaxSats() uint64              { return p.zeroConfMax }
-func (p *Port) ZeroConfMaxAggregateSats() uint64     { return p.zeroConfAgg }
-func (p *Port) MaxUnconfirmedAncestors() int         { return p.maxUnconfAnc }
-func (p *Port) SpendGuard() *core.SpendGuard         { return p.guard }
-func (p *Port) WalletInterface() sdkwallet.Interface { return p.wallet }
-func (p *Port) Engine() *nwallet.Engine              { return p.engine }
-func (p *Port) Signer() *bwallet.Signer              { return p.signer }
-func (p *Port) TestChain() *testchain.Chain          { return p.testChain }
-func (p *Port) IdentityPubHex() string               { return p.signer.IdentityHex() }
+func (p *Port) ZeroConfMaxSats() uint64                  { return p.zeroConfMax }
+func (p *Port) ZeroConfMaxAggregateSats() uint64         { return p.zeroConfAgg }
+func (p *Port) MaxUnconfirmedAncestors() int             { return p.maxUnconfAnc }
+func (p *Port) SpendGuard() *core.SpendGuard             { return p.guard }
+func (p *Port) WalletInterface() sdkwallet.Interface {
+	p.walletMu.RLock()
+	defer p.walletMu.RUnlock()
+	return p.wallet
+}
+func (p *Port) Engine() *nwallet.Engine {
+	p.walletMu.RLock()
+	defer p.walletMu.RUnlock()
+	return p.engine
+}
+func (p *Port) Signer() *bwallet.Signer {
+	p.walletMu.RLock()
+	defer p.walletMu.RUnlock()
+	return p.signer
+}
+func (p *Port) TestChain() *testchain.Chain { return p.testChain }
+func (p *Port) IdentityPubHex() string {
+	p.walletMu.RLock()
+	s := p.signer
+	p.walletMu.RUnlock()
+	if s == nil {
+		return ""
+	}
+	return s.IdentityHex()
+}
 
 // ConsensusTipTime returns the witnessed BSV PoW tip header timestamp and 11-block MedianTimePast
 // for consensus-anchored clock-skew & header-staleness supervision (zero external SNTP side-channels).

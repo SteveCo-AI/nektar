@@ -29,7 +29,9 @@ func (a *App) buildMux() http.Handler {
 	})
 	mux.Handle("/mcp", a.withAuth(a.withMCPPaywall(mcpHandler)))
 
-	// 2. Auth session (supports BRC-104 mutual auth or bearer login) & 1-click pairing (/v1/auth/session, /pair).
+	// 2. Auth session (supports BRC-104 mutual auth, local BRC-100 wallet unlock, or bearer login) & pairing.
+	mux.HandleFunc("GET /v1/auth/mode", a.handleAuthMode)
+	mux.HandleFunc("POST /v1/auth/brc100", a.handleAuthBRC100)
 	mux.Handle("POST /v1/auth/session", a.withBRC104Optional(http.HandlerFunc(a.handleAuthSession)))
 	mux.HandleFunc("GET /pair", a.handlePair)
 	mux.HandleFunc("POST /pair", a.handlePair)

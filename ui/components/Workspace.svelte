@@ -594,9 +594,53 @@
         return
       }
       externalVerify = { data: r.data, token: clean, url: `/verify#${encodeURIComponent(clean)}` }
+      tamperActive = false
+      lastCleanToken = clean
     } finally {
       verifyBusy = false
     }
+  }
+
+  let tamperActive = $state(false)
+  let lastCleanToken = $state('')
+
+  async function tamperCurrentProof() {
+    const tok = externalVerify?.token || lastCleanToken
+    if (!tok || verifyBusy) return
+    verifyBusy = true
+    verifyErr = ''
+    try {
+      let res = await proveReceiptBundle({ token: tok })
+      if (!res.ok && res.error && res.error.toLowerCase().includes('allow-unanchored')) {
+        res = await proveReceiptBundle({ token: tok, allowUnanchored: true })
+      }
+      if (!res.ok || !res.bundle) {
+        onToast(res.error ?? 'Could not export bundle for tamper check', true)
+        return
+      }
+      const mutated = JSON.parse(JSON.stringify(res.bundle)) as Record<string, unknown>
+      const citations = mutated.citations as Array<Record<string, unknown>> | undefined
+      if (Array.isArray(citations) && citations.length > 0 && typeof citations[0].preview === 'string') {
+        const orig = citations[0].preview
+        citations[0].preview = orig.includes('$500') ? orig.replace('$500', '$5000') : `${orig} [tampered]`
+      }
+      if (typeof mutated.answer === 'string') {
+        const origAns = mutated.answer
+        mutated.answer = origAns.includes('$500') ? origAns.replace('$500', '$5000') : `${origAns} [tampered]`
+      }
+      lastCleanToken = tok
+      await verifyBundleObject(mutated, true)
+      tamperActive = true
+    } finally {
+      verifyBusy = false
+    }
+  }
+
+  async function restoreCleanProof() {
+    if (!lastCleanToken || verifyBusy) return
+    tamperActive = false
+    verifyInput = lastCleanToken
+    await verifyTokenOrJson(lastCleanToken)
   }
 
   async function askMarket(e?: Event, overrideQuestion?: string) {
@@ -743,8 +787,9 @@
           <button
             type="button"
             class="sample-btn"
-            class:active={externalVerify?.token === sample.token}
+            class:active={externalVerify?.token === sample.token && !tamperActive}
             onclick={() => {
+              tamperActive = false
               verifyInput = sample.token
               void verifyTokenOrJson(sample.token)
             }}
@@ -752,6 +797,18 @@
             {sample.label}
           </button>
         {/each}
+        {#if externalVerify && (externalVerify.token || lastCleanToken)}
+          <span class="mut sm" aria-hidden="true">·</span>
+          {#if tamperActive}
+            <button type="button" class="sample-btn active" disabled={verifyBusy} onclick={() => void restoreCleanProof()}>
+              Restore original
+            </button>
+          {:else}
+            <button type="button" class="sample-btn bad-sample" disabled={verifyBusy} onclick={() => void tamperCurrentProof()}>
+              Tamper 1 byte &amp; re-verify
+            </button>
+          {/if}
+        {/if}
       </div>
     {/if}
 
@@ -1167,6 +1224,12 @@
   .sample-btn.active {
     text-decoration: underline;
     color: var(--ink);
+  }
+  .sample-btn.bad-sample {
+    color: var(--bad);
+  }
+  .sample-btn.bad-sample:hover {
+    color: #fecaca;
   }
   .brc-gate-bar {
     display: flex;

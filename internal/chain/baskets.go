@@ -45,7 +45,7 @@ func decorateActionWithContext(ctx context.Context, desc string, labels []string
 }
 
 // AssetBasketItem represents a single spendable UTXO tracked inside one of Nektar's
-// native BRC-100 asset-class baskets (nektar-anchors, nektar-vaults, nektar-escrows, nektar-carriers).
+// native BRC-100 asset-class baskets (nektar anchors, nektar vaults, nektar escrows, nektar record funding).
 type AssetBasketItem struct {
 	Outpoint           string         `json:"outpoint"`
 	TxID               string         `json:"txid"`

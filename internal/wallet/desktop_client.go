@@ -14,6 +14,7 @@ import (
 	"time"
 
 	sdkwallet "github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/go-sdk/wallet/substrates"
 	"github.com/lightwebinc/bcommon/wirewallet"
 )
 
@@ -21,17 +22,28 @@ import (
 // so permission dialogs and Connected Apps resolve https://nektar.run/manifest.json and favicon.ico.
 const DefaultDesktopOriginator = "nektar.run"
 
+// Standard BRC-100 local substrate URLs (bsvblockchain.com/docs/concepts/wallet-model/).
+const (
+	DefaultCicadaWireURL      = "http://127.0.0.1:3301"
+	DefaultSecureJSONAPIURL   = "https://127.0.0.1:2121"
+	DefaultDesktopWireURL     = "http://127.0.0.1:3321"
+	defaultLocalhostCicadaURL = "http://localhost:3301"
+	defaultLocalhostSecureURL = "https://localhost:2121"
+	defaultLocalhostJSONURL   = "http://localhost:3321"
+)
+
 // DesktopTransport identifies the BRC-100 transport spoken by a local desktop wallet.
 type DesktopTransport string
 
 const (
-	DesktopTransportHTTPJSON DesktopTransport = "http-json"
-	DesktopTransportBinary   DesktopTransport = "binary-wire"
+	DesktopTransportHTTPJSON       DesktopTransport = "http-json"
+	DesktopTransportSecureHTTPJSON DesktopTransport = "secure-json-api"
+	DesktopTransportBinary         DesktopTransport = "binary-wire"
 )
 
 // NormalizeDesktopOrigin converts an originator string (such as "nektar", "nektar.run",
 // or "http://localhost:18420") into a valid Origin URL header and bare Originator domain
-// accepted by BSV Desktop's strict URL parser on :3321.
+// accepted by BSV Desktop's strict URL parser on :2121 / :3321.
 func NormalizeDesktopOrigin(originator string) (originURL, originatorHost string) {
 	raw := strings.TrimSpace(originator)
 	if raw == "" || strings.EqualFold(raw, "nektar") {
@@ -53,46 +65,75 @@ func NormalizeDesktopOrigin(originator string) (originURL, originatorHost string
 	return "https://" + DefaultDesktopOriginator, DefaultDesktopOriginator
 }
 
-// DialDesktopWallet connects to a loopback BRC-100 wallet (BSV Desktop / Metanet Desktop on :3321
-// or a binary-wire wallet such as wirewallet.Serve on :3301) and automatically selects HTTP-JSON
-// or binary wire based on a fast /getNetwork transport probe.
+// DialDesktopWallet connects to a loopback BRC-100 wallet (Cicada binary wire on :3301,
+// BSV Desktop secure-json-api on :2121, or json-api on :3321) and automatically selects
+// the standard BRC-100 transport.
 func DialDesktopWallet(ctx context.Context, originator, baseURL string, timeout time.Duration) (sdkwallet.Interface, error) {
 	w, _, _, err := dialDesktopWalletResolved(ctx, originator, baseURL, timeout)
 	return w, err
 }
 
 func dialDesktopWalletResolved(ctx context.Context, originator, baseURL string, timeout time.Duration) (sdkwallet.Interface, string, string, error) {
-	explicit := strings.TrimSpace(baseURL) != ""
-	if !explicit {
-		baseURL = DefaultDesktopWireURL
+	trimmed := strings.TrimSpace(baseURL)
+	autoDiscover := trimmed == "" || strings.EqualFold(strings.TrimRight(trimmed, "/"), DefaultDesktopWireURL)
+	if trimmed == "" {
+		trimmed = DefaultDesktopWireURL
 	}
-	if err := wirewallet.CheckURL(baseURL); err != nil {
-		return nil, "", baseURL, err
+	if err := wirewallet.CheckURL(trimmed); err != nil {
+		return nil, "", trimmed, err
 	}
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
-	resolvedURL := baseURL
-	if !isLoopbackTCPReachable(ctx, resolvedURL, 250*time.Millisecond) {
-		// Fall back to localhost:3321 (covers IPv6 [::1] binds on Windows/macOS) when default IPv4 127.0.0.1 is closed.
-		altURL := "http://localhost:3321"
-		canFallback := (!explicit || strings.EqualFold(strings.TrimRight(baseURL, "/"), DefaultDesktopWireURL)) &&
-			wirewallet.CheckURL(altURL) == nil && isLoopbackTCPReachable(ctx, altURL, 250*time.Millisecond)
-		if !canFallback {
-			return nil, "", baseURL, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", baseURL)
+
+	candidates := []string{trimmed}
+	if autoDiscover {
+		// BRC-100 WalletClient('auto') discovery order for local machine wallets:
+		// 1. Cicada binary wire (:3301) -> zero-custom-code bcommon/wirewallet
+		// 2. BSV Desktop secure-json-api (:2121)
+		// 3. BSV Desktop json-api (:3321)
+		candidates = []string{
+			DefaultCicadaWireURL,
+			defaultLocalhostCicadaURL,
+			DefaultSecureJSONAPIURL,
+			defaultLocalhostSecureURL,
+			DefaultDesktopWireURL,
+			defaultLocalhostJSONURL,
 		}
-		resolvedURL = altURL
 	}
 
 	probeTimeout := min(timeout, 2*time.Second)
-	pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-	defer cancel()
+	_, origHost := NormalizeDesktopOrigin(originator)
 
-	if netName, ok := probeHTTPJSONDesktopNetwork(pCtx, originator, resolvedURL, probeTimeout); ok {
-		return NewDesktopJSONClient(originator, resolvedURL, &http.Client{Timeout: timeout}), netName, resolvedURL, nil
+	for _, cand := range candidates {
+		if wirewallet.CheckURL(cand) != nil {
+			continue
+		}
+		if !isLoopbackTCPReachable(ctx, cand, 200*time.Millisecond) {
+			continue
+		}
+		pCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+		if netName, ok := probeHTTPJSONDesktopNetwork(pCtx, originator, cand, probeTimeout); ok {
+			cancel()
+			return NewDesktopJSONClient(originator, cand, &http.Client{Timeout: timeout}), netName, cand, nil
+		}
+		w, err := wirewallet.Dial(origHost, cand, timeout)
+		if err == nil {
+			if netRes, nErr := w.GetNetwork(pCtx, nil, origHost); nErr == nil && netRes != nil && netRes.Network != "" {
+				cancel()
+				return w, string(netRes.Network), cand, nil
+			}
+		}
+		cancel()
+		if !autoDiscover {
+			if err != nil {
+				return nil, "", cand, err
+			}
+			return w, "", cand, nil
+		}
 	}
-	w, err := wirewallet.Dial(originator, resolvedURL, timeout)
-	return w, "", resolvedURL, err
+
+	return nil, "", trimmed, fmt.Errorf("desktop wallet %s unreachable (TCP connect failed)", trimmed)
 }
 
 func probeHTTPJSONDesktopNetwork(ctx context.Context, originator, baseURL string, timeout time.Duration) (string, bool) {
@@ -130,29 +171,100 @@ func probeHTTPJSONDesktopNetwork(ctx context.Context, originator, baseURL string
 	return strings.TrimSpace(res.Network), true
 }
 
-// DesktopJSONClient implements sdkwallet.Interface over BSV Desktop's BRC-100 HTTP-JSON
-// substrate (default http://127.0.0.1:3321), fixing go-sdk's value-receiver Protocol/Counterparty
-// marshaling, optional-field omitempty rules, and BytesList BEEF encoding against TS wallet-toolbox.
+type desktopOriginatorCtxKey struct{}
+
+func withDesktopOriginator(ctx context.Context, originator string) context.Context {
+	if strings.TrimSpace(originator) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, desktopOriginatorCtxKey{}, originator)
+}
+
+// desktopOriginTransport wraps http.RoundTripper so official go-sdk substrates.HTTPWalletJSON
+// always sends BSV Desktop's required Origin + canonical Originator headers and normalizes
+// empty/"null" JSON bodies to "{}" without duplicating SDK serialization logic.
+type desktopOriginTransport struct {
+	base              http.RoundTripper
+	defaultOriginator string
+}
+
+func (t *desktopOriginTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	orig := t.defaultOriginator
+	if v, ok := req.Context().Value(desktopOriginatorCtxKey{}).(string); ok && strings.TrimSpace(v) != "" {
+		orig = v
+	}
+	originURL, origHost := NormalizeDesktopOrigin(orig)
+	clone.Header.Set("Origin", originURL)
+	clone.Header.Set("Originator", origHost)
+	clone.Header.Set("Accept", "application/json")
+	clone.Header.Set("Content-Type", "application/json")
+
+	if clone.Body != nil {
+		body, err := io.ReadAll(clone.Body)
+		_ = clone.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		trimmed := bytes.TrimSpace(body)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+			body = []byte("{}")
+		}
+		clone.Body = io.NopCloser(bytes.NewReader(body))
+		clone.ContentLength = int64(len(body))
+	} else {
+		body := []byte("{}")
+		clone.Body = io.NopCloser(bytes.NewReader(body))
+		clone.ContentLength = int64(len(body))
+	}
+
+	rt := t.base
+	if rt == nil {
+		rt = http.DefaultTransport
+	}
+	return rt.RoundTrip(clone)
+}
+
+// DesktopJSONClient adapts go-sdk's official substrates.HTTPWalletJSON to sdkwallet.Interface
+// for BSV Desktop / Metanet Desktop (:2121 secure-json-api and :3321 json-api).
+// Standard BRC-100 calls delegate directly to go-sdk substrates.HTTPWalletJSON; only the 4 calls
+// where BSV Desktop requires BytesList BEEF arrays or omitted optional fields use thin wire shims.
 type DesktopJSONClient struct {
 	baseURL    string
 	httpClient *http.Client
 	originator string
+	sdk        *substrates.HTTPWalletJSON
 }
 
 var _ sdkwallet.Interface = (*DesktopJSONClient)(nil)
 
-// NewDesktopJSONClient creates a BRC-100 HTTP-JSON client targeting a loopback desktop wallet.
+// NewDesktopJSONClient creates a BRC-100 HTTP-JSON client backed by go-sdk substrates.HTTPWalletJSON.
 func NewDesktopJSONClient(originator, baseURL string, httpClient *http.Client) *DesktopJSONClient {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = DefaultDesktopWireURL
 	}
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+	baseURL = strings.TrimRight(baseURL, "/")
+	timeout := 30 * time.Second
+	var baseRT http.RoundTripper
+	if httpClient != nil {
+		if httpClient.Timeout > 0 {
+			timeout = httpClient.Timeout
+		}
+		baseRT = httpClient.Transport
 	}
+	wrappedClient := &http.Client{
+		Timeout: timeout,
+		Transport: &desktopOriginTransport{
+			base:              baseRT,
+			defaultOriginator: originator,
+		},
+	}
+	_, origHost := NormalizeDesktopOrigin(originator)
 	return &DesktopJSONClient{
-		baseURL:    strings.TrimRight(baseURL, "/"),
-		httpClient: httpClient,
+		baseURL:    baseURL,
+		httpClient: wrappedClient,
 		originator: originator,
+		sdk:        substrates.NewHTTPWalletJSON(origHost, baseURL, wrappedClient),
 	}
 }
 
@@ -166,26 +278,11 @@ func (c *DesktopJSONClient) call(ctx context.Context, method string, payload any
 		if err != nil {
 			return nil, fmt.Errorf("desktop wallet json marshal %s: %w", method, err)
 		}
-		if len(reqBody) == 0 || bytes.Equal(reqBody, []byte("null")) {
-			reqBody = []byte("{}")
-		}
 	}
-
-	orig := strings.TrimSpace(originator)
-	if orig == "" {
-		orig = c.originator
-	}
-	originURL, origHost := NormalizeDesktopOrigin(orig)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/"+method, bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(withDesktopOriginator(ctx, originator), http.MethodPost, c.baseURL+"/"+method, bytes.NewReader(reqBody))
 	if err != nil {
 		return nil, fmt.Errorf("desktop wallet request %s: %w", method, err)
 	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", originURL)
-	req.Header.Set("Originator", origHost)
-
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("desktop wallet %s: %w", method, err)
@@ -243,76 +340,32 @@ func (f *flexBytes) UnmarshalJSON(data []byte) error {
 }
 
 func (c *DesktopJSONClient) IsAuthenticated(ctx context.Context, args any, originator string) (*sdkwallet.AuthenticatedResult, error) {
-	data, err := c.call(ctx, "isAuthenticated", args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.AuthenticatedResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet isAuthenticated decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.IsAuthenticated(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) WaitForAuthentication(ctx context.Context, args any, originator string) (*sdkwallet.AuthenticatedResult, error) {
-	data, err := c.call(ctx, "waitForAuthentication", args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.AuthenticatedResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet waitForAuthentication decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.WaitForAuthentication(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) GetHeight(ctx context.Context, args any, originator string) (*sdkwallet.GetHeightResult, error) {
-	data, err := c.call(ctx, "getHeight", args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.GetHeightResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet getHeight decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.GetHeight(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) GetHeaderForHeight(ctx context.Context, args sdkwallet.GetHeaderArgs, originator string) (*sdkwallet.GetHeaderResult, error) {
-	data, err := c.call(ctx, "getHeaderForHeight", &args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.GetHeaderResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet getHeaderForHeight decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.GetHeaderForHeight(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) GetNetwork(ctx context.Context, args any, originator string) (*sdkwallet.GetNetworkResult, error) {
-	data, err := c.call(ctx, "getNetwork", args, originator)
+	res, err := c.sdk.GetNetwork(withDesktopOriginator(ctx, originator), args)
 	if err != nil {
 		return nil, err
 	}
-	var res sdkwallet.GetNetworkResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet getNetwork decode: %w", err)
-	}
-	if res.Network == "" {
+	if res == nil || res.Network == "" {
 		return nil, errors.New("desktop wallet getNetwork returned empty network")
 	}
-	return &res, nil
+	return res, nil
 }
 
 func (c *DesktopJSONClient) GetVersion(ctx context.Context, args any, originator string) (*sdkwallet.GetVersionResult, error) {
-	data, err := c.call(ctx, "getVersion", args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.GetVersionResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet getVersion decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.GetVersion(withDesktopOriginator(ctx, originator), args)
 }

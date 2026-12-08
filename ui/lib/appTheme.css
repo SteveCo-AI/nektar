@@ -73,8 +73,10 @@ html {
   --mine-depth: rgb(245 240 232 / 14%);
 
   --diff-add-bg: rgb(74 222 128 / 9%);
+  --diff-add-hl: rgb(74 222 128 / 28%);
   --diff-add-ink: #bbf7d0;
   --diff-del-bg: rgb(248 113 113 / 9%);
+  --diff-del-hl: rgb(248 113 113 / 30%);
   --diff-del-ink: #fecaca;
 
   --toast-bg: #f4efe6;
@@ -151,8 +153,10 @@ html {
   --mine-depth: rgb(28 23 20 / 10%);
 
   --diff-add-bg: rgb(21 128 61 / 10%);
+  --diff-add-hl: rgb(21 128 61 / 24%);
   --diff-add-ink: #166534;
   --diff-del-bg: rgb(220 38 38 / 10%);
+  --diff-del-hl: rgb(220 38 38 / 22%);
   --diff-del-ink: #991b1b;
 
   --toast-bg: #1c1714;

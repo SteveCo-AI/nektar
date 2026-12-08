@@ -2,7 +2,7 @@
   import { onDestroy, onMount } from 'svelte'
   import type { DockClient, MarketTapeEvent, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
   import { fmtSats } from './lib/format'
-  import { operatorFetch, registerOperatorPrompter } from './lib/api'
+  import { fetchAuthMode, operatorFetch, registerOperatorPrompter, unlockLoopbackBrc100, type AuthModeInfo } from './lib/api'
   import {
     applyTheme,
     initTheme,
@@ -38,6 +38,9 @@
   let s = $state<State | null>(null)
   let dockedApps = $state<DockClient[]>([])
   let needsAuth = $state(false)
+  let authMode = $state<AuthModeInfo | null>(null)
+  let authInitErr = $state('')
+  let autoBrcTried = false
   let live = $state(false)
   let lens = $state<StageLens>('memories')
   let sheet = $state<UtilitySheet>('none')
@@ -109,13 +112,27 @@
 
   async function load() {
     try {
-      const r = await fetch('/state')
+      let r = await fetch('/state')
       if (r.status === 401) {
-        needsAuth = true
-        return
+        const mode = await fetchAuthMode()
+        authMode = mode
+        if (mode?.loopbackBrc100 && !autoBrcTried) {
+          autoBrcTried = true
+          const unlocked = await unlockLoopbackBrc100({ auto: true })
+          if (unlocked.ok) {
+            r = await fetch('/state')
+          } else {
+            authInitErr = unlocked.error ?? ''
+          }
+        }
+        if (r.status === 401) {
+          needsAuth = true
+          return
+        }
       }
       if (!r.ok) throw new Error(`state ${r.status}`)
       needsAuth = false
+      authInitErr = ''
       s = await r.json()
       document.title = 'nektar'
     } catch (e) {
@@ -289,7 +306,13 @@
         void loadDock()
       }
     }
+    const onFocus = () => {
+      if (!needsAuth) {
+        scheduleLoad()
+      }
+    }
     document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('focus', onFocus)
     void (async () => {
       await load()
       if (!needsAuth) {
@@ -301,6 +324,7 @@
       unsubSystemTheme()
       window.removeEventListener('hashchange', readHashToken)
       document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('focus', onFocus)
       es?.close()
       if (loadDebounce) clearTimeout(loadDebounce)
     }
@@ -317,8 +341,11 @@
 
 {#if needsAuth}
   <AuthGate
+    {authMode}
+    initialError={authInitErr}
     onUnlocked={() => {
       needsAuth = false
+      authInitErr = ''
       void load()
       void loadDock()
       connectEvents()

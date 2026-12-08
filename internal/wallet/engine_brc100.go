@@ -1798,17 +1798,18 @@ func (e *Engine) ListOutputs(ctx context.Context, args sdkwallet.ListOutputsArgs
 		offset = int(*args.Offset)
 	}
 
+	legacyBasket := LegacyBasketAlias(basket)
 	rows, err := e.readDB.QueryContext(ctx, `
 		SELECT o.txid, o.vout, o.satoshis, o.locking_script, o.spendable, o.reserved_by_tx_id,
 		       o.tags_json, o.custom_instructions, COALESCE(t.labels_json, '[]')
 		FROM wallet_outputs o
 		LEFT JOIN wallet_txs t ON t.id = o.tx_row_id
-		WHERE o.basket = ?
+		WHERE (o.basket = ? OR (? != '' AND o.basket = ?))
 		  AND o.spendable = 1
 		  AND o.spent_by_tx_id = 0
 		  AND (o.tx_row_id = 0 OR t.status NOT IN (`+sqlNonSpendableParentStatuses+`))
 		ORDER BY o.id ASC`,
-		basket,
+		basket, legacyBasket, legacyBasket,
 	)
 	if err != nil {
 		return nil, err

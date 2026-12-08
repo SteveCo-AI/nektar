@@ -197,6 +197,8 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 			"txCount":    txCount,
 		}
 	}
+	a.refreshDesktopBrc100Session(ctx, false)
+	brc100State := a.buildBrc100WalletState(bal, balBreakdown.ConfirmedSats)
 	return map[string]any{
 		"address":          addr,
 		"identityPub":      a.mem.Chain().IdentityPubHex(),
@@ -221,7 +223,7 @@ func (a *App) buildDashboardTreasury(ctx context.Context, rcpSec dashboardReceip
 		"defaultUtxos":     balBreakdown.DefaultCount,
 		"walletMode":       a.mem.Chain().WalletMode(),
 		"custody":          custody,
-		"brc100":           a.buildBrc100WalletState(bal, balBreakdown.ConfirmedSats),
+		"brc100":           brc100State,
 		"baskets":          assetBaskets,
 		"basketItems":      basketItems,
 		"basketLockedSats": basketLockedSats,

@@ -56,8 +56,9 @@ type Config struct {
 	Backup            *backup.Manager        // optional scheduled encrypted state backup manager
 	WorkflowClient    *market.WorkflowClient // active embedded go-workflows durable execution client
 	WorkflowAdminURL  string
-	ExposeWalletWire  bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
-	MarketDisabled    bool // true in default Memory mode unless --enable-market / NEKTAR_ENABLE_MARKET=1 is set
+	ExposeWalletWire   bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
+	LoopbackBRC100Auth bool // allow direct bare-metal loopback browser sessions via local BRC-100 wallet (never set for remote/container/explicit-token deployments)
+	MarketDisabled     bool // true in default Memory mode unless --enable-market / NEKTAR_ENABLE_MARKET=1 is set
 	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
@@ -133,6 +134,9 @@ type App struct {
 
 	sessMu   sync.Mutex
 	sessions map[string]browserSession
+
+	brcProbeMu sync.Mutex
+	brcProbeAt time.Time
 
 	verifyRateMu        sync.Mutex
 	verifyRateIPs       map[string][]int64

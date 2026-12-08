@@ -217,6 +217,7 @@ func (p *Port) openClientWallet(ctx context.Context, cfg Config, dir string, sti
 	if err != nil {
 		return fmt.Errorf("chain: BRC-100 wallet identity key (is BSV Desktop unlocked?): %w", err)
 	}
+	p.walletMu.Lock()
 	p.wallet = w
 	p.signer = &bwallet.Signer{
 		Interface:  w,
@@ -225,8 +226,88 @@ func (p *Port) openClientWallet(ctx context.Context, cfg Config, dir string, sti
 		Mainnet:    p.mainnet,
 		Profile:    NektarWalletProfile,
 	}
+	p.walletMode = "client"
+	p.wireURL = wireURL
+	p.walletMu.Unlock()
 	persistWalletModeMarker(dir, "client", wireURL, p.network)
 	return nil
+}
+
+// AttachClientSigner switches this live Port's active BRC-100 signer to a loopback BRC-100
+// desktop wallet (BSV Desktop / Metanet Desktop / Cicada) without restarting the daemon,
+// verifying GetNetwork == p.network and fetching the desktop wallet's identity key first.
+func (p *Port) AttachClientSigner(ctx context.Context, wireURL string) (string, error) {
+	if p == nil {
+		return "", errors.New("chain: nil port")
+	}
+	if p.network == "regtest" || p.network == "memory" {
+		return "", errors.New("chain: client wallet custody is for testnet/main only")
+	}
+	if strings.TrimSpace(wireURL) == "" {
+		wireURL = nwallet.DefaultDesktopWireURL
+	}
+	if err := wirewallet.CheckURL(wireURL); err != nil {
+		return "", fmt.Errorf("chain: BRC-100 wire URL refused: %w", err)
+	}
+	w, err := nwallet.DialDesktopWallet(ctx, Originator, wireURL, 30*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("chain: dial BRC-100 wallet at %s: %w", wireURL, err)
+	}
+	netRes, err := w.GetNetwork(ctx, nil, Originator)
+	if err != nil {
+		return "", fmt.Errorf("chain: BRC-100 wallet network check failed: %w", err)
+	}
+	wantNet := sdkwallet.NetworkTestnet
+	if p.mainnet {
+		wantNet = sdkwallet.NetworkMainnet
+	}
+	if netRes == nil || netRes.Network != wantNet {
+		gotNet := sdkwallet.Network("")
+		if netRes != nil {
+			gotNet = netRes.Network
+		}
+		return "", fmt.Errorf("chain: BRC-100 client wallet network mismatch: Nektar requires %q, desktop wallet is on %q", wantNet, gotNet)
+	}
+	idPub, err := wirewallet.IdentityKeyOf(ctx, w, Originator)
+	if err != nil {
+		return "", fmt.Errorf("chain: BRC-100 wallet identity key (is BSV Desktop unlocked?): %w", err)
+	}
+	signer := &bwallet.Signer{
+		Interface:  w,
+		Identity:   idPub,
+		Originator: Originator,
+		Mainnet:    p.mainnet,
+		Profile:    NektarWalletProfile,
+	}
+	p.walletMu.Lock()
+	if p.engine != nil && p.embeddedEngine == nil {
+		p.embeddedEngine = p.engine
+	}
+	p.engine = nil
+	p.wallet = w
+	p.signer = signer
+	p.walletMode = "client"
+	p.wireURL = wireURL
+	p.walletMu.Unlock()
+	return signer.IdentityHex(), nil
+}
+
+// DetachClientSigner restores the local embedded engine signer if this Port originally booted
+// with an embedded engine (no-op for nodes booted strictly in --wallet client mode).
+func (p *Port) DetachClientSigner() bool {
+	if p == nil {
+		return false
+	}
+	p.walletMu.Lock()
+	defer p.walletMu.Unlock()
+	if p.embeddedEngine == nil {
+		return false
+	}
+	p.engine = p.embeddedEngine
+	p.wallet = p.embeddedEngine
+	p.signer = p.embeddedEngine.Signer()
+	p.walletMode = "embedded"
+	return true
 }
 
 func (p *Port) openEmbeddedWallet(ctx context.Context, cfg Config, dir, walletDir string, skipPersistMarker bool) error {

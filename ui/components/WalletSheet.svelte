@@ -258,8 +258,8 @@
 
     <div class="acts">
       {#if connected}
-        <button type="button" class="btn-ghost" disabled={busy} onclick={() => void refreshBalance()}>
-          {busy ? 'Syncing…' : 'Refresh balance'}
+        <button type="button" class={networkMatched ? 'btn-ghost' : 'btn-pri'} disabled={busy} onclick={() => void refreshBalance()}>
+          {busy ? 'Syncing…' : networkMatched ? 'Refresh balance' : 'Re-check wallet'}
         </button>
         <button type="button" class="btn-ghost" disabled={busy} onclick={() => void disconnectBrc100()}>
           Disconnect

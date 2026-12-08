@@ -35,6 +35,8 @@ type desktopCreateActionResultWire struct {
 	SignableTransaction *desktopSignableTxWire     `json:"signableTransaction,omitempty"`
 }
 
+// CreateAction normalizes Nektar metadata and converts BEEF byte fields to/from BRC-100 BytesList
+// arrays (go-sdk v1.7.11 still types InputBEEF / Tx as base64 []byte).
 func (c *DesktopJSONClient) CreateAction(ctx context.Context, args sdkwallet.CreateActionArgs, originator string) (*sdkwallet.CreateActionResult, error) {
 	desc := NormalizeActionDescription(args.Description)
 	outs := make([]sdkwallet.CreateActionOutput, len(args.Outputs))
@@ -93,6 +95,7 @@ type desktopSignActionResultWire struct {
 	SendWithResults []sdkwallet.SendWithResult `json:"sendWithResults,omitempty"`
 }
 
+// SignAction decodes BRC-100 BytesList Tx arrays returned by BSV Desktop.
 func (c *DesktopJSONClient) SignAction(ctx context.Context, args sdkwallet.SignActionArgs, originator string) (*sdkwallet.SignActionResult, error) {
 	data, err := c.call(ctx, "signAction", &args, originator)
 	if err != nil {
@@ -110,72 +113,20 @@ func (c *DesktopJSONClient) SignAction(ctx context.Context, args sdkwallet.SignA
 }
 
 func (c *DesktopJSONClient) AbortAction(ctx context.Context, args sdkwallet.AbortActionArgs, originator string) (*sdkwallet.AbortActionResult, error) {
-	data, err := c.call(ctx, "abortAction", &args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.AbortActionResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet abortAction decode: %w", err)
-	}
-	return &res, nil
-}
-
-type desktopListActionsArgsWire struct {
-	Labels                           []string            `json:"labels"`
-	LabelQueryMode                   sdkwallet.QueryMode `json:"labelQueryMode,omitempty"`
-	IncludeLabels                    *bool               `json:"includeLabels,omitempty"`
-	IncludeInputs                    *bool               `json:"includeInputs,omitempty"`
-	IncludeInputSourceLockingScripts *bool               `json:"includeInputSourceLockingScripts,omitempty"`
-	IncludeInputUnlockingScripts     *bool               `json:"includeInputUnlockingScripts,omitempty"`
-	IncludeOutputs                   *bool               `json:"includeOutputs,omitempty"`
-	IncludeOutputLockingScripts      *bool               `json:"includeOutputLockingScripts,omitempty"`
-	Limit                            *uint32             `json:"limit,omitempty"`
-	Offset                           *uint32             `json:"offset,omitempty"`
-	SeekPermission                   *bool               `json:"seekPermission,omitempty"`
+	return c.sdk.AbortAction(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) ListActions(ctx context.Context, args sdkwallet.ListActionsArgs, originator string) (*sdkwallet.ListActionsResult, error) {
-	labels := args.Labels
-	if len(labels) == 0 {
-		labels = []string{"nektar"}
+	if len(args.Labels) == 0 {
+		args.Labels = []string{"nektar"}
 	}
-	wire := desktopListActionsArgsWire{
-		Labels:                           labels,
-		LabelQueryMode:                   args.LabelQueryMode,
-		IncludeLabels:                    args.IncludeLabels,
-		IncludeInputs:                    args.IncludeInputs,
-		IncludeInputSourceLockingScripts: args.IncludeInputSourceLockingScripts,
-		IncludeInputUnlockingScripts:     args.IncludeInputUnlockingScripts,
-		IncludeOutputs:                   args.IncludeOutputs,
-		IncludeOutputLockingScripts:      args.IncludeOutputLockingScripts,
-		Limit:                            args.Limit,
-		Offset:                           args.Offset,
-		SeekPermission:                   args.SeekPermission,
-	}
-	data, err := c.call(ctx, "listActions", &wire, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.ListActionsResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet listActions decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.ListActions(withDesktopOriginator(ctx, originator), args)
 }
 
 func (c *DesktopJSONClient) InternalizeAction(ctx context.Context, args sdkwallet.InternalizeActionArgs, originator string) (*sdkwallet.InternalizeActionResult, error) {
 	args.Description = NormalizeActionDescription(args.Description)
 	args.Labels = NormalizeActionLabels(args.Labels...)
-	data, err := c.call(ctx, "internalizeAction", &args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.InternalizeActionResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet internalizeAction decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.InternalizeAction(withDesktopOriginator(ctx, originator), args)
 }
 
 type desktopListOutputsArgsWire struct {
@@ -191,6 +142,7 @@ type desktopListOutputsArgsWire struct {
 	SeekPermission            *bool                   `json:"seekPermission,omitempty"`
 }
 
+// ListOutputs omits empty Include/TagQueryMode fields (go-sdk v1.7.11 lacks omitempty on Include).
 func (c *DesktopJSONClient) ListOutputs(ctx context.Context, args sdkwallet.ListOutputsArgs, originator string) (*sdkwallet.ListOutputsResult, error) {
 	wire := desktopListOutputsArgsWire{
 		Basket:                    args.Basket,
@@ -216,13 +168,5 @@ func (c *DesktopJSONClient) ListOutputs(ctx context.Context, args sdkwallet.List
 }
 
 func (c *DesktopJSONClient) RelinquishOutput(ctx context.Context, args sdkwallet.RelinquishOutputArgs, originator string) (*sdkwallet.RelinquishOutputResult, error) {
-	data, err := c.call(ctx, "relinquishOutput", &args, originator)
-	if err != nil {
-		return nil, err
-	}
-	var res sdkwallet.RelinquishOutputResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return nil, fmt.Errorf("desktop wallet relinquishOutput decode: %w", err)
-	}
-	return &res, nil
+	return c.sdk.RelinquishOutput(withDesktopOriginator(ctx, originator), &args)
 }

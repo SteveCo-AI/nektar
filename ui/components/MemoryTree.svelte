@@ -9,7 +9,14 @@
     State
   } from '../lib/types'
   import { operatorFetch, postJSON, proveReceiptBundle } from '../lib/api'
-  import { computeClientDiff, formatFreshnessLabel, formatRightsLabel } from '../lib/diff'
+  import {
+    buildInlineDiffStream,
+    computeClientDiff,
+    enrichDiffLines,
+    formatFreshnessLabel,
+    formatRightsLabel,
+    summarizeInlineDiff
+  } from '../lib/diff'
   import { agoUnix, decodeInline, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
   import { receiptKey, type FactConnections } from '../lib/graph'
 
@@ -81,6 +88,7 @@
   const isAutoAnchor = $derived((s.anchorPolicy?.mode ?? 'auto') === 'auto')
 
   let expandedRev = $state<number | null>(null)
+  let diffMode = $state<'inline' | 'lines'>('inline')
   let lastFactKey = $state('')
 
   // Compare two revisions state
@@ -663,12 +671,48 @@
         {#if compareFromRev === compareToRev}
           <div class="d-line"><span class="d-op"> </span><span class="d-txt mut">Identical revision selected.</span></div>
         {:else}
-          {#each compareDiff as line, li (li)}
-            <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
-              <span class="d-op" aria-hidden="true">{line.op}</span>
-              <span class="d-txt">{line.text}</span>
+          {@const cmpInline = buildInlineDiffStream(compareDiff)}
+          {@const cmpSummary = summarizeInlineDiff(cmpInline)}
+          <div class="d-head">
+            <span class="d-stat">
+              {#if cmpSummary.addedChars > 0}<span class="ok">+{cmpSummary.addedChars}</span>{/if}
+              {#if cmpSummary.addedChars > 0 && cmpSummary.removedChars > 0}<span class="mut2"> / </span>{/if}
+              {#if cmpSummary.removedChars > 0}<span class="bad">-{cmpSummary.removedChars}</span>{/if}
+              <span class="mut">{cmpSummary.addedChars > 0 || cmpSummary.removedChars > 0 ? ' chars' : cmpSummary.label}</span>
+            </span>
+            <div class="d-seg" role="group" aria-label="Diff display mode">
+              <button type="button" class:on={diffMode === 'inline'} onclick={() => (diffMode = 'inline')}>Inline</button>
+              <button type="button" class:on={diffMode === 'lines'} onclick={() => (diffMode = 'lines')}>Lines</button>
             </div>
-          {/each}
+          </div>
+          {#if diffMode === 'inline'}
+            <div class="d-inline">
+              {#each cmpInline as tok, ti (ti)}
+                {#if tok.kind === 'del'}
+                  <del class="d-tok del">{tok.text}</del>
+                {:else if tok.kind === 'add'}
+                  <ins class="d-tok add">{tok.text}</ins>
+                {:else}
+                  <span class="d-tok eq">{tok.text}</span>
+                {/if}
+              {/each}
+            </div>
+          {:else}
+            {#each enrichDiffLines(compareDiff) as line, li (li)}
+              <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
+                <span class="d-op" aria-hidden="true">{line.op}</span>
+                <span class="d-txt">
+                  {#each line.spans as sp, si (si)}
+                    {#if sp.changed && (line.op === '+' || line.op === '-')}
+                      <mark class="d-hl" class:add={line.op === '+'} class:del={line.op === '-'}>{sp.text}</mark>
+                    {:else}
+                      {sp.text}
+                    {/if}
+                  {/each}
+                </span>
+              </div>
+            {/each}
+          {/if}
         {/if}
       </div>
     </section>
@@ -769,13 +813,49 @@
             </div>
 
             {#if open}
+              {@const revInline = buildInlineDiffStream(rev.diff)}
+              {@const revSummary = summarizeInlineDiff(revInline)}
               <div class="diff-view mono" role="region" aria-label={`Diff for revision v${rev.rev}`}>
-                {#each rev.diff as line, li (li)}
-                  <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
-                    <span class="d-op" aria-hidden="true">{line.op}</span>
-                    <span class="d-txt">{line.text}</span>
+                <div class="d-head">
+                  <span class="d-stat">
+                    {#if revSummary.addedChars > 0}<span class="ok">+{revSummary.addedChars}</span>{/if}
+                    {#if revSummary.addedChars > 0 && revSummary.removedChars > 0}<span class="mut2"> / </span>{/if}
+                    {#if revSummary.removedChars > 0}<span class="bad">-{revSummary.removedChars}</span>{/if}
+                    <span class="mut">{revSummary.addedChars > 0 || revSummary.removedChars > 0 ? ' chars' : revSummary.label}</span>
+                  </span>
+                  <div class="d-seg" role="group" aria-label="Diff display mode">
+                    <button type="button" class:on={diffMode === 'inline'} onclick={() => (diffMode = 'inline')}>Inline</button>
+                    <button type="button" class:on={diffMode === 'lines'} onclick={() => (diffMode = 'lines')}>Lines</button>
                   </div>
-                {/each}
+                </div>
+                {#if diffMode === 'inline'}
+                  <div class="d-inline">
+                    {#each revInline as tok, ti (ti)}
+                      {#if tok.kind === 'del'}
+                        <del class="d-tok del">{tok.text}</del>
+                      {:else if tok.kind === 'add'}
+                        <ins class="d-tok add">{tok.text}</ins>
+                      {:else}
+                        <span class="d-tok eq">{tok.text}</span>
+                      {/if}
+                    {/each}
+                  </div>
+                {:else}
+                  {#each enrichDiffLines(rev.diff) as line, li (li)}
+                    <div class="d-line" class:add={line.op === '+'} class:del={line.op === '-'}>
+                      <span class="d-op" aria-hidden="true">{line.op}</span>
+                      <span class="d-txt">
+                        {#each line.spans as sp, si (si)}
+                          {#if sp.changed && (line.op === '+' || line.op === '-')}
+                            <mark class="d-hl" class:add={line.op === '+'} class:del={line.op === '-'}>{sp.text}</mark>
+                          {:else}
+                            {sp.text}
+                          {/if}
+                        {/each}
+                      </span>
+                    </div>
+                  {/each}
+                {/if}
               </div>
             {/if}
           </div>
@@ -1388,7 +1468,7 @@
     color: var(--ink2);
   }
 
-  /* Inline Unified Diff */
+  /* Inline & Intra-Line Surgical Diff */
   .diff-view {
     margin-top: 0.35rem;
     border-radius: 8px;
@@ -1396,29 +1476,115 @@
     border: 1px solid var(--line);
     overflow: hidden;
     font-size: 12.5px;
-    line-height: 1.5;
+    line-height: 1.58;
+  }
+  .d-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.28rem 0.55rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--surf);
+    font-size: 11px;
+  }
+  .d-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.15rem;
+    font-weight: 600;
+  }
+  .d-seg {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px;
+    border-radius: 5px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+  }
+  .d-seg button {
+    border: 0;
+    background: transparent;
+    color: var(--mut);
+    font-size: 10.5px;
+    font-weight: 500;
+    padding: 0.1rem 0.42rem;
+    border-radius: 4px;
+    cursor: pointer;
+  }
+  .d-seg button.on {
+    background: var(--surf2);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .d-inline {
+    padding: 0.5rem 0.65rem;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--ink2);
+  }
+  .d-tok.eq {
+    color: var(--mut);
+  }
+  .d-tok.del {
+    background: var(--diff-del-hl);
+    color: var(--diff-del-ink);
+    text-decoration: line-through;
+    text-decoration-thickness: 1.5px;
+    border-radius: 3px;
+    padding: 0.04rem 0.2rem;
+  }
+  .d-tok.add {
+    background: var(--diff-add-hl);
+    color: var(--diff-add-ink);
+    text-decoration: none;
+    border-radius: 3px;
+    padding: 0.04rem 0.2rem;
+    font-weight: 600;
   }
   .d-line {
     display: grid;
     grid-template-columns: 20px minmax(0, 1fr);
-    padding: 0.24rem 0.55rem;
+    padding: 0.26rem 0.55rem;
     color: var(--mut);
   }
   .d-line.add {
     background: var(--diff-add-bg);
-    color: var(--diff-add-ink);
+    color: var(--ink2);
   }
   .d-line.del {
     background: var(--diff-del-bg);
-    color: var(--diff-del-ink);
+    color: var(--ink2);
   }
   .d-op {
     user-select: none;
-    opacity: 0.8;
+    opacity: 0.75;
+    font-weight: 600;
+  }
+  .d-line.add .d-op {
+    color: var(--ok);
+  }
+  .d-line.del .d-op {
+    color: var(--bad);
   }
   .d-txt {
     white-space: pre-wrap;
     word-break: break-word;
+  }
+  .d-hl {
+    border-radius: 3px;
+    padding: 0.02rem 0.16rem;
+    font-weight: 600;
+  }
+  .d-hl.add {
+    background: var(--diff-add-hl);
+    color: var(--diff-add-ink);
+  }
+  .d-hl.del {
+    background: var(--diff-del-hl);
+    color: var(--diff-del-ink);
+    text-decoration: line-through;
   }
 
   /* Unified Anchor = Proof Bar */

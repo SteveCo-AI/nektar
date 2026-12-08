@@ -46,6 +46,44 @@ function setStoredOperatorToken(tok: string) {
   } catch {}
 }
 
+export interface AuthModeInfo {
+  authRequired: boolean
+  loopbackBrc100: boolean
+  walletMode?: string
+  network?: string
+  desktopAvailable?: boolean
+  desktopEndpoint?: string
+  desktopNetwork?: string
+}
+
+export async function fetchAuthMode(): Promise<AuthModeInfo | null> {
+  try {
+    const r = await fetch('/v1/auth/mode')
+    if (!r.ok) return null
+    return (await r.json()) as AuthModeInfo
+  } catch {
+    return null
+  }
+}
+
+export async function unlockLoopbackBrc100(opts?: {
+  provider?: string
+  endpoint?: string
+  auto?: boolean
+}): Promise<{ ok: boolean; desktopRequired?: boolean; error?: string }> {
+  try {
+    const r = await fetch('/v1/auth/brc100', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'X-Nektar-CSRF': '1' },
+      body: JSON.stringify(opts ?? { auto: true })
+    })
+    const j = (await r.json().catch(() => ({}))) as { ok?: boolean; desktopRequired?: boolean; error?: string }
+    return { ok: r.ok && Boolean(j.ok), desktopRequired: j.desktopRequired, error: j.error }
+  } catch (e) {
+    return { ok: false, error: String(e) }
+  }
+}
+
 export async function operatorFetch(
   method: string,
   url: string,
@@ -64,6 +102,12 @@ export async function operatorFetch(
     })
 
   let res = await exec(getStoredOperatorToken())
+  if (res.status === 401) {
+    const unlocked = await unlockLoopbackBrc100({ auto: true })
+    if (unlocked.ok) {
+      res = await exec(getStoredOperatorToken())
+    }
+  }
   if (res.status === 401 || res.status === 403) {
     if (!prompter) return res
     const tok = await prompter(reason)

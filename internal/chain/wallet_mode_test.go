@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"testing"
 
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -133,5 +135,66 @@ func TestWalletModeAutoStickyAndFallback(t *testing.T) {
 	modeCross, stickyCross, skipCross, errCross := resolveWalletMode(ctx, freshTestDir, "testnet", "auto", desktopMain.URL)
 	if errCross != nil || modeCross != "embedded" || stickyCross || !skipCross {
 		t.Fatalf("cross-network desktop resolution = (%q, %v, %v, %v), want (embedded, false, true, nil)", modeCross, stickyCross, skipCross, errCross)
+	}
+}
+
+func TestBRC100NamingConformanceAndRuntimeSignerSwitch(t *testing.T) {
+	// 1. BRC-100 naming rules (bsvblockchain.com/docs/standards/brc-100):
+	//    lowercase letters, digits, single spaces only; 5-300 chars; no hyphens; not "default";
+	//    must not start with "p " or "admin", must not end with " basket".
+	brcNameRe := regexp.MustCompile(`^[a-z0-9]+( [a-z0-9]+)*$`)
+	baskets := append([]string(nil), nwallet.AllAssetBaskets...)
+	baskets = append(baskets, nwallet.BasketTombstone, NektarWalletProfile.FundBasket)
+	for _, b := range baskets {
+		if len(b) < 5 || len(b) > 300 || !brcNameRe.MatchString(b) {
+			t.Errorf("basket %q violates BRC-100 naming rules", b)
+		}
+		if b == "default" || strings.HasPrefix(b, "p ") || strings.HasPrefix(b, "admin") || strings.HasSuffix(b, " basket") {
+			t.Errorf("basket %q uses reserved BRC-100 name", b)
+		}
+	}
+	if !strings.Contains(Originator, ".") || strings.Contains(Originator, "://") {
+		t.Errorf("Originator %q must be a canonical DNS hostname (e.g. nektar.run)", Originator)
+	}
+
+	// 2. Runtime AttachClientSigner / DetachClientSigner switches signing cleanly between embedded and BRC-100 desktop.
+	ctx := context.Background()
+	p, err := Open(ctx, Config{
+		Network:    "testnet",
+		DataDir:    t.TempDir(),
+		WalletMode: "embedded",
+	})
+	if err != nil {
+		t.Fatalf("Open(embedded): %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	embPub := p.IdentityPubHex()
+	desktopTest, desktopPub := startMockDesktopWallet(t, "testnet")
+	desktopMain, _ := startMockDesktopWallet(t, "mainnet")
+
+	// Cross-network desktop MUST fail closed and keep embedded signer intact.
+	if _, err := p.AttachClientSigner(ctx, desktopMain.URL); err == nil {
+		t.Fatalf("expected AttachClientSigner to reject mainnet desktop on testnet node")
+	}
+	if p.WalletMode() != "embedded" || p.IdentityPubHex() != embPub {
+		t.Fatalf("failed attach mutated wallet state: mode=%q pub=%s", p.WalletMode(), p.IdentityPubHex())
+	}
+
+	// Matching testnet desktop switches active signer + identity pubkey live!
+	gotPub, err := p.AttachClientSigner(ctx, desktopTest.URL)
+	if err != nil {
+		t.Fatalf("AttachClientSigner(testnet): %v", err)
+	}
+	if gotPub != desktopPub || p.WalletMode() != "client" || p.IdentityPubHex() != desktopPub || p.Engine() != nil {
+		t.Fatalf("expected client signer active (pub=%s), got mode=%q pub=%s engineNil=%v", desktopPub, p.WalletMode(), p.IdentityPubHex(), p.Engine() == nil)
+	}
+
+	// Detach cleanly restores embedded engine signer.
+	if !p.DetachClientSigner() {
+		t.Fatalf("expected DetachClientSigner to restore embedded engine")
+	}
+	if p.WalletMode() != "embedded" || p.IdentityPubHex() != embPub || p.Engine() == nil {
+		t.Fatalf("expected embedded signer restored, got mode=%q pub=%s engineNil=%v", p.WalletMode(), p.IdentityPubHex(), p.Engine() == nil)
 	}
 }

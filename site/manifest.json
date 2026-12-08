@@ -49,15 +49,15 @@
     ],
     "basketPermissions": [
       {
-        "basket": "nektar-anchors",
+        "basket": "nektar anchors",
         "description": "Track live Rúnar NektarAnchor memory anchor singletons"
       },
       {
-        "basket": "nektar-vaults",
+        "basket": "nektar vaults",
         "description": "Track funded NektarAgentVault and NektarCheckpointBond covenants"
       },
       {
-        "basket": "nektar-escrows",
+        "basket": "nektar escrows",
         "description": "Track active DisclosureSale market escrow UTXOs"
       },
       {

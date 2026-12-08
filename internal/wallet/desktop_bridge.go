@@ -20,8 +20,6 @@ import (
 	"github.com/lightwebinc/bcommon/wirewallet"
 )
 
-const DefaultDesktopWireURL = "http://127.0.0.1:3321"
-
 // dialWireWallet can be overridden in unit tests to simulate crashes between CreateAction and InternalizeAction.
 var dialWireWallet func(originator, url string, timeout time.Duration) (sdkwallet.Interface, error)
 
@@ -34,14 +32,16 @@ func dialDesktop(ctx context.Context, originator, wireURL string, timeout time.D
 }
 
 // DesktopProbeStatus summarizes whether a local BRC-100 desktop wallet (BSV Desktop / Metanet Desktop)
-// is currently listening on loopback (default http://127.0.0.1:3321).
+// is currently listening on loopback (:3301 Cicada, :2121 secure-json-api, or :3321 json-api).
 type DesktopProbeStatus struct {
-	Available   bool   `json:"available"`
-	WireURL     string `json:"wireUrl"`
-	Transport   string `json:"transport,omitempty"`
-	Network     string `json:"network,omitempty"`
-	IdentityPub string `json:"identityPub,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Available     bool   `json:"available"`
+	Authenticated bool   `json:"authenticated,omitempty"`
+	WireURL       string `json:"wireUrl"`
+	Transport     string `json:"transport,omitempty"`
+	Network       string `json:"network,omitempty"`
+	Version       string `json:"version,omitempty"`
+	IdentityPub   string `json:"identityPub,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 
 // isLoopbackTCPReachable performs a fast non-blocking TCP connect check (<= timeout) against wireURL
@@ -100,7 +100,11 @@ func ProbeDesktopWallet(ctx context.Context, wireURL string) DesktopProbeStatus 
 	}
 	st.WireURL = resolvedURL
 	if _, ok := w.(*DesktopJSONClient); ok {
-		st.Transport = string(DesktopTransportHTTPJSON)
+		if strings.HasPrefix(strings.ToLower(resolvedURL), "https://") {
+			st.Transport = string(DesktopTransportSecureHTTPJSON)
+		} else {
+			st.Transport = string(DesktopTransportHTTPJSON)
+		}
 	} else {
 		st.Transport = string(DesktopTransportBinary)
 	}
@@ -117,8 +121,17 @@ func ProbeDesktopWallet(ctx context.Context, wireURL string) DesktopProbeStatus 
 		}
 	}
 	st.Available = true
+	if authRes, aErr := w.IsAuthenticated(pCtx, nil, DefaultDesktopOriginator); aErr == nil && authRes != nil {
+		st.Authenticated = authRes.Authenticated
+	}
+	if verRes, vErr := w.GetVersion(pCtx, nil, DefaultDesktopOriginator); vErr == nil && verRes != nil {
+		st.Version = strings.TrimSpace(verRes.Version)
+	}
 	if idPub, idErr := wirewallet.IdentityKeyOf(pCtx, w, DefaultDesktopOriginator); idErr == nil && idPub != nil {
 		st.IdentityPub = hex.EncodeToString(idPub.Compressed())
+		if !st.Authenticated {
+			st.Authenticated = true
+		}
 	}
 	return st
 }

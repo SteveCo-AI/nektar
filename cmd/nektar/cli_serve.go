@@ -454,8 +454,16 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 		Backup:            st.backupMgr,
 		WorkflowClient:    st.wfClient,
 		WorkflowAdminURL:  "embedded://workflows.sqlite",
-		ExposeWalletWire:  os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
-		MarketDisabled:    !st.opts.enableMarket,
+		ExposeWalletWire:   os.Getenv("NEKTAR_EXPOSE_WALLET_WIRE") == "1",
+		LoopbackBRC100Auth: server.ShouldAllowLoopbackBRC100Auth(
+			st.opts.addr,
+			st.pubURL,
+			server.EnvAPIToken(),
+			os.Getenv("NEKTAR_OPERATOR_TOKEN"),
+			os.Getenv("NEKTAR_OPERATOR_PUBKEY"),
+			os.Getenv("NEKTAR_ALLOWED_AGENT_PUBKEYS"),
+		),
+		MarketDisabled: !st.opts.enableMarket,
 	})
 	if err != nil {
 		return err

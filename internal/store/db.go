@@ -225,6 +225,10 @@ func Open(path string) (*DB, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := d.ensureSellListingPreviewColumn(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	// Ensure hot-path covering index exists on pre-existing DBs without forcing a user_version bump.
 	_, _ = db.ExecContext(context.Background(), `CREATE INDEX IF NOT EXISTS idx_rep_att_compute ON reputation_attestations(net, subject_role, ontology_id, created_at DESC, attest_hash)`)
 	if path != ":memory:" {

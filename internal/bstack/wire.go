@@ -214,7 +214,11 @@ type PackRef struct {
 	WasmSHA256     string      `json:"wasmSha256,omitempty"`
 	CallPriceSats  uint64      `json:"callPriceSats,omitempty"`
 	SkillUnsealURL string      `json:"skillUnsealUrl,omitempty"`
-	Extra          []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
+	// Non-critical odd CBOR extension keys (111..115): Blind-trade trust metadata (scrubbed description, safe preview, bond).
+	Description   string      `json:"description,omitempty"`
+	PreviewSample string      `json:"previewSample,omitempty"`
+	BondSats      uint64      `json:"bondSats,omitempty"`
+	Extra         []cbor.Pair `json:"-"` // preserved non-critical odd CBOR extension keys
 }
 
 // SignedAttestation advertises a signed bilateral reputation attestation (`nektarrep1.*`) on the overlay.

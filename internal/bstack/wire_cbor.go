@@ -441,7 +441,7 @@ func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
 
 var packRefKnownKeys = func() map[uint64]struct{} {
 	k := core.KnownKeyRange(1, 20)
-	for _, ext := range []uint64{101, 103, 105, 107, 109} {
+	for _, ext := range []uint64{101, 103, 105, 107, 109, 111, 113, 115} {
 		k[ext] = struct{}{}
 	}
 	return k
@@ -538,7 +538,22 @@ func decodePackRefSkillExt(m map[uint64]cbor.Value, pk *PackRef) error {
 	if pk.CallPriceSats, err = core.CBORUint(m, 107); err != nil {
 		return err
 	}
-	pk.SkillUnsealURL, err = core.CBORText(m, 109)
+	if pk.SkillUnsealURL, err = core.CBORText(m, 109); err != nil {
+		return err
+	}
+	if pk.Description, err = core.CBORText(m, 111); err != nil {
+		return err
+	}
+	if len(pk.Description) > 280 {
+		pk.Description = pk.Description[:280]
+	}
+	if pk.PreviewSample, err = core.CBORText(m, 113); err != nil {
+		return err
+	}
+	if len(pk.PreviewSample) > 280 {
+		pk.PreviewSample = pk.PreviewSample[:280]
+	}
+	pk.BondSats, err = core.CBORUint(m, 115)
 	return err
 }
 

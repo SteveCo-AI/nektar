@@ -152,6 +152,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		Wants:          netSec.unmatchedWants,
 		Deals:          deals,
 		Hubs:           hubsSnap,
+		MutedSellers:   a.mem.DB().MutedSellers(), //nolint:contextcheck // store.DB has no ctx
 		TotalNotebooks: len(repos),
 		SpentToday:     spentToday,
 	})

@@ -262,6 +262,8 @@ func (a *App) buildDashboardListingRow(ctx context.Context, l store.SellListing,
 		"subscriptionPriceSats": l.SubscriptionPriceSats,
 		"freshnessClass":        l.FreshnessClass,
 		"usageRights":           string(nmu.EffectiveRights(nmu.UsageRights(l.UsageRights))),
+		"description":           l.Description,
+		"previewSample":         l.PreviewSample,
 	}
 }
 

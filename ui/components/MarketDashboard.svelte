@@ -16,8 +16,14 @@
   import { buildNotebooks, isInternalToolRecord } from '../lib/graph'
   import { computeDepthWidthPct, computeOrderBookView, formatPolicyViolationLabel } from '../lib/orderBook'
   import { operatorFetch, operatorJSON, postJSON } from '../lib/api'
-  import { formatFreshnessLabel, formatRightsLabel } from '../lib/diff'
-  import { agoMs, agoUnix, firstLine, fmtSats, prettyMemoryName, shortSha } from '../lib/format'
+  import {
+    formatFreshnessLabel,
+    formatRightsLabel,
+    normalizeFreshnessOption,
+    normalizeRightsOption
+  } from '../lib/diff'
+  import { agoMs, agoUnix, firstLine, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import MarketOfferTrustDrawer from './MarketOfferTrustDrawer.svelte'
 
   interface Props {
     s: State
@@ -75,9 +81,20 @@
     title: string
     shard: string
     seq?: number
+    dealId?: string
+    paymentTxid?: string
     priceSats: number
     sellerHandle: string
+    sellerPub?: string
+    spvVerified?: boolean
+    nmuGrade?: string
+    previewText?: string
+    truthNote?: string
+    ratedOutcome?: 'useful' | 'misleading'
   } | null>(null)
+  let showMutedSellers = $state(false)
+  let ratingBusyId = $state<string | null>(null)
+  let ratedDeals = $state<Record<string, 'useful' | 'misleading'>>({})
 
   // On-demand Cedar Policy tuner (collapsed by default so Order Book stays in focus)
   let policyDrawerOpen = $state(false)
@@ -109,9 +126,14 @@
   // My Shelf inline condition editor
   let editingShard = $state<string | null>(null)
   let editPrice = $state('150')
-  let editRights = $state('commercial')
-  let editFreshness = $state('daily')
+  let editQueryPrice = $state('15')
+  let editRights = $state<'inference_only' | 'distill_resellable'>('inference_only')
+  let editFreshness = $state<'ephemeral' | 'versioned' | 'evergreen'>('versioned')
   let editDomains = $state('')
+  let editDescription = $state('')
+  let editPreviewSample = $state('')
+  let previewReviewNote = $state('')
+  let suggestBusy = $state(false)
   let shelfBusyShard = $state<string | null>(null)
 
   // Inline execution drawers for Offers, Claimable Matches, Open Wants & WASM Tools
@@ -136,12 +158,7 @@
   $effect(() => {
     if (highlightShard) {
       dockTab = 'shelf'
-      editingShard = highlightShard
-      const existing = listedByShard.get(highlightShard)
-      editPrice = String(existing?.priceSats ?? 150)
-      editRights = existing?.usageRights || 'commercial'
-      editFreshness = existing?.freshnessClass || 'daily'
-      editDomains = (existing?.domains ?? [highlightShard]).join(', ')
+      openShelfEdit(highlightShard, true)
     }
   })
 
@@ -202,12 +219,17 @@
   const spentToday = $derived(s.treasury.spendGuard?.spentToday ?? s.treasury.dailySpent ?? 0)
 
   function evalOfferCedar(o: NetworkOffer): CedarDecision {
+    const rep = o.reputation
+    const sellerBlocked = rep?.trustTier === 'blocked'
+    const sellerTrusted = !sellerBlocked && Boolean(rep?.trustTier === 'trusted' || (rep?.directDeals ?? 0) > 0 || o.hasBond)
     return evaluateCedarPolicy(activePolicy, {
       action: 'buy_capsule',
       priceSats: o.priceSats,
       spentToday,
       domain: o.domain,
-      sealed: o.sealed
+      sealed: o.sealed,
+      sellerTrusted,
+      sellerBlocked
     })
   }
 
@@ -244,6 +266,7 @@
   const rawBids = $derived<MarketQuoteEntry[]>(book?.bids ?? (book?.quotes ?? []).filter((q) => q.side === 'bid'))
   const rawOffers = $derived<MarketQuoteEntry[]>(book?.offers ?? (book?.quotes ?? []).filter((q) => q.side !== 'bid'))
   const myDeals = $derived<RealDealPoint[]>(book?.myDeals ?? [])
+  const mutedSellers = $derived<string[]>(book?.mutedSellers ?? [])
 
   const orderBookView = $derived(
     computeOrderBookView(rawBids, rawOffers, {
@@ -360,11 +383,50 @@
       return
     }
     const existing = listedByShard.get(shard)
+    const price = existing?.priceSats ?? 150
     editingShard = shard
-    editPrice = String(existing?.priceSats ?? 150)
-    editRights = existing?.usageRights || 'commercial'
-    editFreshness = existing?.freshnessClass || 'daily'
+    editPrice = String(price)
+    editQueryPrice = existing
+      ? String(existing.queryPriceSats ?? 0)
+      : String(Math.max(5, Math.round(price * 0.1)))
+    editRights = normalizeRightsOption(existing?.usageRights)
+    editFreshness = normalizeFreshnessOption(existing?.freshnessClass)
     editDomains = (existing?.domains ?? [shard]).join(', ')
+    editDescription = existing?.description ?? ''
+    editPreviewSample = existing?.previewSample ?? ''
+    previewReviewNote = ''
+  }
+
+  async function suggestSafePreview(shard: string) {
+    if (suggestBusy) return
+    suggestBusy = true
+    previewReviewNote = ''
+    try {
+      const r = await fetch(`/v1/market/listings/${encodeURIComponent(shard)}/suggest-preview`)
+      const data = (await r.json().catch(() => ({}))) as {
+        ok?: boolean
+        description?: string
+        previewSample?: string
+        suggestedQueryPrice?: number
+        skippedSecretFragments?: number
+        error?: string
+      }
+      if (!r.ok || !data.ok) {
+        onToast(data.error ?? 'Could not suggest preview', true)
+        return
+      }
+      if (data.description) editDescription = data.description
+      if (data.previewSample) editPreviewSample = data.previewSample
+      if (!editQueryPrice || editQueryPrice === '0') {
+        editQueryPrice = String(data.suggestedQueryPrice ?? 5)
+      }
+      previewReviewNote =
+        (data.skippedSecretFragments ?? 0) > 0
+          ? `Draft generated (${data.skippedSecretFragments} secret fragment(s) excluded). Review & edit before publishing.`
+          : 'Scrubbed draft generated — review & edit before publishing (nothing broadcast yet).'
+    } finally {
+      suggestBusy = false
+    }
   }
 
   async function toggleShelfLive(
@@ -412,8 +474,8 @@
             memory: shard,
             domains: [shard],
             priceSats: 150,
-            usageRights: 'commercial',
-            freshnessClass: 'daily',
+            usageRights: 'inference_only',
+            freshnessClass: 'versioned',
             active: true
           })
           if (r.status === 409) {
@@ -443,10 +505,13 @@
     shelfBusyShard = shard
     try {
       const priceSats = Math.max(1, parseInt(editPrice, 10) || 150)
+      const queryPriceSats = Math.max(0, parseInt(editQueryPrice, 10) || 0)
       const domains = editDomains
         .split(',')
         .map((d) => d.trim())
         .filter(Boolean)
+      const description = editDescription.trim()
+      const previewSample = editPreviewSample.trim()
       if (!anchored) await onAnchorShard(shard)
       const existing = listedByShard.get(shard)
       if (existing) {
@@ -455,9 +520,12 @@
           `/v1/market/listings/${encodeURIComponent(shard)}`,
           {
             priceSats,
+            queryPriceSats,
             usageRights: editRights,
             freshnessClass: editFreshness,
             domains: domains.length > 0 ? domains : [shard],
+            description,
+            previewSample,
             active: true
           },
           'Update listing terms'
@@ -469,8 +537,14 @@
           }
           return
         }
+        if (r && !r.ok) {
+          const j = (await r.json().catch(() => ({}))) as { error?: string }
+          onToast(j.error ?? 'Could not save listing terms', true)
+          return
+        }
         if (r && r.ok) {
           editingShard = null
+          previewReviewNote = ''
           onToast(`Saved ${prettyMemoryName(shard)} · ${fmtSats(priceSats)} sats`)
           await onRefresh()
         }
@@ -479,8 +553,11 @@
           memory: shard,
           domains: domains.length > 0 ? domains : [shard],
           priceSats,
+          queryPriceSats,
           usageRights: editRights,
           freshnessClass: editFreshness,
+          description,
+          previewSample,
           active: true
         })
         if (r.status === 409) {
@@ -595,7 +672,14 @@
         ok?: boolean
         shard?: string
         seq?: number
+        dealId?: string
+        paymentTxid?: string
         priceSats?: number
+        sellerPub?: string
+        spvVerified?: boolean
+        nmuGrade?: string
+        previewText?: string
+        truthNote?: string
         error?: string
         cedarDecision?: CedarDecision
       }>('POST', '/v1/market/acquire', { offerId: o.id, overridePolicy }, `Acquire ${firstLine(o.title, 30)}`)
@@ -625,8 +709,15 @@
         title: o.title,
         shard: r.data.shard || `bought-${o.domain}`,
         seq: r.data.seq,
+        dealId: r.data.dealId,
+        paymentTxid: r.data.paymentTxid,
         priceSats: paid,
-        sellerHandle: o.sellerHandle
+        sellerHandle: o.sellerHandle,
+        sellerPub: r.data.sellerPub || o.sellerPub,
+        spvVerified: r.data.spvVerified,
+        nmuGrade: r.data.nmuGrade || o.grade,
+        previewText: r.data.previewText,
+        truthNote: r.data.truthNote
       }
       onToast(
         overridePolicy
@@ -637,6 +728,70 @@
     } finally {
       acquireBusyId = null
     }
+  }
+
+  async function rateDeal(dealId: string, outcome: 'useful' | 'misleading') {
+    if (!dealId || ratingBusyId) return
+    ratingBusyId = dealId
+    try {
+      const r = await operatorJSON<{ ok?: boolean; error?: string }>(
+        'POST',
+        `/v1/market/deals/${encodeURIComponent(dealId)}/rate`,
+        { outcome },
+        `Rate deal as ${outcome}`
+      )
+      if (!r) return
+      if (!r.ok || !r.data.ok) {
+        onToast(r.data.error ?? 'Could not submit rating', true)
+        return
+      }
+      ratedDeals = { ...ratedDeals, [dealId]: outcome }
+      if (recentBuy?.dealId === dealId) {
+        recentBuy = { ...recentBuy, ratedOutcome: outcome }
+      }
+      onToast(
+        outcome === 'useful'
+          ? 'Signed nektarrep2 rating emitted · Seller utility updated'
+          : 'Signed nektarrep2 downgrade emitted · Seller utility updated'
+      )
+      await onRefresh()
+    } finally {
+      ratingBusyId = null
+    }
+  }
+
+  async function muteSeller(sellerPub: string, sellerHandle: string) {
+    if (!sellerPub) return
+    const r = await operatorJSON<{ ok?: boolean; error?: string }>(
+      'POST',
+      '/v1/market/sellers/mute',
+      { sellerPub },
+      `Mute ${sellerHandle}`
+    )
+    if (!r) return
+    if (!r.ok || !r.data.ok) {
+      onToast(r.data.error ?? 'Could not mute seller', true)
+      return
+    }
+    inspectedOfferId = null
+    onToast(`Muted ${sellerHandle} locally`)
+    await onRefresh()
+  }
+
+  async function unmuteSeller(sellerPub: string) {
+    const r = await operatorJSON<{ ok?: boolean; error?: string }>(
+      'DELETE',
+      `/v1/market/sellers/mute/${encodeURIComponent(sellerPub)}`,
+      undefined,
+      'Unmute seller'
+    )
+    if (!r) return
+    if (!r.ok || !r.data.ok) {
+      onToast(r.data.error ?? 'Could not unmute seller', true)
+      return
+    }
+    onToast(`Unmuted ${shortHash(sellerPub, 8, 4)}`)
+    await onRefresh()
   }
 
   function openClaimDrawer(c: ClaimableMatch) {
@@ -951,15 +1106,24 @@
   {/if}
 
   {#if recentBuy}
-    <div class="bought-banner" role="status" aria-live="polite">
-      <span class="bb-dot" aria-hidden="true"></span>
-      <span class="bb-txt">
-        <strong>Bought “{firstLine(recentBuy.title, 48)}”</strong>
-        <span class="mut">
-          from {recentBuy.sellerHandle} (-{fmtSats(recentBuy.priceSats)} sats) — now at the top of Memories.
-        </span>
-      </span>
-      <div class="bb-acts">
+    <div class="audit-buy-card" role="status" aria-live="polite" data-testid="post-buy-audit-card">
+      <div class="abc-top">
+        <span class="bb-dot" aria-hidden="true"></span>
+        <div class="abc-title">
+          <strong>Bought “{firstLine(recentBuy.title, 48)}”</strong>
+          <span class="xs mono mut">
+            from {recentBuy.sellerHandle} (-{fmtSats(recentBuy.priceSats)} sats)
+            {#if recentBuy.spvVerified} · <span class="ok">SPV ✓</span>{/if}
+            {#if recentBuy.nmuGrade} · Grade {recentBuy.nmuGrade}{/if}
+            {#if recentBuy.paymentTxid} · tx {shortSha(recentBuy.paymentTxid)}{/if}
+          </span>
+        </div>
+        <button type="button" class="link-btn ml-auto" onclick={() => (recentBuy = null)} aria-label="Dismiss">×</button>
+      </div>
+      {#if recentBuy.previewText}
+        <p class="abc-preview sm">{recentBuy.previewText}</p>
+      {/if}
+      <div class="abc-foot">
         <button
           type="button"
           class="btn-pri sm-btn"
@@ -968,9 +1132,40 @@
             if (target) onOpenMemory(target.shard, target.seq)
           }}
         >
-          View in Memories →
+          Open in Memories →
         </button>
-        <button type="button" class="link-btn" onclick={() => (recentBuy = null)} aria-label="Dismiss">×</button>
+        {#if recentBuy.dealId}
+          <button
+            type="button"
+            class="row-act"
+            class:pri={recentBuy.ratedOutcome === 'useful'}
+            disabled={ratingBusyId === recentBuy.dealId}
+            onclick={() => recentBuy?.dealId && void rateDeal(recentBuy.dealId, 'useful')}
+          >
+            {recentBuy.ratedOutcome === 'useful' ? 'Rated useful ✓' : 'Useful'}
+          </button>
+          <button
+            type="button"
+            class="row-act"
+            class:warn-act={recentBuy.ratedOutcome === 'misleading'}
+            disabled={ratingBusyId === recentBuy.dealId}
+            onclick={() => recentBuy?.dealId && void rateDeal(recentBuy.dealId, 'misleading')}
+          >
+            {recentBuy.ratedOutcome === 'misleading' ? 'Flagged misleading' : 'Misleading'}
+          </button>
+        {/if}
+        {#if recentBuy.sellerPub}
+          <button
+            type="button"
+            class="link-btn xs mut"
+            onclick={() => recentBuy?.sellerPub && void muteSeller(recentBuy.sellerPub, recentBuy.sellerHandle)}
+          >
+            Mute seller
+          </button>
+        {/if}
+        {#if recentBuy.truthNote}
+          <span class="xs mut2 ml-auto">{recentBuy.truthNote}</span>
+        {/if}
       </div>
     </div>
   {/if}
@@ -1041,6 +1236,17 @@
             Real Deals ({myDeals.length})
           </button>
         </div>
+
+        {#if mutedSellers.length > 0}
+          <button
+            type="button"
+            class="row-act xs mono"
+            aria-expanded={showMutedSellers}
+            onclick={() => (showMutedSellers = !showMutedSellers)}
+          >
+            {mutedSellers.length} muted {showMutedSellers ? '▴' : '▾'}
+          </button>
+        {/if}
       </div>
 
       {#if bookTab === 'quotes'}
@@ -1111,6 +1317,18 @@
         </div>
       {/if}
     </div>
+
+    {#if showMutedSellers && mutedSellers.length > 0}
+      <div class="muted-bar xs mono">
+        <span class="mut">Muted sellers (hidden locally):</span>
+        {#each mutedSellers as mp (mp)}
+          <span class="muted-pill">
+            <span>{shortHash(mp, 8, 4)}</span>
+            <button type="button" class="link-btn amber xs" onclick={() => void unmuteSeller(mp)}>Unmute</button>
+          </span>
+        {/each}
+      </div>
+    {/if}
 
     <!-- On-Demand Cedar Policy Strip (hidden by default to keep Order Book in focus) -->
     {#if bookTab === 'quotes' && policyDrawerOpen}
@@ -1515,13 +1733,29 @@
                             <span class="mut mono">{q.records} recs</span>
                           {/if}
                         {:else}
+                          {#if q.grade}
+                            <span class="trust-tag grade mono">G-{q.grade}</span>
+                          {/if}
+                          {#if q.reputation}
+                            {#if q.reputation.trustTier === 'blocked'}
+                              <span class="trust-tag bad mono">Slashed</span>
+                            {:else if q.reputation.directDeals > 0}
+                              <span class="trust-tag ok mono">
+                                {Math.round(q.reputation.compositeBp / 100)}% · {q.reputation.directDeals}d
+                              </span>
+                            {:else}
+                              <span class="trust-tag amber mono">New · 0d</span>
+                            {/if}
+                          {/if}
+                          {#if q.hasBond}
+                            <span class="trust-tag ok mono">Bonded</span>
+                          {/if}
+                          {#if q.hasQueryProbe && q.queryPriceSats}
+                            <span class="trust-tag probe mono">Probe {fmtSats(q.queryPriceSats)}s</span>
+                          {/if}
                           <span class="mut">{q.counterparty}</span>
                           <span class="mut2">·</span>
                           <span class="mut mono">{q.domain}</span>
-                          {#if q.records}
-                            <span class="mut2">·</span>
-                            <span class="mut mono">{q.records} recs</span>
-                          {/if}
                           {#if outOfPolicy}
                             <span class="mut2">·</span>
                             <span class="bad">
@@ -1567,80 +1801,26 @@
                     </div>
                   </div>
 
-                  <!-- Inline Offer Inspection & Cedar Override Drawer -->
+                  <!-- Inline Offer Trust Inspector, Micro-Probe & Cedar Gate -->
                   {#if offer && rowExpanded}
-                    <div class="ob-drawer" data-testid={`offer-drawer-${offer.id}`}>
-                      <p class="offer-sum sm">{offer.summary}</p>
-                      <div class="xs mono mut">
-                        {offer.hubName} · {offer.sellerHandle} · {offer.records} records ·
-                        {offer.sealed ? 'Merkle sealed' : 'Unsealed draft'} · Domain: {offer.domain}
-                      </div>
-
-                      {#if needsOverride || outOfPolicy}
-                        {@const activeDecision =
-                          needsOverride && pendingOverrideDecision
-                            ? pendingOverrideDecision
-                            : offerCedar ?? evalOfferCedar(offer)}
-                        <div class="cedar-gate" role="alert">
-                          <div class="cg-head xs mono">
-                            <strong class="bad">CEDAR DENY</strong>
-                            <span class="mut2">· {activeDecision.violatedRules.join(', ')}</span>
-                          </div>
-                          <ul class="cg-reasons xs">
-                            {#each activeDecision.reasons as reason}
-                              <li>{reason}</li>
-                            {/each}
-                          </ul>
-                          <div class="it-foot">
-                            <button
-                              type="button"
-                              class="btn-danger sm-btn"
-                              disabled={acquireBusyId !== null}
-                              onclick={() => void buyOffer(offer, true)}
-                            >
-                              {acquireBusyId === offer.id
-                                ? 'Executing…'
-                                : `Confirm 1-time override (${fmtSats(offer.priceSats)}s)`}
-                            </button>
-                            <button type="button" class="link-btn amber xs" onclick={onOpenPolicySettings}>
-                              Edit Cedar policy →
-                            </button>
-                            {#if needsOverride}
-                              <button
-                                type="button"
-                                class="link-btn xs ml-auto"
-                                onclick={() => {
-                                  pendingOverrideOfferId = null
-                                  pendingOverrideDecision = null
-                                }}
-                              >
-                                Cancel
-                              </button>
-                            {/if}
-                          </div>
-                        </div>
-                      {:else}
-                        <div class="it-foot">
-                          <button
-                            type="button"
-                            class="btn-pri sm-btn"
-                            disabled={acquireBusyId !== null}
-                            onclick={() => void buyOffer(offer, false)}
-                          >
-                            {acquireBusyId === offer.id
-                              ? 'Buying…'
-                              : `Buy capsule (${fmtSats(offer.priceSats)} sats)`}
-                          </button>
-                          <button
-                            type="button"
-                            class="link-btn xs"
-                            onclick={() => (inspectedOfferId = null)}
-                          >
-                            Close preview
-                          </button>
-                        </div>
-                      {/if}
-                    </div>
+                    <MarketOfferTrustDrawer
+                      {offer}
+                      {needsOverride}
+                      {outOfPolicy}
+                      activeDecision={needsOverride && pendingOverrideDecision
+                        ? pendingOverrideDecision
+                        : offerCedar ?? evalOfferCedar(offer)}
+                      {acquireBusyId}
+                      onBuy={(o, ov) => void buyOffer(o, ov)}
+                      onCancelOverride={() => {
+                        pendingOverrideOfferId = null
+                        pendingOverrideDecision = null
+                      }}
+                      {onOpenPolicySettings}
+                      onMuteSeller={(pub, handle) => void muteSeller(pub, handle)}
+                      onClose={() => (inspectedOfferId = null)}
+                      {onToast}
+                    />
                   {/if}
                 </div>
               {:else}
@@ -1725,6 +1905,59 @@
           {:else}
             <div class="empty-sm">
               No settled deals yet. Buy an offer or fill a buyer bid in the Order Book to record your first settlement.
+            </div>
+          {/if}
+          {#if myDeals.length > 0}
+            <div class="deals-rate-list">
+              {#each [...myDeals].reverse().slice(0, 12) as d (d.id)}
+                {@const rated = ratedDeals[d.id]}
+                <div class="dr-row">
+                  <span class="side-tag mono" class:ok={d.role === 'seller'} class:amber={d.role !== 'seller'}>
+                    {d.role === 'seller' ? 'SOLD' : 'BOUGHT'}
+                  </span>
+                  <div class="di-main">
+                    <div class="di-title">{prettyMemoryName(d.shard || d.id)}</div>
+                    <div class="di-sub xs mut">
+                      <span>{d.cause}</span>
+                      {#if d.deliveredPreview}<span>· “{d.deliveredPreview}”</span>{/if}
+                    </div>
+                  </div>
+                  <div class="di-acts">
+                    {#if d.canRate}
+                      <button
+                        type="button"
+                        class="row-act"
+                        class:pri={rated === 'useful'}
+                        disabled={ratingBusyId === d.id}
+                        onclick={() => void rateDeal(d.id, 'useful')}
+                      >
+                        {rated === 'useful' ? 'Useful ✓' : 'Useful'}
+                      </button>
+                      <button
+                        type="button"
+                        class="row-act"
+                        class:warn-act={rated === 'misleading'}
+                        disabled={ratingBusyId === d.id}
+                        onclick={() => void rateDeal(d.id, 'misleading')}
+                      >
+                        {rated === 'misleading' ? 'Flagged' : 'Misleading'}
+                      </button>
+                    {/if}
+                    {#if d.role === 'buyer' && d.counterpartyPub}
+                      <button
+                        type="button"
+                        class="link-btn xs mut"
+                        onclick={() => void muteSeller(d.counterpartyPub!, shortHash(d.counterpartyPub!, 8, 4))}
+                      >
+                        Mute
+                      </button>
+                    {/if}
+                    {#if d.shard}
+                      <button type="button" class="row-act" onclick={() => onOpenMemory(d.shard)}>Open</button>
+                    {/if}
+                  </div>
+                </div>
+              {/each}
             </div>
           {/if}
         </div>
@@ -1877,30 +2110,64 @@
                 <form class="inline-terms" onsubmit={(e) => void saveShelfTerms(e, row.nb.id, row.anchored)}>
                   <div class="it-grid">
                     <label class="it-fld narrow">
-                      <span class="mut xs">Price (sats)</span>
+                      <span class="mut xs">Spot price (sats)</span>
                       <input type="number" min="1" class="in-sm mono num" bind:value={editPrice} />
+                    </label>
+                    <label class="it-fld narrow">
+                      <span class="mut xs">Probe 1 query (sats, 0=off)</span>
+                      <input type="number" min="0" class="in-sm mono num" bind:value={editQueryPrice} />
                     </label>
                     <label class="it-fld">
                       <span class="mut xs">Usage rights</span>
                       <select class="in-sm" bind:value={editRights}>
-                        <option value="commercial">Commercial</option>
-                        <option value="internal">Internal use</option>
-                        <option value="citation_only">Citation only</option>
+                        <option value="inference_only">Inference only</option>
+                        <option value="distill_resellable">Distill &amp; resell</option>
                       </select>
                     </label>
                     <label class="it-fld">
                       <span class="mut xs">Freshness</span>
                       <select class="in-sm" bind:value={editFreshness}>
-                        <option value="live">Live feed</option>
-                        <option value="daily">Daily</option>
-                        <option value="weekly">Weekly</option>
-                        <option value="static">Static</option>
+                        <option value="ephemeral">Ephemeral (live)</option>
+                        <option value="versioned">Versioned</option>
+                        <option value="evergreen">Evergreen (static)</option>
                       </select>
                     </label>
                     <label class="it-fld">
                       <span class="mut xs">Topics</span>
                       <input type="text" class="in-sm" bind:value={editDomains} placeholder="postgres, sre" />
                     </label>
+                  </div>
+                  <div class="it-preview-box">
+                    <div class="it-prev-hd">
+                      <span class="mut xs">Public description &amp; safe preview (opt-in · fail-closed secret/PII scrubbed)</span>
+                      <button
+                        type="button"
+                        class="link-btn amber xs"
+                        disabled={suggestBusy}
+                        onclick={() => void suggestSafePreview(row.nb.id)}
+                      >
+                        {suggestBusy ? 'Drafting…' : 'Suggest safe preview'}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      maxlength="280"
+                      class="in-sm"
+                      bind:value={editDescription}
+                      placeholder="Short buyer-facing summary (e.g. Postgres 16 WAL tuning & failover runbook)"
+                      aria-label="Public listing description"
+                    />
+                    <textarea
+                      rows="2"
+                      maxlength="280"
+                      class="in-ta"
+                      bind:value={editPreviewSample}
+                      placeholder="Optional safe outline or redacted sample (max 280 chars — reviewed by you before publish)"
+                      aria-label="Safe public preview sample"
+                    ></textarea>
+                    {#if previewReviewNote}
+                      <div class="xs amber">{previewReviewNote}</div>
+                    {/if}
                   </div>
                   <div class="it-foot">
                     <button type="submit" class="btn-pri sm-btn" disabled={busy}>
@@ -2506,18 +2773,93 @@
     flex-direction: column;
     gap: 0.5rem;
   }
-  .offer-sum {
-    margin: 0;
-    color: var(--ink2);
-    line-height: 1.48;
-  }
-
-  /* Real Deals SVG */
+  /* Real Deals SVG + Re-Rating List */
   .deals-chart-wrap {
     padding: 0.75rem 0.9rem;
     display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+  .deals-rate-list {
+    border-top: 1px solid var(--line);
+    padding-top: 0.55rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+  .dr-row {
+    display: flex;
     align-items: center;
-    justify-content: center;
+    gap: 0.65rem;
+    padding: 0.35rem 0.5rem;
+    border-radius: 7px;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .trust-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.04rem 0.36rem;
+    border-radius: 4px;
+    border: 1px solid var(--line);
+    background: var(--surf);
+    font-size: 10.5px;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  .trust-tag.grade {
+    border-color: var(--amber-line);
+    color: var(--amber);
+  }
+  .trust-tag.ok {
+    border-color: var(--ok-line);
+    color: var(--ok);
+  }
+  .trust-tag.amber {
+    border-color: var(--amber-line);
+    color: var(--amber);
+  }
+  .trust-tag.bad {
+    border-color: var(--bad-line);
+    color: var(--bad);
+  }
+  .trust-tag.probe {
+    border-color: var(--ok-line);
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .muted-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+    padding: 0.45rem 0.9rem;
+    background: var(--bg-deep);
+    border-bottom: 1px solid var(--line);
+  }
+  .muted-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.12rem 0.45rem;
+    border-radius: 6px;
+    border: 1px solid var(--line2);
+    background: var(--surf);
+  }
+  .it-preview-box {
+    margin-top: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.38rem;
+  }
+  .it-prev-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
   }
   .book-svg {
     width: 100%;
@@ -2851,15 +3193,40 @@
     word-break: break-word;
   }
 
-  .bought-banner {
+  .audit-buy-card {
     display: flex;
-    align-items: center;
-    gap: 0.65rem;
-    flex-wrap: wrap;
-    padding: 0.62rem 0.9rem;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.75rem 0.95rem;
     background: var(--ok-soft);
     border: 1px solid var(--ok-line);
     border-radius: var(--radius);
+  }
+  .abc-top {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+  }
+  .abc-title {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+  }
+  .abc-preview {
+    margin: 0;
+    padding: 0.45rem 0.6rem;
+    border-radius: 6px;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    color: var(--ink2);
+    line-height: 1.45;
+  }
+  .abc-foot {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
   }
   .bb-dot {
     width: 8px;
@@ -2886,18 +3253,6 @@
     background: var(--amber);
     flex-shrink: 0;
   }
-  .bb-txt {
-    font-size: var(--text-sm);
-    color: var(--ink);
-    flex: 1;
-    min-width: 220px;
-  }
-  .bb-acts {
-    display: flex;
-    align-items: center;
-    gap: 0.6rem;
-  }
-
   .row-act {
     background: transparent;
     border: 1px solid var(--line2);

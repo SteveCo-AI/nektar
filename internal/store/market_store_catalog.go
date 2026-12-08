@@ -170,12 +170,12 @@ func (d *DB) SaveSellListing(l SellListing) error {
 		INSERT OR REPLACE INTO sell_listings (
 			shard, domains_json, price_sats, price_per_unit, query_price_sats, subscription_price_sats,
 			subscription_duration_sec, freshness_class, usage_rights, min_advertised_grade,
-			description, ontology_id, allow_raw, dynamic_pricing_json, active, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			description, preview_sample, ontology_id, allow_raw, dynamic_pricing_json, active, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		l.Shard, string(doms), l.PriceSats, boolToInt(l.PricePerUnit), l.QueryPriceSats, l.SubscriptionPriceSats,
 		l.SubscriptionDurationSec, strings.ToLower(strings.TrimSpace(l.FreshnessClass)), usageRights,
 		strings.ToUpper(strings.TrimSpace(l.MinAdvertisedGrade)),
-		l.Description, l.OntologyID, boolToInt(l.AllowRaw), l.DynamicPricingJSON, boolToInt(l.Active), l.CreatedAt)
+		l.Description, l.PreviewSample, l.OntologyID, boolToInt(l.AllowRaw), l.DynamicPricingJSON, boolToInt(l.Active), l.CreatedAt)
 	return err
 }
 
@@ -186,7 +186,7 @@ func scanSellListing(s scanner) (SellListing, error) {
 	if err := s.Scan(
 		&l.Shard, &domJSON, &l.PriceSats, &pricePerUnit, &l.QueryPriceSats, &l.SubscriptionPriceSats,
 		&l.SubscriptionDurationSec, &l.FreshnessClass, &l.UsageRights, &l.MinAdvertisedGrade,
-		&l.Description, &l.OntologyID, &allowRaw, &l.DynamicPricingJSON, &active, &l.CreatedAt,
+		&l.Description, &l.PreviewSample, &l.OntologyID, &allowRaw, &l.DynamicPricingJSON, &active, &l.CreatedAt,
 	); err != nil {
 		return SellListing{}, err
 	}
@@ -200,7 +200,76 @@ func scanSellListing(s scanner) (SellListing, error) {
 const sellListingSelectCols = `shard, domains_json, price_sats, COALESCE(price_per_unit, 0),
 	COALESCE(query_price_sats, 0), COALESCE(subscription_price_sats, 0), COALESCE(subscription_duration_sec, 0),
 	COALESCE(freshness_class, ''), COALESCE(usage_rights, 'inference_only'), COALESCE(min_advertised_grade, ''),
-	description, COALESCE(ontology_id, ''), COALESCE(allow_raw, 0), dynamic_pricing_json, active, created_at`
+	description, COALESCE(preview_sample, ''), COALESCE(ontology_id, ''), COALESCE(allow_raw, 0), dynamic_pricing_json, active, created_at`
+
+func (d *DB) ensureSellListingPreviewColumn() error {
+	tx, err := d.sql.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := ensureColumnTx(tx, "sell_listings", "preview_sample", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const mutedSellersKVKey = "muted_sellers_v1"
+
+// MutedSellers returns the locally muted seller public keys (always non-nil, lowercase hex).
+func (d *DB) MutedSellers() []string {
+	out := []string{}
+	if d == nil {
+		return out
+	}
+	var saved []string
+	if ok, err := d.GetJSON(mutedSellersKVKey, &saved); err == nil && ok {
+		seen := make(map[string]bool, len(saved))
+		for _, p := range saved {
+			norm := strings.ToLower(strings.TrimSpace(p))
+			if norm != "" && !seen[norm] {
+				seen[norm] = true
+				out = append(out, norm)
+			}
+		}
+	}
+	return out
+}
+
+// MuteSeller adds sellerPub to the local muted-seller list and returns the updated list.
+func (d *DB) MuteSeller(sellerPub string) ([]string, error) {
+	norm := strings.ToLower(strings.TrimSpace(sellerPub))
+	if norm == "" {
+		return nil, errors.New("store: seller pub is required")
+	}
+	cur := d.MutedSellers()
+	for _, existing := range cur {
+		if existing == norm {
+			return cur, nil
+		}
+	}
+	cur = append(cur, norm)
+	if err := d.SetJSON(mutedSellersKVKey, cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+// UnmuteSeller removes sellerPub from the local muted-seller list and returns the updated list.
+func (d *DB) UnmuteSeller(sellerPub string) ([]string, error) {
+	norm := strings.ToLower(strings.TrimSpace(sellerPub))
+	cur := d.MutedSellers()
+	next := make([]string, 0, len(cur))
+	for _, existing := range cur {
+		if existing != norm {
+			next = append(next, existing)
+		}
+	}
+	if err := d.SetJSON(mutedSellersKVKey, next); err != nil {
+		return nil, err
+	}
+	return next, nil
+}
 
 // GetSellListing returns the SellListing for shard, or (nil, nil) if not listed.
 func (d *DB) GetSellListing(shard string) (*SellListing, error) {

@@ -102,6 +102,7 @@ CREATE INDEX IF NOT EXISTS idx_shard_subs_buyer ON shard_subscriptions(buyer_pub
 		{"freshness_class", "TEXT NOT NULL DEFAULT ''"},
 		{"usage_rights", "TEXT NOT NULL DEFAULT 'inference_only'"},
 		{"min_advertised_grade", "TEXT NOT NULL DEFAULT ''"},
+		{"preview_sample", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, c := range cols {
 		if err := ensureColumnTx(tx, "sell_listings", c.col, c.def); err != nil {

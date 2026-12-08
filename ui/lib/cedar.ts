@@ -16,6 +16,8 @@ export interface CedarPolicyConfig {
   killSwitch: boolean
 }
 
+const SANDBOX_MAX_DEAL_SATS = 50
+
 export interface CedarEvaluationContext {
   action: 'buy_capsule' | 'sell_capsule' | 'fill_bid' | 'invoke_box'
   priceSats: number
@@ -23,6 +25,8 @@ export interface CedarEvaluationContext {
   domain?: string
   sealed?: boolean
   piiRedactions?: number
+  sellerTrusted?: boolean
+  sellerBlocked?: boolean
 }
 
 export interface CedarDecision {
@@ -153,6 +157,19 @@ export function generateCedarDsl(cfg: CedarPolicyConfig): string {
     )
   }
 
+  lines.push(
+    '',
+    '@id("nektar-forbid-untrusted-sandbox")',
+    'forbid(',
+    '  principal == Nektar::Agent::"local",',
+    '  action == Nektar::Action::"buy_capsule",',
+    '  resource',
+    ') when {',
+    '  resource.sellerTrusted == false &&',
+    `  context.priceSats > ${SANDBOX_MAX_DEAL_SATS}`,
+    '};'
+  )
+
   return lines.join('\n')
 }
 
@@ -184,6 +201,14 @@ export function evaluateCedarPolicy(
   }
 
   if (isBuy) {
+    if (ctx.sellerBlocked) {
+      violatedRules.push('nektar-forbid-slashed-seller')
+      reasons.push('Seller is slashed or blocked by Mangle trust policy')
+    }
+    if (ctx.action === 'buy_capsule' && ctx.sellerTrusted === false && ctx.priceSats > SANDBOX_MAX_DEAL_SATS) {
+      violatedRules.push('nektar-forbid-untrusted-sandbox')
+      reasons.push(`Unknown seller (0 deals, unbonded) exceeds ${SANDBOX_MAX_DEAL_SATS}s newcomer sandbox cap`)
+    }
     if (ctx.priceSats > cfg.maxPerDeal) {
       violatedRules.push('nektar-forbid-spend-cap')
       reasons.push(`Price ${ctx.priceSats}s exceeds ${cfg.maxPerDeal}s per-deal cap`)

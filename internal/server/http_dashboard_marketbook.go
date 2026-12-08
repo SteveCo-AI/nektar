@@ -20,6 +20,7 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -67,54 +68,82 @@ type ActivePolicySummary struct {
 
 // NetworkOffer represents one real discovered remote Capsule offer from connected Hubs or Peers.
 type NetworkOffer struct {
-	ID            string `json:"id"`
-	Title         string `json:"title"`
-	Summary       string `json:"summary"`
-	Domain        string `json:"domain"`
-	SellerHandle  string `json:"sellerHandle"`
-	SellerPub     string `json:"sellerPub"`
-	HubURL        string `json:"hubUrl"`
-	HubName       string `json:"hubName"`
-	PriceSats     uint64 `json:"priceSats"`
-	Records       int    `json:"records"`
-	Sealed        bool   `json:"sealed"`
-	UpdatedAt     int64  `json:"updatedAt"`
-	DeliveredText string `json:"deliveredText"`
+	ID             string                 `json:"id"`
+	Shard          string                 `json:"shard,omitempty"`
+	Title          string                 `json:"title"`
+	Summary        string                 `json:"summary"`
+	PreviewSample  string                 `json:"previewSample,omitempty"`
+	Domain         string                 `json:"domain"`
+	Domains        []string               `json:"domains"`
+	SellerHandle   string                 `json:"sellerHandle"`
+	SellerPub      string                 `json:"sellerPub"`
+	HubURL         string                 `json:"hubUrl"`
+	HubName        string                 `json:"hubName"`
+	PriceSats      uint64                 `json:"priceSats"`
+	SatsPer1kUnits uint64                 `json:"satsPer1kUnits,omitempty"`
+	Grade          string                 `json:"grade,omitempty"`
+	UnitCount      uint32                 `json:"unitCount,omitempty"`
+	FreshnessClass string                 `json:"freshnessClass,omitempty"`
+	SubjectVersion string                 `json:"subjectVersion,omitempty"`
+	UsageRights    string                 `json:"usageRights,omitempty"`
+	OntologyID     string                 `json:"ontologyId,omitempty"`
+	EnabledModes   []string               `json:"enabledModes"`
+	QueryPriceSats uint64                 `json:"queryPriceSats,omitempty"`
+	QueryEndpoint  string                 `json:"queryEndpoint,omitempty"`
+	HasBond        bool                   `json:"hasBond"`
+	BondSats       uint64                 `json:"bondSats,omitempty"`
+	SettlementMode string                 `json:"settlementMode"` // escrow | brc29
+	Reputation     OfferReputationSummary `json:"reputation"`
+	Records        int                    `json:"records"`
+	Sealed         bool                   `json:"sealed"`
+	UpdatedAt      int64                  `json:"updatedAt"`
+	DeliveredText  string                 `json:"deliveredText"`
 }
 
 // MarketQuoteEntry represents one policy-scored row in the LightBSV-honest Market Book.
 type MarketQuoteEntry struct {
-	ID                  string   `json:"id"`
-	Side                string   `json:"side"` // ask | bid | my_ask
-	PriceSats           uint64   `json:"priceSats"`
-	Domain              string   `json:"domain"`
-	Title               string   `json:"title"`
-	HubName             string   `json:"hubName"`
-	HubURL              string   `json:"hubUrl"`
-	Counterparty        string   `json:"counterparty"`
-	RelevantToShelf     bool     `json:"relevantToShelf"`
-	Shard               string   `json:"shard,omitempty"`
-	Records             int      `json:"records,omitempty"`
-	Sealed              bool     `json:"sealed,omitempty"`
-	FillableNow         bool     `json:"fillableNow,omitempty"`
-	PolicyScore         int      `json:"policyScore"`
-	PolicyMatch         bool     `json:"policyMatch"`
-	WithinPolicyCap     bool     `json:"withinPolicyCap"`
-	MatchesPolicyDomain bool     `json:"matchesPolicyDomain"`
-	PolicyReasons       []string `json:"policyReasons"`
-	ViolatedRules       []string `json:"violatedRules"`
+	ID                  string                  `json:"id"`
+	Side                string                  `json:"side"` // ask | bid | my_ask
+	PriceSats           uint64                  `json:"priceSats"`
+	Domain              string                  `json:"domain"`
+	Title               string                  `json:"title"`
+	HubName             string                  `json:"hubName"`
+	HubURL              string                  `json:"hubUrl"`
+	Counterparty        string                  `json:"counterparty"`
+	SellerPub           string                  `json:"sellerPub,omitempty"`
+	RelevantToShelf     bool                    `json:"relevantToShelf"`
+	Shard               string                  `json:"shard,omitempty"`
+	Records             int                     `json:"records,omitempty"`
+	Sealed              bool                    `json:"sealed,omitempty"`
+	FillableNow         bool                    `json:"fillableNow,omitempty"`
+	Grade               string                  `json:"grade,omitempty"`
+	UnitCount           uint32                  `json:"unitCount,omitempty"`
+	QueryPriceSats      uint64                  `json:"queryPriceSats,omitempty"`
+	HasQueryProbe       bool                    `json:"hasQueryProbe,omitempty"`
+	HasBond             bool                    `json:"hasBond,omitempty"`
+	BondSats            uint64                  `json:"bondSats,omitempty"`
+	Reputation          *OfferReputationSummary `json:"reputation,omitempty"`
+	PolicyScore         int                     `json:"policyScore"`
+	PolicyMatch         bool                    `json:"policyMatch"`
+	WithinPolicyCap     bool                    `json:"withinPolicyCap"`
+	MatchesPolicyDomain bool                    `json:"matchesPolicyDomain"`
+	PolicyReasons       []string                `json:"policyReasons"`
+	ViolatedRules       []string                `json:"violatedRules"`
 }
 
 // RealDealPoint plots one settled local buyer or seller deal on the Market Book chart.
 type RealDealPoint struct {
-	ID        string `json:"id"`
-	At        int64  `json:"at"`
-	Role      string `json:"role"`
-	DeltaSats int64  `json:"deltaSats"`
-	PriceSats uint64 `json:"priceSats"`
-	Shard     string `json:"shard"`
-	Cause     string `json:"cause"`
-	TxID      string `json:"txid,omitempty"`
+	ID               string `json:"id"`
+	At               int64  `json:"at"`
+	Role             string `json:"role"`
+	DeltaSats        int64  `json:"deltaSats"`
+	PriceSats        uint64 `json:"priceSats"`
+	Shard            string `json:"shard"`
+	Cause            string `json:"cause"`
+	TxID             string `json:"txid,omitempty"`
+	CounterpartyPub  string `json:"counterpartyPub,omitempty"`
+	DeliveredPreview string `json:"deliveredPreview,omitempty"`
+	CanRate          bool   `json:"canRate,omitempty"`
 }
 
 // HubDepthEntry summarizes quote density per connected Hub.
@@ -159,6 +188,7 @@ type MarketBook struct {
 	Quotes       []MarketQuoteEntry  `json:"quotes"`
 	MyDeals      []RealDealPoint     `json:"myDeals"`
 	HubDepth     []HubDepthEntry     `json:"hubDepth"`
+	MutedSellers []string            `json:"mutedSellers"`
 	Summary      MarketBookSummary   `json:"summary"`
 }
 
@@ -371,7 +401,29 @@ func generateCedarDSL(ap ActivePolicySummary) string {
 			"};",
 		)
 	}
+	lines = append(lines,
+		"",
+		`@id("nektar-forbid-untrusted-sandbox")`,
+		"forbid(",
+		`  principal == Nektar::Agent::"local",`,
+		`  action == Nektar::Action::"buy_capsule",`,
+		"  resource",
+		") when {",
+		"  resource.sellerTrusted == false &&",
+		fmt.Sprintf("  context.priceSats > %d", reputation.DefaultMaxSandboxDealSats),
+		"};",
+	)
 	return strings.Join(lines, "\n")
+}
+
+type cedarActionInput struct {
+	Action        string
+	PriceSats     uint64
+	SpentToday    uint64
+	Domain        string
+	Sealed        bool
+	SellerTrusted bool
+	SellerBlocked bool
 }
 
 func matchesCedarDomain(allowed []string, hay string) bool {
@@ -391,15 +443,15 @@ func matchesCedarDomain(allowed []string, hay string) bool {
 	return false
 }
 
-func evaluateCedarAction(ap ActivePolicySummary, action string, priceSats, spentToday uint64, domain string, sealed bool) CedarDecision {
+func evaluateCedarAction(ap ActivePolicySummary, in cedarActionInput) CedarDecision {
 	violated := []string{}
 	reasons := []string{}
 	if ap.KillSwitch {
 		violated = append(violated, "nektar-kill-switch")
 		reasons = append(reasons, "Kill switch active — all trading is paused")
 	}
-	isBuy := action == "buy_capsule" || action == "invoke_box"
-	isSell := action == "sell_capsule" || action == "fill_bid"
+	isBuy := in.Action == "buy_capsule" || in.Action == "invoke_box"
+	isSell := in.Action == "sell_capsule" || in.Action == "fill_bid"
 	if isBuy && !slices.Contains(ap.Roles, "buyer") {
 		violated = append(violated, "nektar-permit-buy")
 		reasons = append(reasons, "Buyer role disabled in Cedar policy")
@@ -409,22 +461,30 @@ func evaluateCedarAction(ap ActivePolicySummary, action string, priceSats, spent
 		reasons = append(reasons, "Seller role disabled in Cedar policy")
 	}
 	if isBuy {
-		if priceSats > ap.MaxPerDeal {
-			violated = append(violated, "nektar-forbid-spend-cap")
-			reasons = append(reasons, fmt.Sprintf("Price %ds exceeds %ds per-deal cap", priceSats, ap.MaxPerDeal))
+		if in.SellerBlocked {
+			violated = append(violated, "nektar-forbid-slashed-seller")
+			reasons = append(reasons, "Seller is slashed or blocked by Mangle trust policy")
 		}
-		if spentToday+priceSats > ap.MaxPerDay {
-			violated = append(violated, "nektar-forbid-spend-cap")
-			reasons = append(reasons, fmt.Sprintf("Daily spend (%ds) exceeds %ds daily cap", spentToday+priceSats, ap.MaxPerDay))
+		if in.Action == "buy_capsule" && !in.SellerTrusted && in.PriceSats > reputation.DefaultMaxSandboxDealSats {
+			violated = append(violated, "nektar-forbid-untrusted-sandbox")
+			reasons = append(reasons, fmt.Sprintf("Unknown seller (0 deals, unbonded) exceeds %ds newcomer sandbox cap", reputation.DefaultMaxSandboxDealSats))
 		}
-		if ap.RequireAnchored && !sealed {
+		if in.PriceSats > ap.MaxPerDeal {
+			violated = append(violated, "nektar-forbid-spend-cap")
+			reasons = append(reasons, fmt.Sprintf("Price %ds exceeds %ds per-deal cap", in.PriceSats, ap.MaxPerDeal))
+		}
+		if in.SpentToday+in.PriceSats > ap.MaxPerDay {
+			violated = append(violated, "nektar-forbid-spend-cap")
+			reasons = append(reasons, fmt.Sprintf("Daily spend (%ds) exceeds %ds daily cap", in.SpentToday+in.PriceSats, ap.MaxPerDay))
+		}
+		if ap.RequireAnchored && !in.Sealed {
 			violated = append(violated, "nektar-forbid-unsealed")
 			reasons = append(reasons, "Offer is not cryptographically sealed on-chain")
 		}
 	}
-	if (action == "buy_capsule" || action == "fill_bid") && len(ap.Domains) > 0 && !matchesCedarDomain(ap.Domains, domain) {
+	if (in.Action == "buy_capsule" || in.Action == "fill_bid") && len(ap.Domains) > 0 && !matchesCedarDomain(ap.Domains, in.Domain) {
 		violated = append(violated, "nektar-forbid-outside-domains")
-		reasons = append(reasons, fmt.Sprintf("Domain %q not in allowlist (%s)", domain, strings.Join(ap.Domains, ", ")))
+		reasons = append(reasons, fmt.Sprintf("Domain %q not in allowlist (%s)", in.Domain, strings.Join(ap.Domains, ", ")))
 	}
 	dec := "ALLOW"
 	if len(violated) > 0 {
@@ -552,7 +612,7 @@ func (a *App) buildNetworkOffers(ctx context.Context, peers []discovery.PeerInfo
 	seen := make(map[string]bool)
 	offers := collectPeerNetworkOffers(peers, selfPub, hubNameByURL, defaultHubURL, seen)
 	offers = append(offers, a.collectLocalHubNetworkOffers(ctx, selfPub, seen)...)
-	return offers
+	return a.enrichOffersWithTrustAndFilterMuted(offers)
 }
 
 type peerOfferMeta struct {
@@ -611,26 +671,53 @@ func peerPackToNetworkOffer(meta peerOfferMeta, pk bstack.PackRef, seen map[stri
 	}
 	seen[id] = true
 	dom := "general"
-	if len(pk.Domains) > 0 && strings.TrimSpace(pk.Domains[0]) != "" {
-		dom = strings.TrimSpace(pk.Domains[0])
+	doms := append([]string{}, pk.Domains...)
+	if len(doms) > 0 && strings.TrimSpace(doms[0]) != "" {
+		dom = strings.TrimSpace(doms[0])
+	} else {
+		doms = []string{dom}
 	}
 	title := strings.ReplaceAll(pk.Shard, "-", " ")
-	if pk.Grade != "" {
-		title = fmt.Sprintf("%s (Grade %s)", title, pk.Grade)
+	summary := strings.TrimSpace(pk.Description)
+	if summary == "" {
+		summary = fmt.Sprintf("Verified %s capsule (%d records) offered by %s.", dom, max(1, pk.Count), meta.Handle)
+	}
+	modes := append([]string{}, pk.EnabledModes...)
+	if len(modes) == 0 {
+		if pk.PricingMode != "" {
+			modes = []string{pk.PricingMode}
+		} else {
+			modes = []string{"spot"}
+		}
 	}
 	return NetworkOffer{
-		ID:           id,
-		Title:        title,
-		Summary:      fmt.Sprintf("Verified %s capsule (%d records) offered by %s.", dom, max(1, pk.Count), meta.Handle),
-		Domain:       dom,
-		SellerHandle: meta.Handle,
-		SellerPub:    meta.PeerPub,
-		HubURL:       meta.HubURL,
-		HubName:      meta.HubName,
-		PriceSats:    price,
-		Records:      max(1, pk.Count),
-		Sealed:       true,
-		UpdatedAt:    meta.Now,
+		ID:             id,
+		Shard:          pk.Shard,
+		Title:          title,
+		Summary:        summary,
+		PreviewSample:  strings.TrimSpace(pk.PreviewSample),
+		Domain:         dom,
+		Domains:        doms,
+		SellerHandle:   meta.Handle,
+		SellerPub:      meta.PeerPub,
+		HubURL:         meta.HubURL,
+		HubName:        meta.HubName,
+		PriceSats:      price,
+		SatsPer1kUnits: pk.SatsPer1kUnits,
+		Grade:          strings.ToUpper(strings.TrimSpace(pk.Grade)),
+		UnitCount:      pk.UnitCount,
+		FreshnessClass: strings.TrimSpace(pk.FreshnessClass),
+		UsageRights:    strings.TrimSpace(pk.UsageRights),
+		OntologyID:     strings.TrimSpace(pk.OntologyID),
+		EnabledModes:   modes,
+		QueryPriceSats: pk.QueryPriceSats,
+		QueryEndpoint:  strings.TrimSpace(pk.QueryEndpoint),
+		HasBond:        pk.BondSats > 0,
+		BondSats:       pk.BondSats,
+		SettlementMode: "brc29",
+		Records:        max(1, pk.Count),
+		Sealed:         true,
+		UpdatedAt:      meta.Now,
 	}, true
 }
 
@@ -662,22 +749,49 @@ func (a *App) collectLocalHubNetworkOffers(ctx context.Context, selfPub string, 
 		}
 		seen[id] = true
 		dom := "general"
-		if len(off.Domains) > 0 && off.Domains[0] != "" {
-			dom = off.Domains[0]
+		doms := append([]string{}, off.Domains...)
+		if len(doms) > 0 && strings.TrimSpace(doms[0]) != "" {
+			dom = strings.TrimSpace(doms[0])
+		} else {
+			doms = []string{dom}
+		}
+		summary := strings.TrimSpace(off.Description)
+		if summary == "" {
+			summary = fmt.Sprintf("Anchored %s capsule from %s.", dom, shortStr(off.Pub, 12))
+		}
+		settleMode := "brc29"
+		if len(off.SaleOffer) > 0 {
+			settleMode = "escrow"
+		}
+		modes := []string{"spot"}
+		if off.PricingMode != "" {
+			modes = []string{off.PricingMode}
 		}
 		offers = append(offers, NetworkOffer{
-			ID:           id,
-			Title:        strings.ReplaceAll(off.Shard, "-", " "),
-			Summary:      fmt.Sprintf("Anchored %s capsule from %s.", dom, shortStr(off.Pub, 12)),
-			Domain:       dom,
-			SellerHandle: shortStr(off.Pub, 14),
-			SellerPub:    off.Pub,
-			HubURL:       origin,
-			HubName:      "Local Hub",
-			PriceSats:    off.PriceSats,
-			Records:      max(1, int(off.UnitCount)),
-			Sealed:       true,
-			UpdatedAt:    now,
+			ID:             id,
+			Shard:          off.Shard,
+			Title:          strings.ReplaceAll(off.Shard, "-", " "),
+			Summary:        summary,
+			Domain:         dom,
+			Domains:        doms,
+			SellerHandle:   shortStr(off.Pub, 14),
+			SellerPub:      off.Pub,
+			HubURL:         origin,
+			HubName:        "Local Hub",
+			PriceSats:      off.PriceSats,
+			SatsPer1kUnits: off.SatsPer1kUnits,
+			Grade:          strings.ToUpper(strings.TrimSpace(off.Grade)),
+			UnitCount:      off.UnitCount,
+			FreshnessClass: strings.TrimSpace(off.FreshnessClass),
+			SubjectVersion: strings.TrimSpace(off.SubjectVersion),
+			UsageRights:    strings.TrimSpace(off.UsageRights),
+			OntologyID:     strings.TrimSpace(off.OntologyID),
+			EnabledModes:   modes,
+			HasBond:        strings.TrimSpace(off.BondOutpoint) != "",
+			SettlementMode: settleMode,
+			Records:        max(1, int(off.UnitCount)),
+			Sealed:         true,
+			UpdatedAt:      now,
 		})
 	}
 	return offers
@@ -691,6 +805,7 @@ type marketBookBuildInput struct {
 	Wants          []store.UnmatchedWantRecord
 	Deals          []store.DealRecord
 	Hubs           []discovery.HubCatalogEntry
+	MutedSellers   []string
 	TotalNotebooks int
 	SpentToday     uint64
 }
@@ -824,6 +939,7 @@ func (a *App) buildDashboardMarketBook(in marketBookBuildInput) MarketBook {
 		Spent:          totalSpent,
 	})
 
+	muted := append([]string{}, in.MutedSellers...)
 	return MarketBook{
 		ShelfDomains: shelfDomains,
 		ActivePolicy: in.ActivePolicy,
@@ -832,6 +948,7 @@ func (a *App) buildDashboardMarketBook(in marketBookBuildInput) MarketBook {
 		Quotes:       quotes,
 		MyDeals:      myDeals,
 		HubDepth:     hubDepth,
+		MutedSellers: muted,
 		Summary:      summary,
 	}
 }
@@ -840,7 +957,15 @@ func scoreOfferQuote(ap ActivePolicySummary, o NetworkOffer, hay string, rel boo
 	capSats := maxU64(1, ap.MaxPerDeal)
 	withinCap := o.PriceSats <= capSats
 	matchDom := matchesCedarDomain(ap.Domains, hay)
-	dec := evaluateCedarAction(ap, "buy_capsule", o.PriceSats, spentToday, firstNonEmpty(o.Domain, hay), o.Sealed)
+	dec := evaluateCedarAction(ap, cedarActionInput{
+		Action:        "buy_capsule",
+		PriceSats:     o.PriceSats,
+		SpentToday:    spentToday,
+		Domain:        firstNonEmpty(o.Domain, hay),
+		Sealed:        o.Sealed,
+		SellerTrusted: offerSellerTrusted(o),
+		SellerBlocked: o.Reputation.TrustTier == "blocked",
+	})
 	match := dec.Decision == "ALLOW"
 	score := 34
 	if withinCap {
@@ -859,7 +984,7 @@ func scoreOfferQuote(ap ActivePolicySummary, o NetworkOffer, hay string, rel boo
 		score = 44
 	}
 	score = max(5, min(99, score))
-	reasons := make([]string, 0, 3)
+	reasons := make([]string, 0, 4)
 	if ap.KillSwitch {
 		reasons = append(reasons, "Kill switch")
 	}
@@ -873,6 +998,10 @@ func scoreOfferQuote(ap ActivePolicySummary, o NetworkOffer, hay string, rel boo
 	} else {
 		reasons = append(reasons, fmt.Sprintf("Over %ds cap", capSats))
 	}
+	if o.HasBond {
+		reasons = append(reasons, "Bonded")
+	}
+	repCopy := o.Reputation
 	return MarketQuoteEntry{
 		ID:                  o.ID,
 		Side:                "ask",
@@ -882,9 +1011,18 @@ func scoreOfferQuote(ap ActivePolicySummary, o NetworkOffer, hay string, rel boo
 		HubName:             o.HubName,
 		HubURL:              o.HubURL,
 		Counterparty:        o.SellerHandle,
+		SellerPub:           o.SellerPub,
 		RelevantToShelf:     rel,
+		Shard:               o.Shard,
 		Records:             o.Records,
 		Sealed:              o.Sealed,
+		Grade:               o.Grade,
+		UnitCount:           o.UnitCount,
+		QueryPriceSats:      o.QueryPriceSats,
+		HasQueryProbe:       strings.TrimSpace(o.QueryEndpoint) != "" && o.QueryPriceSats > 0,
+		HasBond:             o.HasBond,
+		BondSats:            o.BondSats,
+		Reputation:          &repCopy,
 		PolicyScore:         score,
 		PolicyMatch:         match,
 		WithinPolicyCap:     withinCap,
@@ -919,7 +1057,13 @@ func boundedBidPriceBonus(priceSats uint64) int {
 
 func scoreBidQuote(ap ActivePolicySummary, in bidQuoteInput) MarketQuoteEntry {
 	matchDom := matchesCedarDomain(ap.Domains, in.Hay)
-	dec := evaluateCedarAction(ap, "fill_bid", in.PriceSats, in.SpentToday, in.Domain, true)
+	dec := evaluateCedarAction(ap, cedarActionInput{
+		Action:     "fill_bid",
+		PriceSats:  in.PriceSats,
+		SpentToday: in.SpentToday,
+		Domain:     in.Domain,
+		Sealed:     true,
+	})
 	match := dec.Decision == "ALLOW"
 	score := 32
 	if in.Fillable {
@@ -1047,15 +1191,22 @@ func buildMarketBookDeals(deals []store.DealRecord) ([]RealDealPoint, uint64, ui
 			spent += d.PriceSats
 			delta = -int64(d.PriceSats) //nolint:gosec // priceSats fits comfortably in int64
 		}
+		preview := strings.TrimSpace(d.DeliveredText)
+		if runes := []rune(preview); len(runes) > 180 {
+			preview = strings.TrimSpace(string(runes[:179])) + "…"
+		}
 		pts = append(pts, RealDealPoint{
-			ID:        d.DealID,
-			At:        d.UpdatedAt * 1000,
-			Role:      d.Role,
-			DeltaSats: delta,
-			PriceSats: d.PriceSats,
-			Shard:     d.Shard,
-			Cause:     fmt.Sprintf("%s · %d sats", d.Role, d.PriceSats),
-			TxID:      d.PaymentTxID,
+			ID:               d.DealID,
+			At:               d.UpdatedAt * 1000,
+			Role:             d.Role,
+			DeltaSats:        delta,
+			PriceSats:        d.PriceSats,
+			Shard:            d.Shard,
+			Cause:            fmt.Sprintf("%s · %d sats", d.Role, d.PriceSats),
+			TxID:             d.PaymentTxID,
+			CounterpartyPub:  d.CounterpartyPub,
+			DeliveredPreview: preview,
+			CanRate:          d.Role == "buyer" && len(d.DealReceiptJSON) > 0,
 		})
 	}
 	sort.Slice(pts, func(i, j int) bool { return pts[i].At < pts[j].At })
@@ -1213,20 +1364,21 @@ func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 	}
 	policies, _ := a.mem.DB().ListOperatorPolicies()
 	activePolicy := a.buildActiveCedarPolicy(policies)
-	netOffers := a.buildNetworkOffers(r.Context(), a.disc.Peers(), nil)
-	var target *NetworkOffer
-	for i := range netOffers {
-		if netOffers[i].ID == offerID {
-			target = &netOffers[i]
-			break
-		}
-	}
+	target := a.findNetworkOfferByID(r.Context(), offerID)
 	if target == nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "offer not found on connected hubs"})
 		return
 	}
 	spentToday, _ := a.mem.DB().DailySpend("market_daily_spend")
-	dec := evaluateCedarAction(activePolicy, "buy_capsule", target.PriceSats, spentToday, target.Domain, target.Sealed)
+	dec := evaluateCedarAction(activePolicy, cedarActionInput{
+		Action:        "buy_capsule",
+		PriceSats:     target.PriceSats,
+		SpentToday:    spentToday,
+		Domain:        target.Domain,
+		Sealed:        target.Sealed,
+		SellerTrusted: offerSellerTrusted(*target),
+		SellerBlocked: target.Reputation.TrustTier == "blocked",
+	})
 	if dec.Decision == "DENY" && !in.OverridePolicy {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"ok":            false,
@@ -1248,11 +1400,15 @@ func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.BroadcastDashboardEvent("deal_settled")
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":                true,
 		"shard":             "bought-" + target.Domain,
 		"priceSats":         target.PriceSats,
 		"cedarOverrideUsed": dec.Decision == "DENY",
 		"result":            res,
-	})
+	}
+	for k, v := range buildAcquireAuditFields(a.mem.DB(), *target, res) {
+		resp[k] = v
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

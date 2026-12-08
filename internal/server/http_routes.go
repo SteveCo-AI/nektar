@@ -315,6 +315,11 @@ func (a *App) registerMarketAndAutonomyRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/market/feeds/{shard}", a.handleMarketFeedSSE)
 	mux.HandleFunc("GET /v1/market/ticker", a.handleMarketTicker)
 	mux.Handle("POST /v1/market/acquire", a.withOperatorAuth(http.HandlerFunc(a.handleMarketAcquire)))
+	mux.Handle("POST /v1/market/probe-query", a.withOperatorAuth(http.HandlerFunc(a.handleMarketProbeQuery)))
+	mux.Handle("POST /v1/market/deals/{dealId}/rate", a.withOperatorAuth(http.HandlerFunc(a.handleMarketRateDeal)))
+	mux.Handle("POST /v1/market/sellers/mute", a.withOperatorAuth(http.HandlerFunc(a.handleMarketMuteSeller)))
+	mux.Handle("DELETE /v1/market/sellers/mute/{pub}", a.withOperatorAuth(http.HandlerFunc(a.handleMarketUnmuteSeller)))
+	mux.Handle("GET /v1/market/listings/{shard}/suggest-preview", a.withAuth(http.HandlerFunc(a.handleSuggestListingPreview)))
 	mux.Handle("POST /v1/market/claim-preview", a.withOperatorAuth(http.HandlerFunc(a.handleClaimPreview)))
 	mux.Handle("POST /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleJoinHost)))
 	mux.Handle("DELETE /v1/hubs", a.withOperatorAuth(http.HandlerFunc(a.handleLeaveHost)))
@@ -443,22 +448,26 @@ func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Active         *bool    `json:"active,omitempty"`
 		PriceSats      *uint64  `json:"priceSats,omitempty"`
+		QueryPriceSats *uint64  `json:"queryPriceSats,omitempty"`
 		UsageRights    *string  `json:"usageRights,omitempty"`
 		FreshnessClass *string  `json:"freshnessClass,omitempty"`
 		Domains        []string `json:"domains,omitempty"`
 		Description    *string  `json:"description,omitempty"`
+		PreviewSample  *string  `json:"previewSample,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	hasRichFields := in.PriceSats != nil || in.UsageRights != nil || in.FreshnessClass != nil || len(in.Domains) > 0 || in.Description != nil
+	hasRichFields := in.PriceSats != nil || in.QueryPriceSats != nil || in.UsageRights != nil ||
+		in.FreshnessClass != nil || len(in.Domains) > 0 || in.Description != nil || in.PreviewSample != nil
 	if !hasRichFields {
 		active := in.Active != nil && *in.Active
 		if err := a.mem.DB().SetSellListingActive(shard, active); err != nil { //nolint:contextcheck // store.DB.SetSellListingActive has no context parameter
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		a.triggerAsyncAnnounce()
 		a.BroadcastDashboardEvent("listing_updated")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": active})
 		return
@@ -478,22 +487,39 @@ func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {
 	if in.PriceSats != nil && *in.PriceSats > 0 {
 		cur.PriceSats = *in.PriceSats
 	}
+	if in.QueryPriceSats != nil {
+		cur.QueryPriceSats = *in.QueryPriceSats
+	}
 	if in.UsageRights != nil && strings.TrimSpace(*in.UsageRights) != "" {
-		cur.UsageRights = strings.TrimSpace(*in.UsageRights)
+		cur.UsageRights = canonicalizeSellUsageRights(*in.UsageRights)
 	}
 	if in.FreshnessClass != nil && strings.TrimSpace(*in.FreshnessClass) != "" {
-		cur.FreshnessClass = strings.TrimSpace(*in.FreshnessClass)
+		cur.FreshnessClass = canonicalizeSellFreshness(*in.FreshnessClass)
 	}
 	if len(in.Domains) > 0 {
 		cur.Domains = normalizeCapsuleDomains(in.Domains, "")
 	}
 	if in.Description != nil {
-		cur.Description = strings.TrimSpace(*in.Description)
+		cleanDesc, sErr := market.SanitizePublicListingText(*in.Description, market.MaxPublicPreviewChars)
+		if sErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": sErr.Error()})
+			return
+		}
+		cur.Description = cleanDesc
+	}
+	if in.PreviewSample != nil {
+		cleanPrev, sErr := market.SanitizePublicListingText(*in.PreviewSample, market.MaxPublicPreviewChars)
+		if sErr != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": sErr.Error()})
+			return
+		}
+		cur.PreviewSample = cleanPrev
 	}
 	if err := a.mem.DB().SaveSellListing(*cur); err != nil { //nolint:contextcheck // store.DB.SaveSellListing has no context parameter
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	a.triggerAsyncAnnounce()
 	a.BroadcastDashboardEvent("listing_updated")
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": cur.Active, "listing": cur})
 }

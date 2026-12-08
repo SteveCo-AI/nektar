@@ -265,7 +265,7 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 		t.Fatalf("PATCH listing status=%d body=%s", code, string(raw))
 	}
 	updated, err := app.mem.DB().GetSellListing("refund-policy")
-	if err != nil || updated == nil || updated.PriceSats != 220 || updated.UsageRights != "commercial" || updated.FreshnessClass != "daily" {
+	if err != nil || updated == nil || updated.PriceSats != 220 || updated.UsageRights != "distill_resellable" || updated.FreshnessClass != "versioned" {
 		t.Fatalf("unexpected patched listing: %+v err=%v", updated, err)
 	}
 
@@ -314,7 +314,14 @@ func TestBuildActiveCedarPolicyEmptySlicesSerializeAsArrays(t *testing.T) {
 	if !strings.Contains(s, `"domains":[]`) || !strings.Contains(s, `"roles":[]`) {
 		t.Fatalf("expected non-null empty JSON arrays for domains and roles, got: %s", s)
 	}
-	dec := evaluateCedarAction(ap, "buy_capsule", 10, 0, "ops", true)
+	dec := evaluateCedarAction(ap, cedarActionInput{
+		Action:        "buy_capsule",
+		PriceSats:     10,
+		SpentToday:    0,
+		Domain:        "ops",
+		Sealed:        true,
+		SellerTrusted: true,
+	})
 	decRaw, err := json.Marshal(dec)
 	if err != nil {
 		t.Fatalf("marshal CedarDecision: %v", err)

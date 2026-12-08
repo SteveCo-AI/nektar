@@ -39,6 +39,7 @@ type SellListing struct {
 	UsageRights             string   `json:"usageRights,omitempty"`             // inference_only | distill_resellable
 	MinAdvertisedGrade      string   `json:"minAdvertisedGrade,omitempty"`      // optional minimum grade floor (C | B | A | S)
 	Description             string   `json:"description,omitempty"`
+	PreviewSample           string   `json:"previewSample,omitempty"`           // opt-in PII-scrubbed public preview/outline (<= 280 chars)
 	OntologyID              string   `json:"ontologyId,omitempty"`
 	AllowRaw                bool     `json:"allowRaw,omitempty"`
 	DynamicPricingJSON      []byte   `json:"dynamicPricingJson,omitempty"`

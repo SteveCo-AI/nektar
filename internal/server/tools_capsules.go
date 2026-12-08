@@ -56,12 +56,14 @@ type SellCapsuleInput struct {
 	Path        string   `json:"path,omitempty" jsonschema:"Optional file path inside the Memory (default CAPSULE.md)"`
 	Domains     []string `json:"domains,omitempty" jsonschema:"Market discovery domains"`
 	Domain      string   `json:"domain,omitempty" jsonschema:"Single market discovery domain"`
-	PriceSats   uint64   `json:"priceSats,omitempty" jsonschema:"Price in satoshis (default 50)"`
+	PriceSats      uint64   `json:"priceSats,omitempty" jsonschema:"Price in satoshis (default 50)"`
+	QueryPriceSats uint64   `json:"queryPriceSats,omitempty" jsonschema:"Optional per_query HTTP 402 micro-probe price in satoshis"`
 	Description    string   `json:"description,omitempty" jsonschema:"Human-readable OfferAd summary shown to buyers"`
+	PreviewSample  string   `json:"previewSample,omitempty" jsonschema:"Optional PII-scrubbed safe public preview or outline (<= 280 chars)"`
 	Desc           string   `json:"desc,omitempty" jsonschema:"Alias for description"`
 	OntologyID     string   `json:"ontologyId,omitempty" jsonschema:"Optional pinned ontology ID"`
-	UsageRights    string   `json:"usageRights,omitempty" jsonschema:"Optional usage rights (commercial|internal|citation_only|inference_only|distill_resellable)"`
-	FreshnessClass string   `json:"freshnessClass,omitempty" jsonschema:"Optional freshness class (live|daily|weekly|static|ephemeral|versioned|evergreen)"`
+	UsageRights    string   `json:"usageRights,omitempty" jsonschema:"Optional NMU-1 usage rights (inference_only|distill_resellable)"`
+	FreshnessClass string   `json:"freshnessClass,omitempty" jsonschema:"Optional NMU-1 freshness class (ephemeral|versioned|evergreen)"`
 	Active         *bool    `json:"active,omitempty" jsonschema:"Optional listing active flag (default true)"`
 	ExportPath     string   `json:"exportPath,omitempty" jsonschema:"Optional local file path to export a shareable .nkt Capsule"`
 }
@@ -78,6 +80,34 @@ type ImportCapsuleInput struct {
 	Resolutions    map[string]string `json:"resolutions,omitempty"`
 	CreatorHandle  string            `json:"creatorHandle,omitempty"`
 	JoinCreatorHub *bool             `json:"joinCreatorHub,omitempty"`
+}
+
+func canonicalizeSellUsageRights(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "distill_resellable", "commercial":
+		return "distill_resellable"
+	case "inference_only", "internal", "citation_only", "private_use":
+		return "inference_only"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func canonicalizeSellFreshness(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "ephemeral", "live", "realtime":
+		return "ephemeral"
+	case "versioned", "daily", "weekly":
+		return "versioned"
+	case "evergreen", "static":
+		return "evergreen"
+	default:
+		return strings.TrimSpace(raw)
+	}
 }
 
 func normalizeCapsuleDomains(domains []string, single string) []string {
@@ -524,9 +554,11 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 		Shard:          repo,
 		Domains:        doms,
 		PriceSats:      price,
-		FreshnessClass: strings.TrimSpace(in.FreshnessClass),
-		UsageRights:    strings.TrimSpace(in.UsageRights),
+		QueryPriceSats: in.QueryPriceSats,
+		FreshnessClass: canonicalizeSellFreshness(in.FreshnessClass),
+		UsageRights:    canonicalizeSellUsageRights(in.UsageRights),
 		Description:    desc,
+		PreviewSample:  in.PreviewSample,
 		OntologyID:     strings.TrimSpace(in.OntologyID),
 		AllowRaw:       true,
 	})

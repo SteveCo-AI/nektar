@@ -98,6 +98,10 @@ export function formatPolicyViolationLabel(violatedRules: string[] | null | unde
   const first = (violatedRules ?? [])[0]
   if (!first) return 'Outside policy'
   switch (first) {
+    case 'nektar-forbid-untrusted-sandbox':
+      return 'New seller (>50s cap)'
+    case 'nektar-forbid-slashed-seller':
+      return 'Slashed seller'
     case 'nektar-forbid-spend-cap':
       return `Over ${maxPerDeal.toLocaleString()}s cap`
     case 'nektar-forbid-daily-cap':

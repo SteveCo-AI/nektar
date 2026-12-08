@@ -53,6 +53,14 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	if in.PriceSats == 0 && in.QueryPriceSats == 0 && in.SubscriptionPriceSats == 0 {
 		in.PriceSats = 100
 	}
+	safeDesc, err := SanitizePublicListingText(in.Description, MaxPublicPreviewChars)
+	if err != nil {
+		return ArmSellResult{}, err
+	}
+	safePreview, err := SanitizePublicListingText(in.PreviewSample, MaxPublicPreviewChars)
+	if err != nil {
+		return ArmSellResult{}, err
+	}
 	norm := make([]string, 0, len(in.Domains))
 	for _, d := range in.Domains {
 		if d = strings.ToLower(strings.TrimSpace(d)); d != "" {
@@ -88,7 +96,8 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 		FreshnessClass:          string(nmu.NormalizeFreshness(in.FreshnessClass)),
 		UsageRights:             string(nmu.EffectiveRights(nmu.UsageRights(in.UsageRights))),
 		MinAdvertisedGrade:      string(nmu.NormalizeGrade(in.MinAdvertisedGrade)),
-		Description:             in.Description,
+		Description:             safeDesc,
+		PreviewSample:           safePreview,
 		OntologyID:              strings.ToLower(strings.TrimSpace(in.OntologyID)),
 		AllowRaw:                in.AllowRaw,
 		DynamicPricingJSON:      dynJSON,
@@ -348,7 +357,45 @@ func collectActiveSellDomains(listings []store.SellListing) []string {
 	return sellDoms
 }
 
-func (b *Broker) enrichAnnouncePacks(ctx context.Context, listings []store.SellListing, packs []bstack.PackRef, pubURL string, hasActiveBond bool) []bstack.PackRef {
+// MaxPublicPreviewChars bounds seller-declared Description and PreviewSample text on the wire.
+const MaxPublicPreviewChars = 280
+
+// SanitizePublicListingText runs fail-closed PII/secret scrubbing on seller-declared public metadata
+// (Description or PreviewSample) and bounds its rune length. Any detected secret fails closed.
+func SanitizePublicListingText(raw string, maxLen int) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if maxLen <= 0 {
+		maxLen = MaxPublicPreviewChars
+	}
+	const padPrefix = "listing metadata: "
+	res := policy.Scrub(padPrefix + trimmed)
+	if res.Verdict == policy.ScrubBlocked {
+		reason := strings.TrimSpace(res.Reason)
+		if reason == "" {
+			reason = strings.Join(res.BlockedRules, ", ")
+		}
+		return "", fmt.Errorf("public listing text blocked by secret/PII gate: %s", reason)
+	}
+	clean := strings.TrimSpace(strings.TrimPrefix(res.SanitizedText, padPrefix))
+	if clean == "" {
+		clean = trimmed
+	}
+	runes := []rune(clean)
+	if len(runes) > maxLen {
+		clean = strings.TrimSpace(string(runes[:maxLen-1])) + "…"
+	}
+	return clean, nil
+}
+
+type announceBondInfo struct {
+	active bool
+	sats   uint64
+}
+
+func (b *Broker) enrichAnnouncePacks(ctx context.Context, listings []store.SellListing, packs []bstack.PackRef, pubURL string, bond announceBondInfo) []bstack.PackRef {
 	packIdx := make(map[string]int, len(packs))
 	for i, p := range packs {
 		packIdx[p.Shard] = i
@@ -358,7 +405,7 @@ func (b *Broker) enrichAnnouncePacks(ctx context.Context, listings []store.SellL
 		if !l.Active {
 			continue
 		}
-		ref := b.buildListingPackRef(ctx, l, baseURL, hasActiveBond)
+		ref := b.buildListingPackRef(ctx, l, baseURL, bond)
 		if idx, exists := packIdx[l.Shard]; exists {
 			if ref.ChirpURL == "" {
 				ref.ChirpURL = packs[idx].ChirpURL
@@ -413,7 +460,7 @@ func (b *Broker) appendPublishedSkillPackRefs(packs []bstack.PackRef, baseURL st
 	return packs
 }
 
-func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, baseURL string, hasActiveBond bool) bstack.PackRef {
+func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, baseURL string, bond announceBondInfo) bstack.PackRef {
 	modeStrs := l.EnabledModes()
 	var queryEP, feedEP string
 	if baseURL != "" {
@@ -424,7 +471,7 @@ func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, b
 			feedEP = baseURL + "/v1/market/feeds/" + l.Shard
 		}
 	}
-	bestGrade, avgUnits, fragCount, fragOnt := b.summarizeListingNMU(ctx, l, hasActiveBond, feedEP)
+	bestGrade, avgUnits, fragCount, fragOnt := b.summarizeListingNMU(ctx, l, bond.active, feedEP)
 	ontID := strings.ToLower(strings.TrimSpace(l.OntologyID))
 	if ontID == "" {
 		ontID = fragOnt
@@ -437,6 +484,12 @@ func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, b
 		dp := ParseDynamicPriceState(l.DynamicPricingJSON, l.PriceSats)
 		dp.PerUnitMode = l.PricePerUnit || dp.PerUnitMode
 		spotPrice, unitRate = dp.QuoteForFactPack(l.PriceSats, avgUnits, false, 0)
+	}
+	safeDesc, _ := SanitizePublicListingText(l.Description, MaxPublicPreviewChars)
+	safePreview, _ := SanitizePublicListingText(l.PreviewSample, MaxPublicPreviewChars)
+	var advBond uint64
+	if bond.active {
+		advBond = bond.sats
 	}
 	return bstack.PackRef{
 		Shard:                 l.Shard,
@@ -456,6 +509,9 @@ func (b *Broker) buildListingPackRef(ctx context.Context, l store.SellListing, b
 		UsageRights:           string(nmu.EffectiveRights(nmu.UsageRights(l.UsageRights))),
 		QueryEndpoint:         queryEP,
 		FeedEndpoint:          feedEP,
+		Description:           safeDesc,
+		PreviewSample:         safePreview,
+		BondSats:              advBond,
 	}
 }
 
@@ -476,11 +532,11 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 	bountyDoms := append([]string(nil), b.bountyDoms...)
 	b.mu.RUnlock()
 
-	hasActiveBond := false
+	var bond announceBondInfo
 	if bRec, _, bErr := LoadActiveBond(b.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // external non-ctx dependency
-		hasActiveBond = true
+		bond = announceBondInfo{active: true, sats: bRec.Satoshis}
 	}
-	packs = b.enrichAnnouncePacks(ctx, listings, packs, pubURL, hasActiveBond)
+	packs = b.enrichAnnouncePacks(ctx, listings, packs, pubURL, bond)
 
 	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
 	b.disc.UpsertPeer(discovery.PeerInfo{

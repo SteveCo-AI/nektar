@@ -75,6 +75,7 @@ type SellInput struct {
 	UsageRights             string   `json:"usageRights,omitempty"`
 	MinAdvertisedGrade      string   `json:"minAdvertisedGrade,omitempty"`
 	Description             string   `json:"description,omitempty"`
+	PreviewSample           string   `json:"previewSample,omitempty"`
 	OntologyID              string   `json:"ontologyId,omitempty"`
 	AllowRaw                bool     `json:"allowRaw,omitempty"` // explicit operator bypass for non-distilled raw shards
 	DynamicPricing          bool     `json:"dynamicPricing,omitempty"`

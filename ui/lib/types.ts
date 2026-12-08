@@ -68,6 +68,19 @@ export type ActivePolicySummary = {
   cedarDsl: string
 }
 
+type OfferReputationSummary = {
+  compositeBp: number
+  accBp: number
+  dispBp: number
+  predBp: number
+  directDeals: number
+  uniqueCounterparties: number
+  settledVolumeSats: number
+  faultCount: number
+  trustTier: 'trusted' | 'sandbox' | 'blocked' | string
+  newcomerSandbox: boolean
+}
+
 export type MarketQuoteEntry = {
   id: string
   side: 'ask' | 'bid' | 'my_ask'
@@ -77,11 +90,19 @@ export type MarketQuoteEntry = {
   hubName: string
   hubUrl: string
   counterparty: string
+  sellerPub?: string
   relevantToShelf: boolean
   shard?: string
   records?: number
   sealed?: boolean
   fillableNow?: boolean
+  grade?: string
+  unitCount?: number
+  queryPriceSats?: number
+  hasQueryProbe?: boolean
+  hasBond?: boolean
+  bondSats?: number
+  reputation?: OfferReputationSummary
   policyScore: number
   policyMatch: boolean
   withinPolicyCap: boolean
@@ -99,6 +120,9 @@ export type RealDealPoint = {
   shard: string
   cause: string
   txid?: string
+  counterpartyPub?: string
+  deliveredPreview?: string
+  canRate?: boolean
 }
 
 type MarketBook = {
@@ -109,6 +133,7 @@ type MarketBook = {
   quotes: MarketQuoteEntry[]
   myDeals: RealDealPoint[]
   hubDepth: HubDepthEntry[]
+  mutedSellers?: string[]
   summary: {
     listedCount: number
     totalNotebooks: number
@@ -130,14 +155,31 @@ type MarketBook = {
 
 export type NetworkOffer = {
   id: string
+  shard?: string
   title: string
   summary: string
+  previewSample?: string
   domain: string
+  domains?: string[]
   sellerHandle: string
   sellerPub: string
   hubUrl: string
   hubName: string
   priceSats: number
+  satsPer1kUnits?: number
+  grade?: string
+  unitCount?: number
+  freshnessClass?: string
+  subjectVersion?: string
+  usageRights?: string
+  ontologyId?: string
+  enabledModes?: string[]
+  queryPriceSats?: number
+  queryEndpoint?: string
+  hasBond?: boolean
+  bondSats?: number
+  settlementMode?: 'escrow' | 'brc29' | string
+  reputation?: OfferReputationSummary
   records: number
   sealed: boolean
   updatedAt: number
@@ -476,6 +518,8 @@ type ListedShard = {
   subscriptionPriceSats?: number
   freshnessClass?: string
   usageRights?: string
+  description?: string
+  previewSample?: string
 }
 
 type CommodityTickerRow = {

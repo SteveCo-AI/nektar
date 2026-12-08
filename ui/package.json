@@ -8,7 +8,11 @@
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check",
-    "knip": "knip"
+    "knip": "knip",
+    "test": "node --experimental-strip-types --test lib/telemetry.test.ts"
+  },
+  "knip": {
+    "entry": ["lib/*.test.ts"]
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "7.3.1",

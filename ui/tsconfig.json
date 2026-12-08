@@ -20,5 +20,8 @@
     "components/**/*.ts",
     "components/**/*.svelte",
     "lib/**/*.ts"
+  ],
+  "exclude": [
+    "**/*.test.ts"
   ]
 }

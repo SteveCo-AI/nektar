@@ -95,6 +95,7 @@ export function buildAppCommands(ctx: {
     { id: 'l-memories', label: 'Memories · Knowledge, history & proofs', hint: 'View', run: () => ctx.selectLens('memories') },
     ...(marketEnabled ? [{ id: 'l-market', label: 'Market · Live quote book, My Shelf & hubs', hint: 'View', run: () => ctx.selectLens('market') }] : []),
     { id: 'l-verify', label: 'Verify · Inspect receipt or proof file', hint: 'View', run: () => ctx.selectLens('verify') },
+    { id: 'l-metrics', label: 'Metrics · Hubs, BRC-88 GASP lag & alerts', hint: 'View', run: () => ctx.selectLens('metrics') },
     { id: 'sh-apps', label: 'Connected AI apps', hint: 'Sheet', run: () => ctx.openSheet('apps') },
     { id: 'sh-wallet', label: 'Wallet & safety limits', hint: 'Sheet', run: () => ctx.openSheet('wallet') },
     { id: 'sh-settings', label: 'Settings & network', hint: 'Sheet', run: () => ctx.openSheet('settings') },

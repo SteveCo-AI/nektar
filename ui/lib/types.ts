@@ -1080,7 +1080,72 @@ export type VerifyReceiptPayload = {
   }
 }
 
-export type StageLens = 'playground' | 'memories' | 'market' | 'verify'
+type ArcEndpointStatus = {
+  name: string
+  url: string
+  healthy: boolean
+  breakerOpen: boolean
+  latencyMs: number
+  lastBroadcastAt: number
+}
+
+export type HubTelemetryEntry = {
+  url: string
+  name: string
+  provider: string
+  source: 'seed' | 'joined' | 'discovered'
+  connected: boolean
+  reachable: boolean
+  status: 'nominal' | 'degraded' | 'offline'
+  latencyMs: number
+  peersCount: number
+  topics: string[]
+  feePreset: 'free' | 'termsroute'
+  gaspLagSec: number
+  gaspErrorsTotal: number
+  sponsorBalanceSats: number
+  sponsorReserveFloorSats: number
+  offersCount: number
+  requestsCount: number
+  toolsCount: number
+  lastSyncAt: number
+  lastProbedAt: number
+}
+
+export type TelemetrySnapshot = {
+  collectedAt: number
+  network: 'testnet' | 'main'
+  marketEnabled: boolean
+  uptimeSeconds: number
+  metrics: {
+    memoriesTotal: number
+    unanchoredFragments: number
+    anchorsTotal: number
+    pendingAnchors: number
+    unsettledAnchors: number
+    receiptsTotal: number
+    feeBalanceSats: number
+    walletUtxos: number
+    spendGuardSpentSats: number
+    spendGuardDailyCapSats: number
+    workflowsAttached: number
+    hubGaspLagSeconds: number
+    hubGaspErrorsTotal: number
+    spvTipAgeSeconds: number
+    sponsorBalanceSats: number
+    sponsorReserveFloorSats: number
+    diskFreeBytes: number
+    diskFreeRatio: number
+    arcEndpointsTotal: number
+    arcEndpointsHealthy: number
+    arcEndpointsOpenBreaker: number
+    sqliteWalBytes: number
+  }
+  hubs: HubTelemetryEntry[]
+  arcEndpoints: ArcEndpointStatus[]
+}
+
+export type StageLens = 'playground' | 'memories' | 'market' | 'verify' | 'metrics'
 
 export type UtilitySheet = 'none' | 'apps' | 'wallet' | 'settings'
 

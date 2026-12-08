@@ -83,7 +83,7 @@ func wireHermesConfigYaml(cfgPath string, spec hermesWireSpec) (bool, error) {
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
-	content := string(raw)
+	content := strings.TrimPrefix(string(raw), "\uFEFF")
 	if spec.uninstall {
 		return uninstallHermesConfigYaml(cfgPath, content, spec.dry)
 	}

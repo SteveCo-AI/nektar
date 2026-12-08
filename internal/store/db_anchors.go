@@ -113,6 +113,15 @@ func (d *DB) ListPendingAnchors() ([]PendingAnchor, error) {
 	return out, rows.Err()
 }
 
+// CountAnchors returns the total number of recorded batch anchors across all shards.
+func (d *DB) CountAnchors() (int, error) {
+	rdb, release := d.rdb()
+	defer release()
+	var n int
+	err := rdb.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM anchors`).Scan(&n)
+	return n, err
+}
+
 // CountUnsettledAnchors returns the number of broadcast batch anchors without a mined BUMP proof.
 func (d *DB) CountUnsettledAnchors() (int, error) {
 	rdb, release := d.rdb()

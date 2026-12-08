@@ -23,9 +23,10 @@
     onRefresh: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
     onConfirm: (title: string, detail: string) => Promise<boolean>
+    onOpenMetrics?: () => void
   }
 
-  let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm }: Props = $props()
+  let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm, onOpenMetrics }: Props = $props()
 
   let confirmMain = $state(false)
   let switchBusy = $state(false)
@@ -587,7 +588,12 @@
 
   {#if marketEnabled}
     <div class="sec">
-      <strong>Discovery hubs ({hubs.filter((h) => h.connected).length})</strong>
+      <div class="row-hd">
+        <strong>Discovery hubs ({hubs.filter((h) => h.connected).length})</strong>
+        {#if onOpenMetrics}
+          <button type="button" class="link-acc" onclick={onOpenMetrics}>Hub metrics →</button>
+        {/if}
+      </div>
       <form
         class="inline-row"
         onsubmit={(e) => {
@@ -622,7 +628,14 @@
     {#if showDev}
       <dl class="tech-kv mono">
         <dt>Identity</dt><dd>{shortHash(s.pub, 14, 10)}</dd>
-        <dt>Metrics</dt><dd><a class="link-acc" href="/v1/metrics" target="_blank" rel="noreferrer">/v1/metrics ↗</a></dd>
+        <dt>Metrics</dt>
+        <dd>
+          {#if onOpenMetrics}
+            <button type="button" class="link-acc" onclick={onOpenMetrics}>Open Metrics dashboard →</button>
+            <span class="mut"> · </span>
+          {/if}
+          <a class="link-acc" href="/v1/metrics" target="_blank" rel="noreferrer">/v1/metrics ↗</a>
+        </dd>
       </dl>
       <button type="button" class="fold-btn" onclick={() => (showRaw = !showRaw)}>
         {showRaw ? 'Hide raw JSON ▾' : 'Inspect raw node state JSON ▸'}

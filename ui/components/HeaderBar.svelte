@@ -42,6 +42,7 @@
     ]
     if (marketEnabled) base.push({ id: 'market', label: 'Market' })
     base.push({ id: 'verify', label: 'Verify' })
+    base.push({ id: 'metrics', label: 'Metrics' })
     return base
   })
 </script>
@@ -382,12 +383,18 @@
       grid-column: 1 / -1;
       grid-row: 2;
       justify-content: flex-start;
-      gap: 0.2rem;
+      gap: 0.15rem;
       border-top: 1px solid var(--line);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .primary-nav::-webkit-scrollbar {
+      display: none;
     }
     .nav-tab {
       height: 42px;
-      padding: 0 0.7rem;
+      padding: 0 0.52rem;
+      font-size: 13.5px;
     }
     .utils {
       justify-self: end;

@@ -74,6 +74,7 @@ func IsJSONEntryDocked(cfgPath, rootKey, entryKey string) bool {
 func MergeOrRemoveJSONEntry(cfgPath, rootKey, entryKey string, val any, dry, uninstall bool) (bool, error) {
 	root := make(map[string]any)
 	raw, err := os.ReadFile(cfgPath)
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		if jErr := json.Unmarshal(raw, &root); jErr != nil {
 			return false, fmt.Errorf("parse %s: %w", filepath.Base(cfgPath), jErr)
@@ -338,7 +339,7 @@ func stripTomlTable(content, tableName string) string {
 // and deduplicating any pre-existing unmanaged `[mcp_servers.nektar]` table).
 func wireCodexToml(cfgPath, exePath string, enableMarket, dry, uninstall bool) (bool, string, error) {
 	raw, _ := os.ReadFile(cfgPath)
-	content := string(raw)
+	content := strings.TrimPrefix(string(raw), "\uFEFF")
 	cleaned := reCodexNotifyBlock.ReplaceAllString(content, "")
 	cleaned = reCodexMCPBlock.ReplaceAllString(cleaned, "")
 	cleaned = stripTomlTable(cleaned, "mcp_servers.nektar")
@@ -431,7 +432,7 @@ func stripYAMLSectionChild(content, parentKey, childKey string) string {
 
 func wireGooseYaml(cfgPath, exePath string, enableMarket, dry, uninstall bool) (bool, error) {
 	raw, _ := os.ReadFile(cfgPath)
-	content := string(raw)
+	content := strings.TrimPrefix(string(raw), "\uFEFF")
 	cleaned := reGooseMCPBlock.ReplaceAllString(content, "")
 	cleaned = stripYAMLSectionChild(cleaned, "extensions", "nektar")
 	next := buildGooseYamlContent(cleaned, exePath, enableMarket, uninstall)

@@ -31,6 +31,9 @@ func (a *App) registerMetricsRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /metrics", a.handlePublicGuardedMetrics)
 	mux.Handle("GET /v1/metrics", a.withAuth(http.HandlerFunc(a.handleMetrics)))
 	mux.Handle("GET /v1/metrics/summary", a.withAuth(http.HandlerFunc(a.handleMetricsSummary)))
+	mux.Handle("GET /v1/telemetry", a.withAuth(http.HandlerFunc(a.handleTelemetry)))
+	mux.Handle("POST /v1/hubs/probe", a.withOperatorAuth(http.HandlerFunc(a.handleHubsProbe)))
+	mux.Handle("POST /v1/hubs/sync", a.withOperatorAuth(http.HandlerFunc(a.handleHubSync)))
 	mux.Handle("PUT /v1/hubs/metrics-token", a.withOperatorAuth(http.HandlerFunc(a.handleSetHubMetricsToken)))
 	mux.HandleFunc("GET /v1/widgets/badge/{token}", a.handleVerifyBadge)
 }

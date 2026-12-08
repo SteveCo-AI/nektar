@@ -465,6 +465,10 @@
             onRefresh={load}
             onToast={showToast}
             onConfirm={askConfirm}
+            onOpenMetrics={() => {
+              sheet = 'none'
+              lens = 'metrics'
+            }}
           />
         {/if}
       </div>

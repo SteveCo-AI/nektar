@@ -25,6 +25,7 @@
   import ReceiptXRay from './ReceiptXRay.svelte'
   import MarketDashboard from './MarketDashboard.svelte'
   import PlaygroundView from './PlaygroundView.svelte'
+  import TelemetryDashboard from './TelemetryDashboard.svelte'
 
   interface Props {
     s: State
@@ -749,6 +750,8 @@
     {onRefresh}
     {onToast}
   />
+{:else if lens === 'metrics'}
+  <TelemetryDashboard {onRefresh} {onToast} />
 {:else if lens === 'verify'}
   <section class="verify-solo" aria-label="Verify cryptographic proof">
     <form

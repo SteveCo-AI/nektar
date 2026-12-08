@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -160,7 +161,6 @@ func (a *App) buildTelemetrySnapshot(ctx context.Context, forceProbe bool) telem
 
 func (a *App) collectTelemetryMetricsAndArc(ctx context.Context) (telemetryMetricsPayload, []arcEndpointTelemetry) {
 	var m telemetryMetricsPayload
-	arcEps := make([]arcEndpointTelemetry, 0)
 
 	if a.mem != nil && a.mem.DB() != nil {
 		total, anchored, _ := a.mem.DB().CountFragments()
@@ -173,38 +173,7 @@ func (a *App) collectTelemetryMetricsAndArc(ctx context.Context) (telemetryMetri
 		m.SQLiteWALBytes = a.mem.DB().WALSizeBytes()
 	}
 
-	if a.mem != nil && a.mem.Chain() != nil {
-		if bal, err := a.mem.Chain().Balance(ctx); err == nil {
-			m.FeeBalanceSats = bal.SpendableSats
-			m.WalletUTXOs = bal.SpendableCount
-		}
-		if sg := a.mem.Chain().SpendGuard(); sg != nil {
-			m.SpendGuardSpentSats, m.SpendGuardDailyCapSats, _, _ = sg.Stats()
-		}
-		if tr := a.mem.Chain().WitnessedTracker(); tr != nil {
-			if age, _, ok := tr.LatestHeaderAge(); ok {
-				m.SPVTipAgeSeconds = max(int64(age.Seconds()), 0)
-			}
-		}
-		m.SponsorBalanceSats = a.mem.Chain().BalanceSats()
-		for _, ep := range a.mem.Chain().BroadcasterHealth() {
-			breakerOpen := ep.BreakerState == "open"
-			healthy := !breakerOpen && !ep.Degraded
-			m.ArcEndpointsTotal++
-			if breakerOpen {
-				m.ArcEndpointsOpenBreaker++
-			} else if healthy {
-				m.ArcEndpointsHealthy++
-			}
-			arcEps = append(arcEps, arcEndpointTelemetry{
-				Name:        friendlyHostLabel(ep.URL),
-				URL:         ep.URL,
-				Healthy:     healthy,
-				BreakerOpen: breakerOpen,
-				LatencyMs:   int64(ep.EWMARTTMs),
-			})
-		}
-	}
+	arcEps := a.collectChainTelemetry(ctx, &m)
 
 	spSt := a.SponsorStatusSnapshot()
 	m.SponsorReserveFloorSats = spSt.ReserveFloorSats
@@ -216,7 +185,7 @@ func (a *App) collectTelemetryMetricsAndArc(ctx context.Context) (telemetryMetri
 	if a.cfg.Hub != nil {
 		_, lagSec, syncErrs, _ := a.cfg.Hub.GASPSyncMetrics()
 		m.HubGaspLagSeconds = max(int64(lagSec), 0)
-		m.HubGaspErrorsTotal = int64(syncErrs)
+		m.HubGaspErrorsTotal = clampUint64ToInt64(syncErrs)
 	}
 
 	dataDir := strings.TrimSpace(a.cfg.DataDir)
@@ -233,12 +202,77 @@ func (a *App) collectTelemetryMetricsAndArc(ctx context.Context) (telemetryMetri
 	return m, arcEps
 }
 
+func (a *App) collectChainTelemetry(ctx context.Context, m *telemetryMetricsPayload) []arcEndpointTelemetry {
+	arcEps := make([]arcEndpointTelemetry, 0)
+	if a.mem == nil || a.mem.Chain() == nil {
+		return arcEps
+	}
+	ch := a.mem.Chain()
+	if bal, err := ch.Balance(ctx); err == nil {
+		m.FeeBalanceSats = bal.SpendableSats
+		m.WalletUTXOs = bal.SpendableCount
+	}
+	if sg := ch.SpendGuard(); sg != nil {
+		m.SpendGuardSpentSats, m.SpendGuardDailyCapSats, _, _ = sg.Stats()
+	}
+	if tr := ch.WitnessedTracker(); tr != nil {
+		if age, _, ok := tr.LatestHeaderAge(); ok {
+			m.SPVTipAgeSeconds = max(int64(age.Seconds()), 0)
+		}
+	}
+	m.SponsorBalanceSats = ch.BalanceSats()
+	for _, ep := range ch.BroadcasterHealth() {
+		breakerOpen := ep.BreakerState == "open"
+		healthy := !breakerOpen && !ep.Degraded
+		m.ArcEndpointsTotal++
+		if breakerOpen {
+			m.ArcEndpointsOpenBreaker++
+		} else if healthy {
+			m.ArcEndpointsHealthy++
+		}
+		arcEps = append(arcEps, arcEndpointTelemetry{
+			Name:        friendlyHostLabel(ep.URL),
+			URL:         ep.URL,
+			Healthy:     healthy,
+			BreakerOpen: breakerOpen,
+			LatencyMs:   int64(ep.EWMARTTMs),
+		})
+	}
+	return arcEps
+}
+
+func clampUint64ToInt64(v uint64) int64 {
+	if v > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(v)
+}
+
 func (a *App) collectHubTelemetry(ctx context.Context, forceProbe bool, localSponsorBal, localSponsorFloor uint64) ([]hubTelemetryEntry, int64, int64) {
 	now := time.Now().Unix()
 	var catalog []discovery.HubCatalogEntry
 	if a.disc != nil {
 		catalog = a.disc.ProbeHubCatalog(ctx, forceProbe)
 	}
+	scraped := a.scrapeCatalogMetrics(ctx, catalog)
+
+	hubs := make([]hubTelemetryEntry, 0, len(catalog))
+	var maxLag, sumErrs int64
+	sponsor := [2]uint64{localSponsorBal, localSponsorFloor}
+	for _, c := range catalog {
+		norm, _ := normalizeHubOriginURL(c.URL)
+		hs, hasScrape := scraped[norm]
+		entry := buildHubTelemetryEntry(c, hs, hasScrape, now, sponsor)
+		if entry.GaspLagSec > maxLag {
+			maxLag = entry.GaspLagSec
+		}
+		sumErrs += entry.GaspErrorsTotal
+		hubs = append(hubs, entry)
+	}
+	return hubs, maxLag, sumErrs
+}
+
+func (a *App) scrapeCatalogMetrics(ctx context.Context, catalog []discovery.HubCatalogEntry) map[string]hubMetricsSnapshot {
 	urls := make([]string, 0, len(catalog))
 	for _, c := range catalog {
 		if norm, ok := normalizeHubOriginURL(c.URL); ok {
@@ -246,79 +280,68 @@ func (a *App) collectHubTelemetry(ctx context.Context, forceProbe bool, localSpo
 		}
 	}
 	scraped := make(map[string]hubMetricsSnapshot, len(urls))
-	if len(urls) > 0 {
-		tokens := a.loadHubMetricsTokens(ctx)
-		for _, hs := range a.scrapeHubMetricsConcurrent(ctx, urls, tokens) {
-			if norm, ok := normalizeHubOriginURL(hs.URL); ok {
-				scraped[norm] = hs
-			}
+	if len(urls) == 0 {
+		return scraped
+	}
+	tokens := a.loadHubMetricsTokens(ctx)
+	for _, hs := range a.scrapeHubMetricsConcurrent(ctx, urls, tokens) {
+		if norm, ok := normalizeHubOriginURL(hs.URL); ok {
+			scraped[norm] = hs
 		}
 	}
+	return scraped
+}
 
-	hubs := make([]hubTelemetryEntry, 0, len(catalog))
-	var maxLag, sumErrs int64
-	for _, c := range catalog {
-		norm, _ := normalizeHubOriginURL(c.URL)
-		hs, hasScrape := scraped[norm]
-		status := "offline"
-		if c.Connected && c.Reachable {
-			status = "nominal"
-			if hasScrape && (hs.GASPLagSeconds > 120 || hs.GASPSyncErrors > 0) {
-				status = "degraded"
-			}
-		} else if c.Reachable {
-			status = "offline"
+func buildHubTelemetryEntry(c discovery.HubCatalogEntry, hs hubMetricsSnapshot, hasScrape bool, now int64, sponsor [2]uint64) hubTelemetryEntry {
+	status := "offline"
+	if c.Connected && c.Reachable {
+		status = "nominal"
+		if hasScrape && (hs.GASPLagSeconds > 120 || hs.GASPSyncErrors > 0) {
+			status = "degraded"
 		}
-		src := c.Source
-		if src != "seed" && src != "joined" && src != "discovered" {
-			src = "discovered"
-		}
-		fee := c.FeePreset
-		if fee != "termsroute" {
-			fee = "free"
-		}
-		topics := c.Topics
-		if topics == nil {
-			topics = []string{}
-		}
-		peers := c.PeersCount
-		var lag, errs int64
-		if hasScrape {
-			if hs.GASPPeers > peers {
-				peers = hs.GASPPeers
-			}
-			lag = max(hs.GASPLagSeconds, 0)
-			errs = max(hs.GASPSyncErrors, 0)
-			if lag > maxLag {
-				maxLag = lag
-			}
-			sumErrs += errs
-		}
-		name := strings.TrimSpace(c.Name)
-		if name == "" {
-			name = friendlyHostLabel(c.URL)
-		}
-		hubs = append(hubs, hubTelemetryEntry{
-			URL:                     c.URL,
-			Name:                    name,
-			Provider:                inferHubProvider(c.URL),
-			Source:                  src,
-			Connected:               c.Connected,
-			Reachable:               c.Reachable,
-			Status:                  status,
-			LatencyMs:               c.LatencyMs,
-			PeersCount:              peers,
-			Topics:                  topics,
-			FeePreset:               fee,
-			GaspLagSec:              lag,
-			GaspErrorsTotal:         errs,
-			SponsorBalanceSats:      localSponsorBal,
-			SponsorReserveFloorSats: localSponsorFloor,
-			LastSyncAt:              max(now-lag, 0),
-			LastProbedAt:            now,
-		})
 	}
-	return hubs, maxLag, sumErrs
+	src := c.Source
+	if src != "seed" && src != "joined" && src != "discovered" {
+		src = "discovered"
+	}
+	fee := "free"
+	if c.FeePreset == "termsroute" {
+		fee = "termsroute"
+	}
+	topics := c.Topics
+	if topics == nil {
+		topics = []string{}
+	}
+	peers := c.PeersCount
+	var lag, errs int64
+	if hasScrape {
+		peers = max(peers, hs.GASPPeers)
+		lag = max(hs.GASPLagSeconds, 0)
+		errs = max(hs.GASPSyncErrors, 0)
+	}
+	name := strings.TrimSpace(c.Name)
+	if name == "" {
+		name = friendlyHostLabel(c.URL)
+	}
+	return hubTelemetryEntry{
+		URL:                     c.URL,
+		Name:                    name,
+		Provider:                inferHubProvider(c.URL),
+		Source:                  src,
+		Connected:               c.Connected,
+		Reachable:               c.Reachable,
+		Status:                  status,
+		LatencyMs:               c.LatencyMs,
+		PeersCount:              peers,
+		Topics:                  topics,
+		FeePreset:               fee,
+		GaspLagSec:              lag,
+		GaspErrorsTotal:         errs,
+		SponsorBalanceSats:      sponsor[0],
+		SponsorReserveFloorSats: sponsor[1],
+		LastSyncAt:              max(now-lag, 0),
+		LastProbedAt:            now,
+	}
 }
 
 func friendlyHostLabel(rawURL string) string {

@@ -293,3 +293,33 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 		t.Fatalf("unexpected zk readiness response: %+v", zkPolResp)
 	}
 }
+
+func TestBuildActiveCedarPolicyEmptySlicesSerializeAsArrays(t *testing.T) {
+	app := &App{}
+	ap := app.buildActiveCedarPolicy([]store.OperatorPolicyRecord{
+		{
+			PolicyID:   "pol-all-domains",
+			Roles:      nil,
+			Domains:    nil,
+			MaxPerDeal: 2000,
+			MaxPerDay:  20000,
+			Active:     true,
+		},
+	})
+	raw, err := json.Marshal(ap)
+	if err != nil {
+		t.Fatalf("marshal ActivePolicySummary: %v", err)
+	}
+	s := string(raw)
+	if !strings.Contains(s, `"domains":[]`) || !strings.Contains(s, `"roles":[]`) {
+		t.Fatalf("expected non-null empty JSON arrays for domains and roles, got: %s", s)
+	}
+	dec := evaluateCedarAction(ap, "buy_capsule", 10, 0, "ops", true)
+	decRaw, err := json.Marshal(dec)
+	if err != nil {
+		t.Fatalf("marshal CedarDecision: %v", err)
+	}
+	if strings.Contains(string(decRaw), `:null`) {
+		t.Fatalf("expected no null slices in CedarDecision JSON, got: %s", string(decRaw))
+	}
+}

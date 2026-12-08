@@ -172,7 +172,11 @@ func defaultAnchorCadenceSec() int64 {
 }
 
 func (a *App) getAnchorPolicy() AnchorPolicyState {
-	st := AnchorPolicyState{Mode: "auto", CadenceSec: defaultAnchorCadenceSec()}
+	defaultMode := "auto"
+	if a.mem != nil && a.mem.Chain() != nil && a.mem.Chain().WalletMode() == "client" {
+		defaultMode = "manual"
+	}
+	st := AnchorPolicyState{Mode: defaultMode, CadenceSec: defaultAnchorCadenceSec()}
 	if a.mem == nil || a.mem.DB() == nil {
 		return st
 	}
@@ -388,7 +392,8 @@ func matchesCedarDomain(allowed []string, hay string) bool {
 }
 
 func evaluateCedarAction(ap ActivePolicySummary, action string, priceSats, spentToday uint64, domain string, sealed bool) CedarDecision {
-	var violated, reasons []string
+	violated := []string{}
+	reasons := []string{}
 	if ap.KillSwitch {
 		violated = append(violated, "nektar-kill-switch")
 		reasons = append(reasons, "Kill switch active — all trading is paused")
@@ -464,8 +469,8 @@ func (a *App) buildActiveCedarPolicy(policies []store.OperatorPolicyRecord) Acti
 	}
 	if active != nil {
 		ap.PolicyID = active.PolicyID
-		ap.Roles = append([]string(nil), active.Roles...)
-		ap.Domains = append([]string(nil), active.Domains...)
+		ap.Roles = append([]string{}, active.Roles...)
+		ap.Domains = append([]string{}, active.Domains...)
 		if active.MaxPerDeal > 0 {
 			ap.MaxPerDeal = active.MaxPerDeal
 		}

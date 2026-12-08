@@ -177,22 +177,30 @@
   })
 
   const book = $derived(s.marketBook)
-  const activePolicy = $derived<ActivePolicySummary>(
-    book?.activePolicy ?? {
-      policyId: 'pol-standard',
-      policyHash: '',
-      roles: ['buyer', 'seller'],
-      domains: ['postgres', 'sre', 'compliance'],
-      maxPerDeal: s.treasury.perDealCapSats ?? 250,
-      maxPerDay: s.treasury.dailyCapSats ?? 20000,
-      zeroConfMax: 1000,
-      sortPreference: 'policy_fit',
-      piiScrubMode: 'redact',
-      requireAnchored: true,
-      killSwitch: Boolean(s.autonomy?.killSwitch),
-      cedarDsl: ''
+  const activePolicy = $derived.by<ActivePolicySummary>(() => {
+    const ap = book?.activePolicy
+    if (!ap) {
+      return {
+        policyId: 'pol-standard',
+        policyHash: '',
+        roles: ['buyer', 'seller'],
+        domains: ['postgres', 'sre', 'compliance'],
+        maxPerDeal: s.treasury.perDealCapSats ?? 250,
+        maxPerDay: s.treasury.dailyCapSats ?? 20000,
+        zeroConfMax: 1000,
+        sortPreference: 'policy_fit',
+        piiScrubMode: 'redact',
+        requireAnchored: true,
+        killSwitch: Boolean(s.autonomy?.killSwitch),
+        cedarDsl: ''
+      }
     }
-  )
+    return {
+      ...ap,
+      roles: Array.isArray(ap.roles) ? ap.roles : [],
+      domains: Array.isArray(ap.domains) ? ap.domains : []
+    }
+  })
 
   const spentToday = $derived(s.treasury.spendGuard?.spentToday ?? s.treasury.dailySpent ?? 0)
 
@@ -1960,10 +1968,10 @@
               <div class="di-row">
                 <span class="side-tag mut mono">MY BID</span>
                 <div class="di-main">
-                  <div class="di-title">{so.query || so.domains.join(', ')}</div>
+                  <div class="di-title">{so.query || (so.domains ?? []).join(', ')}</div>
                   <div class="di-sub xs mut">
                     <span>{paused ? 'Paused' : 'Listening across hubs'}</span>
-                    <span>· {so.domains.join(', ')}</span>
+                    {#if (so.domains ?? []).length > 0}<span>· {(so.domains ?? []).join(', ')}</span>{/if}
                   </div>
                 </div>
                 <span class="di-price mono num">≤{fmtSats(so.maxSats)}s</span>

@@ -36,8 +36,8 @@ function escapeCedarString(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
 }
 
-function matchesCedarDomain(allowedDomains: string[], domainOrText?: string): boolean {
-  const cleanAllowed = allowedDomains.map((d) => d.trim().toLowerCase()).filter(Boolean)
+function matchesCedarDomain(allowedDomains: string[] | null | undefined, domainOrText?: string): boolean {
+  const cleanAllowed = (allowedDomains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)
   if (cleanAllowed.length === 0) return true
   const hay = (domainOrText || '').toLowerCase()
   if (!hay) return false
@@ -48,10 +48,10 @@ function matchesCedarDomain(allowedDomains: string[], domainOrText?: string): bo
 }
 
 export function generateCedarDsl(cfg: CedarPolicyConfig): string {
-  const roles = cfg.roles.length > 0 ? cfg.roles : []
+  const roles = Array.isArray(cfg.roles) ? cfg.roles : []
   const canBuy = roles.includes('buyer')
   const canSell = roles.includes('seller')
-  const domains = cfg.domains.map((d) => d.trim().toLowerCase()).filter(Boolean)
+  const domains = (cfg.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)
   const domainList = domains.map((d) => `"${escapeCedarString(d)}"`).join(', ')
   const lines: string[] = [
     `// Nektar AWS Cedar Policy (${cfg.policyId})`,
@@ -171,12 +171,14 @@ export function evaluateCedarPolicy(
 
   const isBuy = ctx.action === 'buy_capsule' || ctx.action === 'invoke_box'
   const isSell = ctx.action === 'sell_capsule' || ctx.action === 'fill_bid'
+  const roles = cfg.roles ?? []
+  const domains = cfg.domains ?? []
 
-  if (isBuy && !cfg.roles.includes('buyer')) {
+  if (isBuy && !roles.includes('buyer')) {
     violatedRules.push('nektar-permit-buy')
     reasons.push('Buyer role disabled in Cedar policy')
   }
-  if (isSell && !cfg.roles.includes('seller')) {
+  if (isSell && !roles.includes('seller')) {
     violatedRules.push('nektar-permit-sell')
     reasons.push('Seller role disabled in Cedar policy')
   }
@@ -196,10 +198,10 @@ export function evaluateCedarPolicy(
     }
   }
 
-  if ((ctx.action === 'buy_capsule' || ctx.action === 'fill_bid') && cfg.domains.length > 0) {
-    if (!matchesCedarDomain(cfg.domains, ctx.domain)) {
+  if ((ctx.action === 'buy_capsule' || ctx.action === 'fill_bid') && domains.length > 0) {
+    if (!matchesCedarDomain(domains, ctx.domain)) {
       violatedRules.push('nektar-forbid-outside-domains')
-      reasons.push(`Domain "${ctx.domain || 'unknown'}" not in allowlist (${cfg.domains.join(', ')})`)
+      reasons.push(`Domain "${ctx.domain || 'unknown'}" not in allowlist (${domains.join(', ')})`)
     }
   }
 

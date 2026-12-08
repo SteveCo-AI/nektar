@@ -22,7 +22,7 @@ interface OrderBookView {
 
 function matchesSearch(q: MarketQuoteEntry, query: string): boolean {
   if (!query) return true
-  const haystack = `${q.title} ${q.domain} ${q.hubName} ${q.counterparty} ${q.policyReasons.join(' ')}`.toLowerCase()
+  const haystack = `${q.title} ${q.domain} ${q.hubName} ${q.counterparty} ${(q.policyReasons ?? []).join(' ')}`.toLowerCase()
   return haystack.includes(query)
 }
 
@@ -94,8 +94,8 @@ export function computeDepthWidthPct(priceSats: number, maxBookPrice: number): n
   return Math.max(8, Math.min(100, Math.round((priceSats / maxBookPrice) * 100)))
 }
 
-export function formatPolicyViolationLabel(violatedRules: string[], maxPerDeal: number): string {
-  const first = violatedRules[0]
+export function formatPolicyViolationLabel(violatedRules: string[] | null | undefined, maxPerDeal: number): string {
+  const first = (violatedRules ?? [])[0]
   if (!first) return 'Outside policy'
   switch (first) {
     case 'nektar-forbid-spend-cap':

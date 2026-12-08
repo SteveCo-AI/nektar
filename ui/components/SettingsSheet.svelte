@@ -65,17 +65,19 @@
 
   $effect(() => {
     const ap = activePolicy
+    const apRoles = ap?.roles ?? []
+    const apDomains = ap?.domains ?? []
     const key = ap
-      ? `${ap.policyHash || ap.policyId}:${ap.maxPerDeal}:${ap.maxPerDay}:${ap.zeroConfMax}:${ap.sortPreference}:${ap.piiScrubMode}:${ap.requireAnchored}:${ap.killSwitch}:${ap.roles.join(',')}:${ap.domains.join(',')}`
+      ? `${ap.policyHash || ap.policyId}:${ap.maxPerDeal}:${ap.maxPerDay}:${ap.zeroConfMax}:${ap.sortPreference}:${ap.piiScrubMode}:${ap.requireAnchored}:${ap.killSwitch}:${apRoles.join(',')}:${apDomains.join(',')}`
       : ''
     if (ap && key !== lastSyncedPolicyHash) {
       lastSyncedPolicyHash = key
-      roleBuyer = ap.roles.includes('buyer')
-      roleSeller = ap.roles.includes('seller')
+      roleBuyer = apRoles.includes('buyer')
+      roleSeller = apRoles.includes('seller')
       maxPerDeal = String(ap.maxPerDeal)
       maxPerDay = String(ap.maxPerDay)
       zeroConfMax = String(ap.zeroConfMax ?? 1000)
-      domainsText = ap.domains.join(', ')
+      domainsText = apDomains.join(', ')
       sortPreference = ap.sortPreference ?? 'policy_fit'
       piiScrubMode = ap.piiScrubMode ?? 'redact'
       requireAnchored = ap.requireAnchored !== false
@@ -115,8 +117,8 @@
       activePolicy.piiScrubMode !== draftCedarConfig.piiScrubMode ||
       activePolicy.requireAnchored !== draftCedarConfig.requireAnchored ||
       activePolicy.killSwitch !== draftCedarConfig.killSwitch ||
-      activePolicy.roles.join(',') !== draftCedarConfig.roles.join(',') ||
-      activePolicy.domains.join(',') !== draftCedarConfig.domains.join(',')
+      (activePolicy.roles ?? []).join(',') !== draftCedarConfig.roles.join(',') ||
+      (activePolicy.domains ?? []).join(',') !== draftCedarConfig.domains.join(',')
   )
 
   async function saveCedarPolicy(e?: Event) {

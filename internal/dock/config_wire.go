@@ -395,28 +395,36 @@ func stripYAMLSectionChild(content, parentKey, childKey string) string {
 
 	for _, ln := range lines {
 		trimmed := strings.TrimSpace(ln)
-		indent := len(ln) - len(strings.TrimLeft(ln, " \t"))
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			if indent == 0 {
-				inParent = trimmed == parentPrefix || strings.HasPrefix(trimmed, parentPrefix+" ")
-				skipChild = false
-				childIndent = -1
-			} else if inParent {
-				if skipChild && indent <= childIndent {
-					skipChild = false
-					childIndent = -1
-				}
-				if !skipChild && (trimmed == childPrefix || strings.HasPrefix(trimmed, childPrefix+" ")) {
-					skipChild = true
-					childIndent = indent
-					continue
-				}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			if !skipChild {
+				out = append(out, ln)
 			}
-		}
-		if skipChild {
 			continue
 		}
-		out = append(out, ln)
+		indent := len(ln) - len(strings.TrimLeft(ln, " \t"))
+		if indent == 0 {
+			inParent = trimmed == parentPrefix || strings.HasPrefix(trimmed, parentPrefix+" ")
+			skipChild = false
+			childIndent = -1
+			out = append(out, ln)
+			continue
+		}
+		if !inParent {
+			out = append(out, ln)
+			continue
+		}
+		if skipChild && indent <= childIndent {
+			skipChild = false
+			childIndent = -1
+		}
+		if !skipChild && (trimmed == childPrefix || strings.HasPrefix(trimmed, childPrefix+" ")) {
+			skipChild = true
+			childIndent = indent
+			continue
+		}
+		if !skipChild {
+			out = append(out, ln)
+		}
 	}
 	return strings.Join(out, "\n")
 }

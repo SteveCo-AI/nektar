@@ -418,7 +418,7 @@ func Apply(opts Options, targets []string) []ApplyResult {
 	// Hermes Agent (HERMES_HOME, Windows %LOCALAPPDATA%\hermes, or ~/.hermes)
 	hermesDir := resolveHermesDir(home)
 	if (explicit && selected["hermes"]) || (!explicit && dirExists(hermesDir)) {
-		results = append(results, dockHermes(hermesDir, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
+		results = append(results, dockHermes(hermesDir, exePath, liveURL, opts))
 	}
 
 	// OpenClaw (~/.openclaw/plugins/nektar + openclaw.json slot merge)
@@ -440,14 +440,14 @@ func Apply(opts Options, targets []string) []ApplyResult {
 
 	openaiEnvPath := filepath.Join(home, ".nektar", "openai.env")
 	if (explicit && selected["openai"]) || (!explicit && (dirExists(filepath.Join(home, ".openai")) || fileExists(openaiEnvPath))) {
-		results = append(results, dockOpenAI(home, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
+		results = append(results, dockOpenAI(home, exePath, liveURL, opts))
 	}
 
 	if explicit && selected["open-webui"] {
 		results = append(results, dockOpenWebUISnippet(home, liveURL, opts.Token, opts.Dry, opts.Uninstall))
 	}
 	if explicit && selected["postman"] {
-		results = append(results, dockPostmanSnippet(home, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
+		results = append(results, dockPostmanSnippet(home, exePath, liveURL, opts))
 	}
 
 	if selected["proxy"] {

@@ -198,7 +198,7 @@ func buildHermesMcpContent(content string, spec hermesWireSpec) string {
 	return strings.Join(out, "\n")
 }
 
-func dockHermes(hermesDir, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
+func dockHermes(hermesDir, exePath, liveURL string, opts Options) ApplyResult {
 	// Pure MCP + Skill integration (zero Python plugin API coupling across Hermes upgrades).
 	// Also cleans up any legacy Python plugin directories left by earlier Nektar builds.
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
@@ -214,7 +214,7 @@ func dockHermes(hermesDir, exePath, liveURL, tok string, enableMarket, dry, unin
 		filepath.Join(hermesDir, "plugins", "hermes-memory-nektar"),
 	} {
 		if dirExists(legacy) {
-			if !dry {
+			if !opts.Dry {
 				_ = os.RemoveAll(legacy)
 			}
 			res.Changed = true
@@ -224,10 +224,10 @@ func dockHermes(hermesDir, exePath, liveURL, tok string, enableMarket, dry, unin
 	spec := hermesWireSpec{
 		exePath:      exePath,
 		liveURL:      liveURL,
-		tok:          tok,
-		enableMarket: enableMarket,
-		dry:          dry,
-		uninstall:    uninstall,
+		tok:          opts.Token,
+		enableMarket: opts.EnableMarket,
+		dry:          opts.Dry,
+		uninstall:    opts.Uninstall,
 	}
 	if cChanged, cErr := wireHermesConfigYaml(cfgPath, spec); cErr != nil {
 		res.Error = cErr.Error()
@@ -235,15 +235,15 @@ func dockHermes(hermesDir, exePath, liveURL, tok string, enableMarket, dry, unin
 		return res
 	} else if cChanged {
 		res.Changed = true
-		if uninstall {
+		if opts.Uninstall {
 			res.Notes = append(res.Notes, "removed mcp_servers.nektar from "+cfgPath)
 		} else {
 			res.Notes = append(res.Notes, "mcp_servers.nektar -> "+cfgPath)
 		}
-	} else if !uninstall {
+	} else if !opts.Uninstall {
 		res.Notes = append(res.Notes, cfgPath)
 	}
-	if sChanged, sErr := installEmbeddedSkill(skillDst, dry, uninstall); sErr == nil && sChanged {
+	if sChanged, sErr := installEmbeddedSkill(skillDst, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
 		res.Changed = true
 		res.Notes = append(res.Notes, "skill -> "+skillDst)
 	}
@@ -467,7 +467,7 @@ func dockOpenClaw(ocDir, liveURL string, dry, uninstall bool) ApplyResult {
 	return res
 }
 
-func dockOpenAI(home, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
+func dockOpenAI(home, exePath, liveURL string, opts Options) ApplyResult {
 	envPath := filepath.Join(home, ".nektar", "openai.env")
 	mcpCfgPath := filepath.Join(home, ".nektar", "openai-mcp.json")
 	res := ApplyResult{
@@ -476,21 +476,21 @@ func dockOpenAI(home, exePath, liveURL, tok string, enableMarket, dry, uninstall
 		Level:  "L1",
 		Files:  []string{envPath, mcpCfgPath},
 	}
-	if uninstall {
-		return uninstallOpenAI(&res, []string{envPath, mcpCfgPath}, envPath, dry)
+	if opts.Uninstall {
+		return uninstallOpenAI(&res, []string{envPath, mcpCfgPath}, envPath, opts.Dry)
 	}
 
-	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, tok, enableMarket)
+	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, opts.Token, opts.EnableMarket)
 	oldEnv, errEnv := os.ReadFile(envPath)
 	oldMCP, errMCP := os.ReadFile(mcpCfgPath)
 	envChanged := errEnv != nil || !bytes.Equal(oldEnv, envBytes)
 	mcpChanged := errMCP != nil || !bytes.Equal(oldMCP, mcpBytes)
 	res.Changed = envChanged || mcpChanged
-	if err := writeChangedFile(envPath, envBytes, envChanged && !dry); err != nil {
+	if err := writeChangedFile(envPath, envBytes, envChanged && !opts.Dry); err != nil {
 		res.Error = err.Error()
 		return res
 	}
-	if err := writeChangedFile(mcpCfgPath, mcpBytes, mcpChanged && !dry); err != nil {
+	if err := writeChangedFile(mcpCfgPath, mcpBytes, mcpChanged && !opts.Dry); err != nil {
 		res.Error = err.Error()
 		return res
 	}
@@ -581,22 +581,22 @@ func dockOpenWebUISnippet(home, liveURL, tok string, dry, uninstall bool) ApplyR
 	return res
 }
 
-func dockPostmanSnippet(home, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
+func dockPostmanSnippet(home, exePath, liveURL string, opts Options) ApplyResult {
 	dst := filepath.Join(home, ".nektar", "postman-mcp.json")
 	res := ApplyResult{Client: "postman", Label: "Postman", Level: "L1", Files: []string{dst}}
-	if uninstall {
-		return uninstallOpenAI(&res, []string{dst}, dst, dry)
+	if opts.Uninstall {
+		return uninstallOpenAI(&res, []string{dst}, dst, opts.Dry)
 	}
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
 	httpEntry := map[string]any{"type": "http", "url": mcpURL}
-	if tok != "" {
-		httpEntry["headers"] = map[string]string{"Authorization": "Bearer " + tok}
+	if opts.Token != "" {
+		httpEntry["headers"] = map[string]string{"Authorization": "Bearer " + opts.Token}
 	}
 	doc := map[string]any{
 		"mcpServers": map[string]any{
 			"nektar": map[string]any{
 				"command": exePath,
-				"args":    mcpCommandArgs(enableMarket),
+				"args":    mcpCommandArgs(opts.EnableMarket),
 			},
 			"nektar-http": httpEntry,
 		},
@@ -606,7 +606,7 @@ func dockPostmanSnippet(home, exePath, liveURL, tok string, enableMarket, dry, u
 	old, err := os.ReadFile(dst)
 	changed := err != nil || !bytes.Equal(old, out)
 	res.Changed = changed
-	if err := writeChangedFile(dst, out, changed && !dry); err != nil {
+	if err := writeChangedFile(dst, out, changed && !opts.Dry); err != nil {
 		res.Error = err.Error()
 		return res
 	}

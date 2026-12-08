@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// BundleFile is one embedded adapter file (Hermes or OpenClaw plugin source).
+// BundleFile is one embedded adapter file (OpenClaw plugin source).
 type BundleFile struct {
 	Path    string `json:"path"`
 	Content string `json:"content"`
@@ -57,49 +57,90 @@ type jsonTarget struct {
 	Summary   string
 	Path      string
 	RootKey   string // mcpServers | servers | context_servers | mcp
-	Mode      string // stdio | http | opencode | gemini
+	Mode      string // stdio | vscode | opencode | http | gemini
 }
 
-func jsonTargets(home string) []jsonTarget {
+func resolveAppData(home string) string {
 	appData := filepath.Join(home, "AppData", "Roaming")
 	if realHome, err := os.UserHomeDir(); err == nil && strings.EqualFold(filepath.Clean(home), filepath.Clean(realHome)) {
 		if envAD := strings.TrimSpace(os.Getenv("APPDATA")); envAD != "" {
 			appData = envAD
 		}
 	}
+	return appData
+}
+
+// resolveAntigravityDir selects Antigravity 2.0 (~/.gemini/config) when present,
+// falling back to legacy ~/.gemini/antigravity for older installations.
+func resolveAntigravityDir(home string) string {
+	modern := filepath.Join(home, ".gemini", "config")
+	legacy := filepath.Join(home, ".gemini", "antigravity")
+	if dirExists(modern) {
+		return modern
+	}
+	if dirExists(legacy) {
+		return legacy
+	}
+	return modern
+}
+
+func resolveClinePath(home, appData string) string {
+	standalone := filepath.Join(home, ".cline", "data", "settings", "cline_mcp_settings.json")
+	if dirExists(filepath.Dir(standalone)) || fileExists(standalone) {
+		return standalone
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+	case "windows":
+		return filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+	default:
+		return filepath.Join(home, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
+	}
+}
+
+func resolveGooseDir(home string) string {
+	unixDir := filepath.Join(home, ".config", "goose")
+	if runtime.GOOS == "windows" {
+		winDir := filepath.Join(resolveAppData(home), "Block", "goose", "config")
+		if dirExists(winDir) || !dirExists(unixDir) {
+			return winDir
+		}
+	}
+	return unixDir
+}
+
+func jsonTargets(home string) []jsonTarget {
+	appData := resolveAppData(home)
 	claudeDesktop := filepath.Join(home, ".config", "Claude", "claude_desktop_config.json")
 	vscodeMCP := filepath.Join(home, ".config", "Code", "User", "mcp.json")
 	zedSettings := filepath.Join(home, ".config", "zed", "settings.json")
-	clineMCP := filepath.Join(home, ".config", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
 	rooMCP := filepath.Join(home, ".config", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	switch runtime.GOOS {
 	case "darwin":
 		claudeDesktop = filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
 		vscodeMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "mcp.json")
-		clineMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
 		rooMCP = filepath.Join(home, "Library", "Application Support", "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	case "windows":
 		claudeDesktop = filepath.Join(appData, "Claude", "claude_desktop_config.json")
 		vscodeMCP = filepath.Join(appData, "Code", "User", "mcp.json")
 		zedSettings = filepath.Join(appData, "Zed", "settings.json")
-		clineMCP = filepath.Join(appData, "Code", "User", "globalStorage", "saoudrizwan.claude-dev", "settings", "cline_mcp_settings.json")
 		rooMCP = filepath.Join(appData, "Code", "User", "globalStorage", "rooveterinaryinc.roo-cline", "settings", "mcp_settings.json")
 	}
+	clineMCP := resolveClinePath(home, appData)
+	agyCfg := filepath.Join(resolveAntigravityDir(home), "mcp_config.json")
 	return []jsonTarget{
 		{ID: "claude", Label: "Claude Code", Tier: "L3", TierLabel: "MCP + Hooks + Skill", Summary: "Adds Nektar MCP tools, auto-recall hooks, Stop receipt verifier, and SKILL.md.", Path: filepath.Join(home, ".claude.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "claude-desktop", Label: "Claude Desktop", Tier: "L1", TierLabel: "MCP Tools", Summary: "Gives Claude Desktop encrypted memory, recall, and verifiable receipts.", Path: claudeDesktop, RootKey: "mcpServers", Mode: "stdio"},
-		{ID: "cursor", Label: "Cursor", Tier: "L1", TierLabel: "MCP Tools", Summary: "Wires Nektar MCP server into Cursor for persistent verified memory.", Path: filepath.Join(home, ".cursor", "mcp.json"), RootKey: "mcpServers", Mode: "stdio"},
+		{ID: "cursor", Label: "Cursor", Tier: "L1", TierLabel: "MCP Tools + Hook", Summary: "Wires Nektar MCP server and stop hook into Cursor for persistent verified memory.", Path: filepath.Join(home, ".cursor", "mcp.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "vscode", Label: "VS Code", Tier: "L1", TierLabel: "MCP Tools", Summary: "Connects VS Code Copilot/MCP via nektar stdio bridge (auto-discovers live daemon).", Path: vscodeMCP, RootKey: "servers", Mode: "vscode"},
 		{ID: "windsurf", Label: "Windsurf", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP tools to Windsurf.", Path: filepath.Join(home, ".codeium", "windsurf", "mcp_config.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "zed", Label: "Zed", Tier: "L1", TierLabel: "MCP Context Server", Summary: "Adds Nektar as a Zed context server.", Path: zedSettings, RootKey: "context_servers", Mode: "stdio"},
 		{ID: "cline", Label: "Cline", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server to Cline.", Path: clineMCP, RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "roo-code", Label: "Roo Code", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server and SEP-1865 MCP Apps to Roo Code.", Path: rooMCP, RootKey: "mcpServers", Mode: "stdio"},
-		{ID: "continue", Label: "Continue", Tier: "L1", TierLabel: "MCP Tools", Summary: "Adds Nektar MCP server to Continue.", Path: filepath.Join(home, ".continue", "mcpServers", "nektar.json"), RootKey: "mcpServers", Mode: "stdio"},
 		{ID: "opencode", Label: "OpenCode", Tier: "L1", TierLabel: "MCP Tools", Summary: "Connects OpenCode via nektar stdio bridge (auto-discovers live daemon).", Path: filepath.Join(home, ".config", "opencode", "opencode.json"), RootKey: "mcp", Mode: "opencode"},
 		{ID: "gemini", Label: "Gemini CLI", Tier: "L1", TierLabel: "MCP Tools", Summary: "Connects Gemini CLI via nektar stdio bridge (auto-discovers live daemon).", Path: filepath.Join(home, ".gemini", "settings.json"), RootKey: "mcpServers", Mode: "stdio"},
-		{ID: "antigravity", Label: "Antigravity", Tier: "L2", TierLabel: "MCP + Skill", Summary: "Wires Nektar stdio MCP server and installs nektar-memory SKILL.md into Antigravity.", Path: filepath.Join(home, ".gemini", "antigravity", "mcp_config.json"), RootKey: "mcpServers", Mode: "stdio"},
-		{ID: "open-webui", Label: "Open WebUI", Tier: "L2", TierLabel: "Streamable HTTP MCP + Apps", Summary: "Connects Open WebUI to Nektar Streamable HTTP /mcp + SEP-1865 ui:// apps.", Path: filepath.Join(home, ".open-webui", "mcp.json"), RootKey: "mcpServers", Mode: "http"},
-		{ID: "postman", Label: "Postman", Tier: "L1", TierLabel: "MCP Client + Apps", Summary: "Registers Nektar MCP server in Postman for interactive tool & SEP-1865 ui:// testing.", Path: filepath.Join(home, ".postman", "mcp.json"), RootKey: "mcpServers", Mode: "stdio"},
+		{ID: "antigravity", Label: "Antigravity", Tier: "L2", TierLabel: "MCP + Skill", Summary: "Wires Nektar stdio MCP server and installs nektar-memory SKILL.md into Antigravity.", Path: agyCfg, RootKey: "mcpServers", Mode: "stdio"},
 	}
 }
 
@@ -146,6 +187,20 @@ func DetectAll(home string) []ClientStatus {
 		})
 	}
 
+	continueDir := filepath.Join(home, ".continue")
+	continueCfg := filepath.Join(continueDir, "mcpServers", "nektar.yaml")
+	out = append(out, ClientStatus{
+		ID:         "continue",
+		Label:      "Continue",
+		Tier:       "L1",
+		TierLabel:  "MCP Tools (YAML v1)",
+		Summary:    "Adds Nektar stdio MCP server in Continue v1 YAML format (.continue/mcpServers/nektar.yaml).",
+		ConfigPath: continueCfg,
+		Detected:   dirExists(continueDir),
+		Docked:     fileExists(continueCfg),
+		OneClick:   true,
+	})
+
 	codexDir := filepath.Join(home, ".codex")
 	codexCfg := filepath.Join(codexDir, "config.toml")
 	codexRaw, _ := os.ReadFile(codexCfg)
@@ -169,7 +224,7 @@ func DetectAll(home string) []ClientStatus {
 		Label:      "Hermes Agent",
 		Tier:       "L1",
 		TierLabel:  "MCP + Skill",
-		Summary:    "Adds mcp_servers.nektar (Streamable HTTP MCP) and SKILL.md to Hermes Agent.",
+		Summary:    "Adds mcp_servers.nektar (stdio auto-discovery bridge) and SKILL.md to Hermes Agent.",
 		ConfigPath: hermesCfg,
 		Detected:   dirExists(hermesDir),
 		Docked:     isHermesMCPDocked(string(hermesRaw)),
@@ -190,7 +245,7 @@ func DetectAll(home string) []ClientStatus {
 		OneClick:   true,
 	})
 
-	gooseDir := filepath.Join(home, ".config", "goose")
+	gooseDir := resolveGooseDir(home)
 	gooseCfg := filepath.Join(gooseDir, "config.yaml")
 	gooseRaw, _ := os.ReadFile(gooseCfg)
 	out = append(out, ClientStatus{
@@ -217,14 +272,46 @@ func DetectAll(home string) []ClientStatus {
 		Docked:     fileExists(openaiEnvPath),
 		OneClick:   true,
 	})
+
+	openWebUIPath := filepath.Join(home, ".nektar", "open-webui-mcp.json")
+	out = append(out, ClientStatus{
+		ID:         "open-webui",
+		Label:      "Open WebUI",
+		Tier:       "L2",
+		TierLabel:  "Admin UI · Streamable HTTP",
+		Summary:    "Configure via Open WebUI Admin Settings -> External Tools -> Add MCP (Streamable HTTP).",
+		ConfigPath: openWebUIPath,
+		Detected:   dirExists(filepath.Join(home, ".open-webui")) || fileExists(openWebUIPath),
+		Docked:     fileExists(openWebUIPath),
+		OneClick:   false,
+		Note:       "http://127.0.0.1:18430/mcp",
+	})
+
+	postmanPath := filepath.Join(home, ".nektar", "postman-mcp.json")
+	out = append(out, ClientStatus{
+		ID:         "postman",
+		Label:      "Postman",
+		Tier:       "L1",
+		TierLabel:  "UI Import · MCP Client",
+		Summary:    "Import Nektar MCP snippet via Postman New -> MCP (generates ~/.nektar/postman-mcp.json).",
+		ConfigPath: postmanPath,
+		Detected:   dirExists(filepath.Join(home, ".postman")) || fileExists(postmanPath),
+		Docked:     fileExists(postmanPath),
+		OneClick:   false,
+		Note:       "nektar dock postman",
+	})
 	return out
 }
 
-func entryPayload(t jsonTarget, exePath, mcpURL, tok string, enableMarket bool) any {
-	mcpArgs := []string{"mcp"}
+func mcpCommandArgs(enableMarket bool) []string {
 	if enableMarket {
-		mcpArgs = append(mcpArgs, "--enable-market")
+		return []string{"mcp", "--enable-market"}
 	}
+	return []string{"mcp"}
+}
+
+func entryPayload(t jsonTarget, exePath, mcpURL, tok string, enableMarket bool) any {
+	mcpArgs := mcpCommandArgs(enableMarket)
 	switch t.Mode {
 	case "vscode":
 		return map[string]any{"type": "stdio", "command": exePath, "args": mcpArgs}
@@ -254,7 +341,9 @@ func detectJSONTarget(home string, t jsonTarget) bool {
 		// Home directory always exists; detect Claude Code via ~/.claude dir or existing ~/.claude.json
 		return dirExists(filepath.Join(home, ".claude")) || fileExists(t.Path)
 	case "antigravity":
-		return dirExists(filepath.Join(home, ".gemini", "antigravity")) || fileExists(t.Path)
+		return dirExists(filepath.Join(home, ".gemini", "config")) ||
+			dirExists(filepath.Join(home, ".gemini", "antigravity")) ||
+			fileExists(t.Path)
 	default:
 		return dirExists(filepath.Dir(t.Path))
 	}
@@ -275,7 +364,7 @@ func resolveDockContext(opts Options) (home, exePath, liveURL string) {
 	}
 	liveURL = strings.TrimRight(strings.TrimSpace(opts.LiveURL), "/")
 	if liveURL == "" {
-		liveURL = "http://127.0.0.1:18420"
+		liveURL = "http://127.0.0.1:18430"
 	}
 	return home, exePath, liveURL
 }
@@ -313,6 +402,12 @@ func Apply(opts Options, targets []string) []ApplyResult {
 		results = append(results, res)
 	}
 
+	// Continue (~/.continue/mcpServers/nektar.yaml — Continue v1 YAML schema)
+	continueDir := filepath.Join(home, ".continue")
+	if (explicit && selected["continue"]) || (!explicit && dirExists(continueDir)) {
+		results = append(results, applyContinueTarget(continueDir, exePath, opts))
+	}
+
 	// Codex CLI (~/.codex/config.toml + notify hook + ~/.codex/skills + ~/.agents/skills)
 	codexDir := filepath.Join(home, ".codex")
 	if (explicit && selected["codex"]) || (!explicit && dirExists(codexDir)) {
@@ -323,7 +418,7 @@ func Apply(opts Options, targets []string) []ApplyResult {
 	// Hermes Agent (HERMES_HOME, Windows %LOCALAPPDATA%\hermes, or ~/.hermes)
 	hermesDir := resolveHermesDir(home)
 	if (explicit && selected["hermes"]) || (!explicit && dirExists(hermesDir)) {
-		results = append(results, dockHermes(hermesDir, liveURL, opts.Token, opts.Dry, opts.Uninstall))
+		results = append(results, dockHermes(hermesDir, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
 	}
 
 	// OpenClaw (~/.openclaw/plugins/nektar + openclaw.json slot merge)
@@ -332,8 +427,8 @@ func Apply(opts Options, targets []string) []ApplyResult {
 		results = append(results, dockOpenClaw(ocDir, liveURL, opts.Dry, opts.Uninstall))
 	}
 
-	// Goose (~/.config/goose/config.yaml)
-	gooseDir := filepath.Join(home, ".config", "goose")
+	// Goose (Windows %APPDATA%\Block\goose\config\config.yaml | Unix ~/.config/goose/config.yaml)
+	gooseDir := resolveGooseDir(home)
 	if (explicit && selected["goose"]) || (!explicit && dirExists(gooseDir)) {
 		results = append(results, applyGooseTarget(gooseDir, exePath, opts))
 	}
@@ -345,7 +440,14 @@ func Apply(opts Options, targets []string) []ApplyResult {
 
 	openaiEnvPath := filepath.Join(home, ".nektar", "openai.env")
 	if (explicit && selected["openai"]) || (!explicit && (dirExists(filepath.Join(home, ".openai")) || fileExists(openaiEnvPath))) {
-		results = append(results, dockOpenAI(home, exePath, liveURL, opts.Token, opts.Dry, opts.Uninstall))
+		results = append(results, dockOpenAI(home, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
+	}
+
+	if explicit && selected["open-webui"] {
+		results = append(results, dockOpenWebUISnippet(home, liveURL, opts.Token, opts.Dry, opts.Uninstall))
+	}
+	if explicit && selected["postman"] {
+		results = append(results, dockPostmanSnippet(home, exePath, liveURL, opts.Token, opts.EnableMarket, opts.Dry, opts.Uninstall))
 	}
 
 	if selected["proxy"] {
@@ -375,12 +477,7 @@ func applyJSONTarget(home, exePath, mcpURL string, t jsonTarget, opts Options) (
 	case "claude":
 		applyClaudeExtras(home, exePath, opts, &res)
 	case "antigravity":
-		agySkill := filepath.Join(home, ".gemini", "antigravity", "skills", "nektar-memory", "SKILL.md")
-		if sChanged, sErr := installEmbeddedSkill(agySkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
-			res.Changed = true
-			res.Files = append(res.Files, agySkill)
-			res.Notes = append(res.Notes, "skill -> "+agySkill)
-		}
+		applyAntigravityExtras(home, t.Path, opts, &res)
 		wantUniversalSkill = true
 	case "cursor":
 		chPath := filepath.Join(home, ".cursor", "hooks.json")
@@ -396,6 +493,30 @@ func applyJSONTarget(home, exePath, mcpURL string, t jsonTarget, opts Options) (
 		wantUniversalSkill = true
 	}
 	return res, wantUniversalSkill
+}
+
+func applyAntigravityExtras(home, cfgPath string, opts Options, res *ApplyResult) {
+	agyDir := filepath.Dir(cfgPath)
+	agySkill := filepath.Join(agyDir, "skills", "nektar-memory", "SKILL.md")
+	if sChanged, sErr := installEmbeddedSkill(agySkill, opts.Dry, opts.Uninstall); sErr == nil && sChanged {
+		res.Changed = true
+		res.Files = append(res.Files, agySkill)
+		res.Notes = append(res.Notes, "skill -> "+agySkill)
+	}
+	// On uninstall, also remove any legacy ~/.gemini/antigravity entries if modern ~/.gemini/config was primary.
+	legacyDir := filepath.Join(home, ".gemini", "antigravity")
+	if opts.Uninstall && !strings.EqualFold(filepath.Clean(agyDir), filepath.Clean(legacyDir)) {
+		legacyCfg := filepath.Join(legacyDir, "mcp_config.json")
+		if lCh, _ := MergeOrRemoveJSONEntry(legacyCfg, "mcpServers", "nektar", nil, opts.Dry, true); lCh {
+			res.Changed = true
+			res.Files = append(res.Files, legacyCfg)
+		}
+		legacySkill := filepath.Join(legacyDir, "skills", "nektar-memory", "SKILL.md")
+		if sCh, _ := installEmbeddedSkill(legacySkill, opts.Dry, true); sCh {
+			res.Changed = true
+			res.Files = append(res.Files, legacySkill)
+		}
+	}
 }
 
 func applyClaudeExtras(home, exePath string, opts Options, res *ApplyResult) {
@@ -415,10 +536,24 @@ func applyClaudeExtras(home, exePath string, opts Options, res *ApplyResult) {
 	}
 }
 
+func applyContinueTarget(continueDir, exePath string, opts Options) ApplyResult {
+	cfg := filepath.Join(continueDir, "mcpServers", "nektar.yaml")
+	legacy := filepath.Join(continueDir, "mcpServers", "nektar.json")
+	changed, cErr := wireContinueYaml(cfg, legacy, exePath, opts.EnableMarket, opts.Dry, opts.Uninstall)
+	r := ApplyResult{Client: "continue", Label: "Continue", Level: "L1", Changed: changed, Files: []string{cfg}}
+	if cErr != nil {
+		r.Error = cErr.Error()
+		r.Notes = append(r.Notes, "error: "+cErr.Error())
+	} else {
+		r.Notes = append(r.Notes, cfg)
+	}
+	return r
+}
+
 func applyCodexTarget(codexDir, exePath string, opts Options) ApplyResult {
 	cfg := filepath.Join(codexDir, "config.toml")
 	r := ApplyResult{Client: "codex", Label: "Codex CLI", Level: "L2", Files: []string{cfg}}
-	changed, notifyNote, cErr := wireCodexToml(cfg, exePath, opts.Dry, opts.Uninstall)
+	changed, notifyNote, cErr := wireCodexToml(cfg, exePath, opts.EnableMarket, opts.Dry, opts.Uninstall)
 	if cErr != nil {
 		r.Error = cErr.Error()
 		r.Notes = append(r.Notes, "error: "+cErr.Error())
@@ -440,7 +575,7 @@ func applyCodexTarget(codexDir, exePath string, opts Options) ApplyResult {
 
 func applyGooseTarget(gooseDir, exePath string, opts Options) ApplyResult {
 	cfg := filepath.Join(gooseDir, "config.yaml")
-	changed, gErr := wireGooseYaml(cfg, exePath, opts.Dry, opts.Uninstall)
+	changed, gErr := wireGooseYaml(cfg, exePath, opts.EnableMarket, opts.Dry, opts.Uninstall)
 	r := ApplyResult{Client: "goose", Label: "Goose", Level: "L1", Changed: changed, Files: []string{cfg}}
 	if gErr != nil {
 		r.Error = gErr.Error()
@@ -453,7 +588,7 @@ func applyGooseTarget(gooseDir, exePath string, opts Options) ApplyResult {
 
 func resolveHermesDir(home string) string {
 	if envHome := strings.TrimSpace(os.Getenv("HERMES_HOME")); envHome != "" {
-		if realHome, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(realHome) {
+		if realHome, err := os.UserHomeDir(); err == nil && strings.EqualFold(filepath.Clean(home), filepath.Clean(realHome)) {
 			return envHome
 		}
 	}
@@ -463,7 +598,7 @@ func resolveHermesDir(home string) string {
 			return localHermes
 		}
 		if localApp := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); localApp != "" {
-			if realHome, err := os.UserHomeDir(); err == nil && filepath.Clean(home) == filepath.Clean(realHome) {
+			if realHome, err := os.UserHomeDir(); err == nil && strings.EqualFold(filepath.Clean(home), filepath.Clean(realHome)) {
 				cand := filepath.Join(localApp, "hermes")
 				if dirExists(cand) {
 					return cand

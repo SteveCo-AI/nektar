@@ -117,6 +117,14 @@ func quoteHookCommand(exePath, subArgs string) string {
 	return fmt.Sprintf(`"%s" %s`, strings.ReplaceAll(exePath, `"`, `\"`), subArgs)
 }
 
+func formatStringArrayLiteral(items []string) string {
+	quoted := make([]string, len(items))
+	for i, it := range items {
+		quoted[i] = strconv.Quote(it)
+	}
+	return "[" + strings.Join(quoted, ", ") + "]"
+}
+
 func wireClaudeHooks(settingsPath, exePath string, dry, uninstall bool) (bool, error) {
 	root := make(map[string]any)
 	raw, err := os.ReadFile(settingsPath)
@@ -186,7 +194,7 @@ func wireClaudeHooks(settingsPath, exePath string, dry, uninstall bool) (bool, e
 	return true, writeFileAtomic(settingsPath, out, 0o600)
 }
 
-// wireCursorHooks non-destructively merges a Cursor `stop` hook calling `nektar hook outcome`
+// wireCursorHooks non-destructively merges a Cursor v1 `stop` hook calling `nektar hook outcome`
 // into ~/.cursor/hooks.json (preserving any existing user hooks and cleaning up on uninstall).
 func wireCursorHooks(hooksPath, exePath string, dry, uninstall bool) (bool, error) {
 	root := make(map[string]any)
@@ -216,6 +224,7 @@ func wireCursorHooks(hooksPath, exePath string, dry, uninstall bool) (bool, erro
 			root["version"] = 1
 		}
 		filtered = append(filtered, map[string]any{
+			"type":    "command",
 			"command": quoteHookCommand(exePath, "hook outcome"),
 		})
 	}
@@ -254,22 +263,88 @@ func wireCursorHooks(hooksPath, exePath string, dry, uninstall bool) (bool, erro
 	return true, writeFileAtomic(hooksPath, out, 0o600)
 }
 
+// wireContinueYaml writes Continue's official v1 YAML schema into ~/.continue/mcpServers/nektar.yaml
+// and removes any legacy ~/.continue/mcpServers/nektar.json.
+func wireContinueYaml(cfgPath, legacyJSONPath, exePath string, enableMarket, dry, uninstall bool) (bool, error) {
+	changed := false
+	if fileExists(legacyJSONPath) {
+		changed = true
+		if !dry {
+			_ = os.Remove(legacyJSONPath)
+		}
+	}
+	if uninstall {
+		if !fileExists(cfgPath) {
+			return changed, nil
+		}
+		if dry {
+			return true, nil
+		}
+		return true, os.Remove(cfgPath)
+	}
+	var sb strings.Builder
+	sb.WriteString("name: Nektar Memory\n")
+	sb.WriteString("version: 0.1.0\n")
+	sb.WriteString("schema: v1\n")
+	sb.WriteString("mcpServers:\n")
+	sb.WriteString("  - name: nektar\n")
+	fmt.Fprintf(&sb, "    command: %s\n", strconv.Quote(exePath))
+	sb.WriteString("    args:\n")
+	for _, arg := range mcpCommandArgs(enableMarket) {
+		fmt.Fprintf(&sb, "      - %s\n", strconv.Quote(arg))
+	}
+	want := []byte(sb.String())
+	if old, err := os.ReadFile(cfgPath); err == nil && bytes.Equal(old, want) {
+		return changed, nil
+	}
+	if dry {
+		return true, nil
+	}
+	return true, writeFileAtomic(cfgPath, want, 0o600)
+}
+
 var (
-	reCodexMCPBlock    = regexp.MustCompile(`(?s)# BEGIN NEKTAR MCP.*?# END NEKTAR MCP\n?`)
-	reCodexNotifyBlock = regexp.MustCompile(`(?s)# BEGIN NEKTAR NOTIFY.*?# END NEKTAR NOTIFY\n?`)
+	reCodexMCPBlock    = regexp.MustCompile(`(?s)# BEGIN NEKTAR MCP.*?# END NEKTAR MCP\r?\n?`)
+	reCodexNotifyBlock = regexp.MustCompile(`(?s)# BEGIN NEKTAR NOTIFY.*?# END NEKTAR NOTIFY\r?\n?`)
 	reExistingNotify   = regexp.MustCompile(`(?m)^\s*notify\s*=`)
 )
 
+// stripTomlTable removes any unmanaged TOML table `[tableName]` (and sub-tables `[tableName.*]`)
+// up to the next `[...]` header so re-docking never creates a fatal TOML duplicate key error.
+func stripTomlTable(content, tableName string) string {
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	skip := false
+	exact := "[" + tableName + "]"
+	subPrefix := "[" + tableName + "."
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+			if trimmed == exact || strings.HasPrefix(trimmed, subPrefix) {
+				skip = true
+				continue
+			}
+			skip = false
+		}
+		if !skip {
+			out = append(out, ln)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
 // wireCodexToml merges [mcp_servers.nektar] AND top-level `notify` receipt verification
-// into ~/.codex/config.toml (placing top-level `notify` BEFORE any `[table]` header per TOML spec!).
-func wireCodexToml(cfgPath, exePath string, dry, uninstall bool) (bool, string, error) {
+// into ~/.codex/config.toml (placing top-level `notify` BEFORE any `[table]` header per TOML spec
+// and deduplicating any pre-existing unmanaged `[mcp_servers.nektar]` table).
+func wireCodexToml(cfgPath, exePath string, enableMarket, dry, uninstall bool) (bool, string, error) {
 	raw, _ := os.ReadFile(cfgPath)
 	content := string(raw)
 	cleaned := reCodexNotifyBlock.ReplaceAllString(content, "")
 	cleaned = reCodexMCPBlock.ReplaceAllString(cleaned, "")
-	cleaned = strings.TrimLeft(cleaned, "\n")
+	cleaned = stripTomlTable(cleaned, "mcp_servers.nektar")
+	cleaned = strings.TrimLeft(cleaned, "\r\n")
 
-	next, notifyNote := buildCodexTomlContent(cleaned, exePath, uninstall)
+	next, notifyNote := buildCodexTomlContent(cleaned, exePath, enableMarket, uninstall)
 	if next == content {
 		return false, notifyNote, nil
 	}
@@ -279,12 +354,13 @@ func wireCodexToml(cfgPath, exePath string, dry, uninstall bool) (bool, string, 
 	return true, notifyNote, writeFileAtomic(cfgPath, []byte(next), 0o600)
 }
 
-func buildCodexTomlContent(cleaned, exePath string, uninstall bool) (string, string) {
+func buildCodexTomlContent(cleaned, exePath string, enableMarket, uninstall bool) (string, string) {
 	if uninstall {
 		return cleaned, ""
 	}
 	quotedExe := strconv.Quote(exePath)
-	mcpBlock := fmt.Sprintf("# BEGIN NEKTAR MCP\n[mcp_servers.nektar]\ncommand = %s\nargs = [\"mcp\"]\n# END NEKTAR MCP\n", quotedExe)
+	argsLit := formatStringArrayLiteral(mcpCommandArgs(enableMarket))
+	mcpBlock := fmt.Sprintf("# BEGIN NEKTAR MCP\n[mcp_servers.nektar]\ncommand = %s\nargs = %s\n# END NEKTAR MCP\n", quotedExe, argsLit)
 	notifyPrefix := ""
 	notifyNote := "kept existing custom `notify` setting in config.toml"
 	if !reExistingNotify.MatchString(cleaned) {
@@ -294,7 +370,7 @@ func buildCodexTomlContent(cleaned, exePath string, uninstall bool) (string, str
 	if strings.TrimSpace(cleaned) == "" {
 		return notifyPrefix + mcpBlock, notifyNote
 	}
-	body := strings.TrimRight(cleaned, "\n") + "\n\n" + mcpBlock
+	body := strings.TrimRight(cleaned, "\r\n") + "\n\n" + mcpBlock
 	if notifyPrefix != "" {
 		return notifyPrefix + "\n" + body, notifyNote
 	}
@@ -306,11 +382,51 @@ var (
 	reGooseExtensionsKey = regexp.MustCompile(`(?m)^extensions:\s*(\{\s*\})?\s*(?:#.*)?$`)
 )
 
-func wireGooseYaml(cfgPath, exePath string, dry, uninstall bool) (bool, error) {
+// stripYAMLSectionChild removes an unmanaged indented child block (e.g. `nektar:`)
+// inside a top-level YAML mapping (e.g. `extensions:` or `mcp_servers:`) without touching siblings.
+func stripYAMLSectionChild(content, parentKey, childKey string) string {
+	lines := strings.Split(content, "\n")
+	out := make([]string, 0, len(lines))
+	inParent := false
+	skipChild := false
+	childIndent := -1
+	parentPrefix := parentKey + ":"
+	childPrefix := childKey + ":"
+
+	for _, ln := range lines {
+		trimmed := strings.TrimSpace(ln)
+		indent := len(ln) - len(strings.TrimLeft(ln, " \t"))
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			if indent == 0 {
+				inParent = trimmed == parentPrefix || strings.HasPrefix(trimmed, parentPrefix+" ")
+				skipChild = false
+				childIndent = -1
+			} else if inParent {
+				if skipChild && indent <= childIndent {
+					skipChild = false
+					childIndent = -1
+				}
+				if !skipChild && (trimmed == childPrefix || strings.HasPrefix(trimmed, childPrefix+" ")) {
+					skipChild = true
+					childIndent = indent
+					continue
+				}
+			}
+		}
+		if skipChild {
+			continue
+		}
+		out = append(out, ln)
+	}
+	return strings.Join(out, "\n")
+}
+
+func wireGooseYaml(cfgPath, exePath string, enableMarket, dry, uninstall bool) (bool, error) {
 	raw, _ := os.ReadFile(cfgPath)
 	content := string(raw)
 	cleaned := reGooseMCPBlock.ReplaceAllString(content, "")
-	next := buildGooseYamlContent(cleaned, exePath, uninstall)
+	cleaned = stripYAMLSectionChild(cleaned, "extensions", "nektar")
+	next := buildGooseYamlContent(cleaned, exePath, enableMarket, uninstall)
 	if next == content {
 		return false, nil
 	}
@@ -320,24 +436,31 @@ func wireGooseYaml(cfgPath, exePath string, dry, uninstall bool) (bool, error) {
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
 }
 
-func buildGooseYamlContent(cleaned, exePath string, uninstall bool) string {
+func buildGooseYamlContent(cleaned, exePath string, enableMarket, uninstall bool) string {
 	if uninstall {
 		return cleaned
 	}
 	quotedExe := strconv.Quote(exePath)
+	argsLit := formatStringArrayLiteral(mcpCommandArgs(enableMarket))
 	if loc := reGooseExtensionsKey.FindStringSubmatchIndex(cleaned); loc != nil {
 		// Merge indented nektar sub-block directly under existing top-level `extensions:`
 		// without creating a duplicate `extensions:` key.
-		subBlock := fmt.Sprintf("  # BEGIN NEKTAR MCP\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n  # END NEKTAR MCP\n", quotedExe)
+		subBlock := fmt.Sprintf(
+			"  # BEGIN NEKTAR MCP\n  nektar:\n    name: nektar\n    description: Provable encrypted agent memory anchored on BSV\n    type: stdio\n    cmd: %s\n    args: %s\n    envs: {}\n    timeout: 300\n    enabled: true\n  # END NEKTAR MCP\n",
+			quotedExe, argsLit,
+		)
 		prefix := cleaned[:loc[0]] + "extensions:"
 		rest := strings.TrimPrefix(strings.TrimPrefix(cleaned[loc[1]:], "\r\n"), "\n")
 		return prefix + "\n" + subBlock + rest
 	}
-	block := fmt.Sprintf("# BEGIN NEKTAR MCP\nextensions:\n  nektar:\n    name: nektar\n    type: stdio\n    cmd: %s\n    args: [\"mcp\"]\n    enabled: true\n# END NEKTAR MCP\n", quotedExe)
+	block := fmt.Sprintf(
+		"# BEGIN NEKTAR MCP\nextensions:\n  nektar:\n    name: nektar\n    description: Provable encrypted agent memory anchored on BSV\n    type: stdio\n    cmd: %s\n    args: %s\n    envs: {}\n    timeout: 300\n    enabled: true\n# END NEKTAR MCP\n",
+		quotedExe, argsLit,
+	)
 	if strings.TrimSpace(cleaned) == "" {
 		return block
 	}
-	return strings.TrimRight(cleaned, "\n") + "\n\n" + block
+	return strings.TrimRight(cleaned, "\r\n") + "\n\n" + block
 }
 
 func installEmbeddedSkill(dst string, dry, uninstall bool) (bool, error) {

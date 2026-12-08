@@ -60,13 +60,16 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 		Token:   "tok-123",
 	}
 
-	// 1. DetectAll before docking: all 5 detected, none docked, all OneClick=true!
+	// 1. DetectAll before docking: all 5 detected, none docked; all file-dockable clients OneClick=true!
 	before := DetectAll(home)
 	byID := make(map[string]ClientStatus)
 	for _, c := range before {
 		byID[c.ID] = c
-		if !c.OneClick {
-			t.Fatalf("expected client %s to support OneClick=true", c.ID)
+		if c.ID != "open-webui" && c.ID != "postman" && !c.OneClick {
+			t.Fatalf("expected file-dockable client %s to support OneClick=true", c.ID)
+		}
+		if (c.ID == "open-webui" || c.ID == "postman") && c.OneClick {
+			t.Fatalf("expected UI-configured client %s to report OneClick=false", c.ID)
 		}
 	}
 	for _, id := range []string{"claude", "codex", "hermes", "openclaw", "cursor"} {
@@ -131,12 +134,12 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 		t.Fatal("missing Codex/universal SKILL.md")
 	}
 
-	// Verify Hermes MCP + Skill: SKILL.md + config.yaml mcp_servers.nektar + sibling preserved + backup!
+	// Verify Hermes MCP + Skill: SKILL.md + config.yaml mcp_servers.nektar (stdio bridge for local) + sibling preserved + backup!
 	if !fileExists(filepath.Join(home, ".hermes", "skills", "nektar-memory", "SKILL.md")) {
 		t.Fatal("missing Hermes SKILL.md")
 	}
 	hermesCfg, _ := os.ReadFile(filepath.Join(home, ".hermes", "config.yaml"))
-	if !strings.Contains(string(hermesCfg), "mcp_servers:") || !strings.Contains(string(hermesCfg), "http://127.0.0.1:18420/mcp") || !strings.Contains(string(hermesCfg), "name: claude") {
+	if !strings.Contains(string(hermesCfg), "mcp_servers:") || !strings.Contains(string(hermesCfg), "command:") || !strings.Contains(string(hermesCfg), `["mcp"]`) || !strings.Contains(string(hermesCfg), "name: claude") {
 		t.Fatalf("unexpected Hermes config.yaml:\n%s", string(hermesCfg))
 	}
 	if !fileExists(filepath.Join(home, ".hermes", "config.yaml.nektar.bak")) {
@@ -233,7 +236,7 @@ func TestDockStdioBridgeForVSCodeOpenCodeGemini(t *testing.T) {
 
 func TestDockGooseMergesExistingExtensionsWithoutDuplicateKey(t *testing.T) {
 	home := t.TempDir()
-	gooseDir := filepath.Join(home, ".config", "goose")
+	gooseDir := resolveGooseDir(home)
 	if err := os.MkdirAll(gooseDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +312,7 @@ func TestDockHermesPureMCPPreservesMemoryAndCleansLegacyPlugin(t *testing.T) {
 	if strings.Contains(string(installed), "provider: nektar") {
 		t.Fatalf("expected legacy provider: nektar to be stripped:\n%s", string(installed))
 	}
-	if !strings.Contains(string(installed), "provider: sqlite") || !strings.Contains(string(installed), "max_tokens: 2048") || !strings.Contains(string(installed), "http://127.0.0.1:18420/mcp") {
+	if !strings.Contains(string(installed), "provider: sqlite") || !strings.Contains(string(installed), "max_tokens: 2048") || !strings.Contains(string(installed), `command: "/usr/local/bin/nektar"`) {
 		t.Fatalf("unexpected hermes config after dock:\n%s", string(installed))
 	}
 
@@ -320,7 +323,7 @@ func TestDockHermesPureMCPPreservesMemoryAndCleansLegacyPlugin(t *testing.T) {
 		t.Fatalf("expected hermes uninstall Changed=true")
 	}
 	afterUn, _ := os.ReadFile(cfgPath)
-	if strings.Contains(string(afterUn), "http://127.0.0.1:18420/mcp") {
+	if strings.Contains(string(afterUn), "/usr/local/bin/nektar") {
 		t.Fatalf("hermes uninstall left mcp_servers.nektar:\n%s", string(afterUn))
 	}
 	if !strings.Contains(string(afterUn), "provider: sqlite") || !strings.Contains(string(afterUn), "max_tokens: 2048") {

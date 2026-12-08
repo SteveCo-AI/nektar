@@ -34,11 +34,14 @@ func (a *App) handleDockDetect(w http.ResponseWriter, r *http.Request) {
 	clients := dock.DetectAll(home)
 	detectedCount := 0
 	dockedCount := 0
-	for _, c := range clients {
-		if c.Detected {
+	for i := range clients {
+		if clients[i].ID == "open-webui" && base != "" {
+			clients[i].Note = strings.TrimRight(base, "/") + "/mcp"
+		}
+		if clients[i].Detected {
 			detectedCount++
 		}
-		if c.Docked {
+		if clients[i].Docked {
 			dockedCount++
 		}
 	}
@@ -81,11 +84,12 @@ func (a *App) handleDockApply(w http.ResponseWriter, r *http.Request) {
 	}
 	base := requestBaseURL(r)
 	results := dock.Apply(dock.Options{
-		Home:      home,
-		ExePath:   exePath,
-		LiveURL:   base,
-		Token:     a.cfg.APIToken,
-		Uninstall: in.Uninstall,
+		Home:         home,
+		ExePath:      exePath,
+		LiveURL:      base,
+		Token:        a.cfg.APIToken,
+		EnableMarket: a.MarketEnabled(),
+		Uninstall:    in.Uninstall,
 	}, []string{targetID})
 
 	var updated []string

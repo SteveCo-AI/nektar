@@ -281,11 +281,13 @@ func redockOnNetworkSwitch(targetDir, targetURL string) string {
 		}
 		_ = WriteActiveDaemonPointer("", targetDir, *info)
 	}
+	enableMkt := strings.EqualFold(os.Getenv("NEKTAR_ENABLE_MARKET"), "1") || strings.EqualFold(os.Getenv("NEKTAR_ENABLE_MARKET"), "true")
 	_ = dock.Apply(dock.Options{
-		Home:    home,
-		ExePath: exePath,
-		LiveURL: targetURL,
-		Token:   tok,
+		Home:         home,
+		ExePath:      exePath,
+		LiveURL:      targetURL,
+		Token:        tok,
+		EnableMarket: enableMkt,
 	}, []string{"auto"})
 	return targetURL
 }

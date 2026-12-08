@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -68,33 +69,38 @@ func stripLegacyHermesMemoryBlock(content string) string {
 	return stripInlineHermesNektarProvider(next)
 }
 
-func wireHermesConfigYaml(cfgPath, liveURL, tok string, dry, uninstall bool) (bool, error) {
+type hermesWireSpec struct {
+	exePath      string
+	liveURL      string
+	tok          string
+	enableMarket bool
+	dry          bool
+	uninstall    bool
+}
+
+func wireHermesConfigYaml(cfgPath string, spec hermesWireSpec) (bool, error) {
 	raw, err := os.ReadFile(cfgPath)
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
 	content := string(raw)
-	if uninstall {
-		return uninstallHermesConfigYaml(cfgPath, content, dry)
+	if spec.uninstall {
+		return uninstallHermesConfigYaml(cfgPath, content, spec.dry)
 	}
 	// Pure MCP + Skill: automatically strip any legacy Python memory.provider=nektar block
-	// and always refresh our managed `# BEGIN NEKTAR MCP` block so Testnet <-> Mainnet port switches
-	// and auth tokens update Hermes cleanly instead of pinning it to its first port forever!
+	// and replace any prior managed or unmanaged mcp_servers.nektar entry so Hermes stays
+	// aligned across restarts, token rotations, and Testnet <-> Mainnet switches.
 	next := stripLegacyHermesMemoryBlock(content)
-	if reHermesMcpBlock.MatchString(next) {
-		next = reHermesMcpBlock.ReplaceAllString(next, "")
-		next = strings.TrimRight(next, "\n") + "\n"
-		if strings.TrimSpace(next) == "" {
-			next = ""
-		}
-		next = buildHermesMcpContent(next, liveURL, tok)
-	} else if !isHermesMCPDocked(next) {
-		next = buildHermesMcpContent(next, liveURL, tok)
+	next = reHermesMcpBlock.ReplaceAllString(next, "")
+	next = stripYAMLSectionChild(next, "mcp_servers", "nektar")
+	if strings.TrimSpace(next) == "" {
+		next = ""
 	}
+	next = buildHermesMcpContent(next, spec)
 	if next == content {
 		return false, nil
 	}
-	if dry {
+	if spec.dry {
 		return true, nil
 	}
 	// Save one-time backup of existing config before mutating.
@@ -112,6 +118,7 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 	}
 	next := stripLegacyHermesMemoryBlock(content)
 	next = reHermesMcpBlock.ReplaceAllString(next, "")
+	next = stripYAMLSectionChild(next, "mcp_servers", "nektar")
 	if next == content {
 		return false, nil
 	}
@@ -121,52 +128,77 @@ func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) 
 	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
 }
 
-func buildHermesMcpContent(content, liveURL, tok string) string {
-	mcpURL := strings.TrimRight(strings.TrimSpace(liveURL), "/")
+func hermesNektarEntryLines(spec hermesWireSpec) []string {
+	// Use Hermes native stdio transport for local daemons so `nektar mcp` dynamically discovers
+	// active-daemon.json + rotating authToken across restarts and Testnet <-> Mainnet switches.
+	// Only emit static Streamable HTTP `url:` when explicitly targeting a remote non-loopback host.
+	if isLoopbackURL(spec.liveURL) && strings.TrimSpace(spec.exePath) != "" {
+		return []string{
+			"  # BEGIN NEKTAR MCP",
+			"  nektar:",
+			"    command: " + strconv.Quote(spec.exePath),
+			"    args: " + formatStringArrayLiteral(mcpCommandArgs(spec.enableMarket)),
+			"    enabled: true",
+			"  # END NEKTAR MCP",
+		}
+	}
+	mcpURL := strings.TrimRight(strings.TrimSpace(spec.liveURL), "/")
 	if mcpURL == "" {
-		mcpURL = "http://127.0.0.1:18420"
+		mcpURL = "http://127.0.0.1:18430"
 	}
 	if !strings.HasSuffix(mcpURL, "/mcp") {
 		mcpURL += "/mcp"
 	}
-	authLines := ""
-	if strings.TrimSpace(tok) != "" {
-		authLines = "    headers:\n      Authorization: \"Bearer " + strings.TrimSpace(tok) + "\"\n"
+	lines := []string{
+		"  # BEGIN NEKTAR MCP",
+		"  nektar:",
+		"    url: " + mcpURL,
+		"    enabled: true",
 	}
+	if tok := strings.TrimSpace(spec.tok); tok != "" {
+		lines = append(lines,
+			"    headers:",
+			"      Authorization: \"Bearer "+tok+"\"",
+		)
+	}
+	lines = append(lines, "  # END NEKTAR MCP")
+	return lines
+}
+
+func buildHermesMcpContent(content string, spec hermesWireSpec) string {
+	entryLines := hermesNektarEntryLines(spec)
 	if !reHermesMcpKey.MatchString(content) {
-		block := "# BEGIN NEKTAR MCP\nmcp_servers:\n  nektar:\n    url: " + mcpURL + "\n    enabled: true\n" + authLines + "# END NEKTAR MCP\n"
+		var sb strings.Builder
+		sb.WriteString("# BEGIN NEKTAR MCP\nmcp_servers:\n")
+		for _, ln := range entryLines {
+			if strings.Contains(ln, "# BEGIN NEKTAR MCP") || strings.Contains(ln, "# END NEKTAR MCP") {
+				continue
+			}
+			sb.WriteString(ln)
+			sb.WriteByte('\n')
+		}
+		sb.WriteString("# END NEKTAR MCP\n")
+		block := sb.String()
 		if strings.TrimSpace(content) == "" {
 			return block
 		}
-		return strings.TrimRight(content, "\n") + "\n\n" + block
+		return strings.TrimRight(content, "\r\n") + "\n\n" + block
 	}
 	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines)+8)
+	out := make([]string, 0, len(lines)+len(entryLines))
 	inserted := false
 	for _, ln := range lines {
 		out = append(out, ln)
 		trimmed := strings.TrimSpace(ln)
 		if !inserted && (trimmed == "mcp_servers:" || strings.HasPrefix(trimmed, "mcp_servers: #")) {
-			out = append(out,
-				"  # BEGIN NEKTAR MCP",
-				"  nektar:",
-				"    url: "+mcpURL,
-				"    enabled: true",
-			)
-			if strings.TrimSpace(tok) != "" {
-				out = append(out,
-					"    headers:",
-					"      Authorization: \"Bearer "+strings.TrimSpace(tok)+"\"",
-				)
-			}
-			out = append(out, "  # END NEKTAR MCP")
+			out = append(out, entryLines...)
 			inserted = true
 		}
 	}
 	return strings.Join(out, "\n")
 }
 
-func dockHermes(hermesDir, liveURL, tok string, dry, uninstall bool) ApplyResult {
+func dockHermes(hermesDir, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
 	// Pure MCP + Skill integration (zero Python plugin API coupling across Hermes upgrades).
 	// Also cleans up any legacy Python plugin directories left by earlier Nektar builds.
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
@@ -189,7 +221,15 @@ func dockHermes(hermesDir, liveURL, tok string, dry, uninstall bool) ApplyResult
 			res.Notes = append(res.Notes, "cleaned legacy plugin -> "+legacy)
 		}
 	}
-	if cChanged, cErr := wireHermesConfigYaml(cfgPath, liveURL, tok, dry, uninstall); cErr != nil {
+	spec := hermesWireSpec{
+		exePath:      exePath,
+		liveURL:      liveURL,
+		tok:          tok,
+		enableMarket: enableMarket,
+		dry:          dry,
+		uninstall:    uninstall,
+	}
+	if cChanged, cErr := wireHermesConfigYaml(cfgPath, spec); cErr != nil {
 		res.Error = cErr.Error()
 		res.Notes = append(res.Notes, "config.yaml error: "+cErr.Error())
 		return res
@@ -427,7 +467,7 @@ func dockOpenClaw(ocDir, liveURL string, dry, uninstall bool) ApplyResult {
 	return res
 }
 
-func dockOpenAI(home, exePath, liveURL, tok string, dry, uninstall bool) ApplyResult {
+func dockOpenAI(home, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
 	envPath := filepath.Join(home, ".nektar", "openai.env")
 	mcpCfgPath := filepath.Join(home, ".nektar", "openai-mcp.json")
 	res := ApplyResult{
@@ -440,7 +480,7 @@ func dockOpenAI(home, exePath, liveURL, tok string, dry, uninstall bool) ApplyRe
 		return uninstallOpenAI(&res, []string{envPath, mcpCfgPath}, envPath, dry)
 	}
 
-	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, tok)
+	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, tok, enableMarket)
 	oldEnv, errEnv := os.ReadFile(envPath)
 	oldMCP, errMCP := os.ReadFile(mcpCfgPath)
 	envChanged := errEnv != nil || !bytes.Equal(oldEnv, envBytes)
@@ -479,21 +519,22 @@ func uninstallOpenAI(res *ApplyResult, paths []string, envPath string, dry bool)
 	return *res
 }
 
-func buildOpenAIDockFiles(exePath, liveURL, tok string) ([]byte, []byte) {
+func buildOpenAIDockFiles(exePath, liveURL, tok string, enableMarket bool) ([]byte, []byte) {
 	proxyURL := strings.TrimRight(liveURL, "/") + "/v1/proxy/openai/v1"
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
+	mcpArgs := mcpCommandArgs(enableMarket)
 	envBody := fmt.Sprintf("# Source in bash/zsh (`source ~/.nektar/openai.env`) or load via dotenv in Python/TS OpenAI SDKs\nOPENAI_BASE_URL=%q\nNEKTAR_MCP_URL=%q\n", proxyURL, mcpURL)
 	mcpDoc := map[string]any{
 		"mcpServers": map[string]any{
 			"nektar": map[string]any{
 				"command": exePath,
-				"args":    []string{"mcp"},
+				"args":    mcpArgs,
 			},
 		},
 		"openaiAgentsSDK": map[string]any{
 			"stdio": map[string]any{
 				"command": exePath,
-				"args":    []string{"mcp"},
+				"args":    mcpArgs,
 			},
 			"streamableHttp": map[string]any{
 				"url": mcpURL,
@@ -510,6 +551,67 @@ func buildOpenAIDockFiles(exePath, liveURL, tok string) ([]byte, []byte) {
 	mcpBytes, _ := json.MarshalIndent(mcpDoc, "", "  ")
 	mcpBytes = append(mcpBytes, '\n')
 	return []byte(envBody), mcpBytes
+}
+
+func dockOpenWebUISnippet(home, liveURL, tok string, dry, uninstall bool) ApplyResult {
+	dst := filepath.Join(home, ".nektar", "open-webui-mcp.json")
+	res := ApplyResult{Client: "open-webui", Label: "Open WebUI", Level: "L2", Files: []string{dst}}
+	if uninstall {
+		return uninstallOpenAI(&res, []string{dst}, dst, dry)
+	}
+	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
+	doc := map[string]any{
+		"type": "mcp-streamable-http",
+		"url":  mcpURL,
+		"instructions": "Open WebUI stores MCP servers in Admin Settings -> External Tools -> + -> MCP (Streamable HTTP). Paste the url (and Bearer token if configured).",
+	}
+	if tok != "" {
+		doc["headers"] = map[string]string{"Authorization": "Bearer " + tok}
+	}
+	out, _ := json.MarshalIndent(doc, "", "  ")
+	out = append(out, '\n')
+	old, err := os.ReadFile(dst)
+	changed := err != nil || !bytes.Equal(old, out)
+	res.Changed = changed
+	if err := writeChangedFile(dst, out, changed && !dry); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Notes = append(res.Notes, "snippet -> "+dst, "Admin Settings -> External Tools -> Add MCP (Streamable HTTP): "+mcpURL)
+	return res
+}
+
+func dockPostmanSnippet(home, exePath, liveURL, tok string, enableMarket, dry, uninstall bool) ApplyResult {
+	dst := filepath.Join(home, ".nektar", "postman-mcp.json")
+	res := ApplyResult{Client: "postman", Label: "Postman", Level: "L1", Files: []string{dst}}
+	if uninstall {
+		return uninstallOpenAI(&res, []string{dst}, dst, dry)
+	}
+	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
+	httpEntry := map[string]any{"type": "http", "url": mcpURL}
+	if tok != "" {
+		httpEntry["headers"] = map[string]string{"Authorization": "Bearer " + tok}
+	}
+	doc := map[string]any{
+		"mcpServers": map[string]any{
+			"nektar": map[string]any{
+				"command": exePath,
+				"args":    mcpCommandArgs(enableMarket),
+			},
+			"nektar-http": httpEntry,
+		},
+	}
+	out, _ := json.MarshalIndent(doc, "", "  ")
+	out = append(out, '\n')
+	old, err := os.ReadFile(dst)
+	changed := err != nil || !bytes.Equal(old, out)
+	res.Changed = changed
+	if err := writeChangedFile(dst, out, changed && !dry); err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	res.Notes = append(res.Notes, "import snippet -> "+dst, "In Postman: New -> MCP -> paste snippet from "+dst)
+	return res
 }
 
 func writeChangedFile(dst string, data []byte, shouldWrite bool) error {

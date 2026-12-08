@@ -31,7 +31,7 @@ func cmdDock(args []string) error {
 		}
 	}
 	fs := flag.NewFlagSet("dock", flag.ContinueOnError)
-	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|continue|opencode|gemini|goose|codex|hermes|openclaw|proxy")
+	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|roo-code|continue|opencode|gemini|goose|codex|hermes|openclaw|open-webui|postman|proxy")
 	dry := fs.Bool("dry", false, "Preview changes without writing files")
 	dryRun := fs.Bool("dry-run", false, "Alias for -dry")
 	uninstall := fs.Bool("uninstall", false, "Remove Nektar entries cleanly while leaving sibling configs untouched")
@@ -163,7 +163,7 @@ func printDockSummaryHeader(exePath, liveURL string, liveInfo *server.DaemonInfo
 		netTag = " · net: " + liveInfo.Network
 	}
 	fmt.Printf("Nektar v%s dock%s — binary: %s · daemon: %s%s\n", Version, modeTag, exePath, liveURL, netTag)
-	fmt.Println("Docking wires your AI apps into this Nektar node so they share one encrypted, verifiable memory & BSV market.")
+	fmt.Println("Docking wires your AI apps into this Nektar node so they share one encrypted, verifiable memory.")
 	fmt.Println()
 }
 
@@ -434,19 +434,87 @@ func verifyHookReceiptToken(tok, dataDir string, info *server.DaemonInfo, live b
 	return res, ""
 }
 
+// readLastAssistantTranscriptText reads the tail of a Claude Code JSONL transcript file
+// and returns the text of the final assistant message (if any).
+func readLastAssistantTranscriptText(transcriptPath string) string {
+	p := strings.TrimSpace(transcriptPath)
+	if p == "" {
+		return ""
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	const maxRead = 512 * 1024
+	if st, sErr := f.Stat(); sErr == nil && st.Size() > maxRead {
+		_, _ = f.Seek(st.Size()-maxRead, io.SeekStart)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxRead))
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	lines := strings.Split(string(raw), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		ln := strings.TrimSpace(lines[i])
+		if ln == "" {
+			continue
+		}
+		var entry struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Content any    `json:"content"`
+			Message *struct {
+				Role    string `json:"role"`
+				Content any    `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(ln), &entry) != nil {
+			continue
+		}
+		isAssistant := strings.EqualFold(entry.Type, "assistant") || strings.EqualFold(entry.Role, "assistant")
+		content := entry.Content
+		if entry.Message != nil {
+			if strings.EqualFold(entry.Message.Role, "assistant") {
+				isAssistant = true
+			}
+			if entry.Message.Content != nil {
+				content = entry.Message.Content
+			}
+		}
+		if !isAssistant || content == nil {
+			continue
+		}
+		if b, mErr := json.Marshal(content); mErr == nil {
+			return string(b)
+		}
+	}
+	return ""
+}
+
 func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) error {
 	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
 	var hookEnv struct {
-		StopHookActive bool `json:"stop_hook_active"`
+		StopHookActive       bool   `json:"stop_hook_active"`
+		LastAssistantMessage string `json:"last_assistant_message"`
+		TranscriptPath       string `json:"transcript_path"`
 	}
 	if json.Unmarshal(stdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
 		return nil
 	}
-	text := string(stdinBytes)
+	text := strings.TrimSpace(hookEnv.LastAssistantMessage)
+	if text == "" {
+		text = string(stdinBytes)
+	}
 	if len(extraArgs) > 0 {
 		text += " " + strings.Join(extraArgs, " ")
 	}
 	tokens := extractUniqueReceipts(text)
+	if len(tokens) == 0 && strings.TrimSpace(hookEnv.TranscriptPath) != "" {
+		if lastMsg := readLastAssistantTranscriptText(hookEnv.TranscriptPath); lastMsg != "" {
+			tokens = extractUniqueReceipts(lastMsg)
+		}
+	}
 	if len(tokens) == 0 {
 		return nil
 	}
@@ -467,12 +535,15 @@ func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) er
 			return printJSON(map[string]any{
 				"decision": "block",
 				"reason":   "Nektar receipt verification failed: " + strings.Join(failedReasons, "; ") + " — re-ground via groundedAnswer or state answer is ungrounded.",
-				"verified": results,
 			})
 		}
 		return fmt.Errorf("nektar receipt verification failed: %s", strings.Join(failedReasons, "; "))
 	}
-	return printJSON(map[string]any{"verified": results})
+	if codexMode {
+		return printJSON(map[string]any{"verified": results})
+	}
+	// Claude Code Stop hooks approve silently on exit 0 with empty stdout.
+	return nil
 }
 
 func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {

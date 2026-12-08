@@ -16,7 +16,7 @@
     "properties": {
       "url": {
         "type": "string",
-        "description": "Optional nektar HTTP base URL (blank = auto-discover loopback daemon.json / :18420 / :8080)"
+        "description": "Optional nektar HTTP base URL (blank = auto-discover loopback daemon.json / :18430 / :18420 / :8080)"
       },
       "token": {
         "type": "string",

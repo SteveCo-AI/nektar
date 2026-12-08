@@ -8,7 +8,7 @@ import { join } from 'node:path'
 
 const RECEIPT_RE = /nektarr1\.[A-Za-z0-9_-]{40,}/g
 const VERIFY_URL_RE = /verify:\s*(https?:\/\/\S+)/i
-const DEFAULT_PORTS = [18420, 8080]
+const DEFAULT_PORTS = [18430, 18420, 8080]
 
 const norm = (s) =>
   String(s ?? '')
@@ -32,10 +32,28 @@ function readDaemonInfo(dir) {
   return readDaemonFile(join(dir, 'daemon.json'))
 }
 
+function readActiveProfileNetwork(home) {
+  const p = join(home, '.nektar', 'active-profile.json')
+  if (!existsSync(p)) return undefined
+  try {
+    const j = JSON.parse(readFileSync(p, 'utf8'))
+    const net = typeof j?.network === 'string' ? j.network.trim().toLowerCase() : ''
+    if (net === 'main' || net === 'mainnet') return 'main'
+    if (net === 'test' || net === 'testnet') return 'test'
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
 function readDaemonPointers(home = homedir(), cwd = process.cwd()) {
+  const activeNet = readActiveProfileNetwork(home)
+  const preferred = activeNet ? readDaemonInfo(join(home, '.nektar', activeNet)) : undefined
   return [
     readDaemonInfo(join(cwd, '.nektar')),
+    preferred,
     readDaemonFile(join(home, '.nektar', 'active-daemon.json')),
+    readDaemonInfo(join(home, '.nektar', 'test')),
     readDaemonInfo(join(home, '.nektar', 'main')),
     readDaemonInfo(join(home, '.nektar'))
   ].filter(Boolean)

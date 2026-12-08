@@ -29,7 +29,7 @@ type PurchaseProvenance = {
   offerTitle: string
 }
 
-export type HubDepthEntry = {
+type HubDepthEntry = {
   url: string
   name: string
   connected: boolean

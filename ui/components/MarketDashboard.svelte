@@ -5,7 +5,6 @@
     CedarDecision,
     ClaimableMatch,
     HubCatalogEntry,
-    HubDepthEntry,
     MarketQuoteEntry,
     NetworkOffer,
     PolicySortPreference,
@@ -19,7 +18,6 @@
   import { operatorFetch, operatorJSON, postJSON } from '../lib/api'
   import { formatFreshnessLabel, formatRightsLabel } from '../lib/diff'
   import { agoMs, agoUnix, firstLine, fmtSats, prettyMemoryName, shortSha } from '../lib/format'
-  import MarketHubDepth from './MarketHubDepth.svelte'
 
   interface Props {
     s: State
@@ -94,8 +92,7 @@
   let pendingOverrideWantId = $state<string | null>(null)
   let pendingOverrideClaimId = $state<string | null>(null)
 
-  // Hub & Lower Workspace Dock state
-  let selectedHub = $state<string>('all')
+  // Lower Workspace Dock state
   let dockTab = $state<'shelf' | 'standing' | 'tools' | 'deals'>('shelf')
   let shelfFilter = $state<'all' | 'live' | 'local'>('all')
 
@@ -244,14 +241,13 @@
     }
   )
 
-  const hubDepth = $derived<HubDepthEntry[]>(book?.hubDepth ?? [])
   const rawBids = $derived<MarketQuoteEntry[]>(book?.bids ?? (book?.quotes ?? []).filter((q) => q.side === 'bid'))
   const rawOffers = $derived<MarketQuoteEntry[]>(book?.offers ?? (book?.quotes ?? []).filter((q) => q.side !== 'bid'))
   const myDeals = $derived<RealDealPoint[]>(book?.myDeals ?? [])
 
   const orderBookView = $derived(
     computeOrderBookView(rawBids, rawOffers, {
-      selectedHub,
+      selectedHub: 'all',
       policyFilterOn,
       searchQuery: bookSearch,
       limit: 12
@@ -308,16 +304,8 @@
   })
 
   const standingOrders = $derived(s.automation?.standingOrders ?? [])
-  const scopedBoxes = $derived(
-    boxes.filter((b) => selectedHub === 'all' || !b.hubUrl || b.hubUrl === selectedHub)
-  )
+  const scopedBoxes = $derived(boxes)
   const settledDeals = $derived(s.automation?.deals ?? [])
-
-  const activeHubName = $derived(
-    selectedHub === 'all'
-      ? ''
-      : hubDepth.find((h) => h.url === selectedHub)?.name || selectedHub.replace(/^https?:\/\//, '')
-  )
 
   function openPolicyDrawer() {
     if (!policyDrawerOpen) {
@@ -550,7 +538,6 @@
       const normalized = /^https?:\/\//i.test(url) ? url : `https://${url}`
       newHubUrl = ''
       addHubOpen = false
-      selectedHub = normalized
       onToast(`Connected hub ${normalized.replace(/^https?:\/\//, '')}`)
       await onRefresh()
     } finally {
@@ -1054,17 +1041,6 @@
             Real Deals ({myDeals.length})
           </button>
         </div>
-
-        {#if activeHubName}
-          <button
-            type="button"
-            class="hub-filter-btn mono xs"
-            onclick={() => (selectedHub = 'all')}
-            aria-label={`Clear hub filter ${activeHubName}`}
-          >
-            <span class="amber">Hub:</span> {activeHubName} <span class="mut">×</span>
-          </button>
-        {/if}
       </div>
 
       {#if bookTab === 'quotes'}
@@ -1756,9 +1732,8 @@
     </div>
   </section>
 
-  <!-- LOWER TWO-COLUMN DECK: Left = Workspace Dock (My Shelf · Standing Bids · Tools · Deals) | Right = Hub Supply & Demand -->
-  <section class="lower-deck" aria-label="Workspace dock and Hub supply">
-    <!-- Left Column: Unified Workspace Dock (Zero Duplicate Quotes) -->
+  <!-- LOWER WORKSPACE DOCK (My Shelf · Standing Bids · Tools · Deals) -->
+  <section class="lower-deck" aria-label="Market workspace dock">
     <div id="market-workspace-dock" class="board-pane" data-testid="market-workspace-dock">
       <div class="bp-head">
         <div class="dock-tabs" role="tablist" aria-label="Market workspace sections">
@@ -2079,17 +2054,6 @@
         </div>
       {/if}
     </div>
-
-    <!-- Right Column: Hub Supply & Demand (Moved Below the Full-Width Order Book) -->
-    <MarketHubDepth
-      {hubDepth}
-      {selectedHub}
-      onSelectHub={(url) => (selectedHub = url)}
-      onOpenAddHub={() => {
-        addHubOpen = true
-        postReqOpen = false
-      }}
-    />
   </section>
 </div>
 
@@ -2222,20 +2186,6 @@
     letter-spacing: 0.06em;
     color: var(--mut);
     white-space: nowrap;
-  }
-  .hub-filter-btn {
-    background: var(--bg-deep);
-    border: 1px solid var(--amber-line);
-    border-radius: 6px;
-    color: var(--ink);
-    padding: 0.22rem 0.52rem;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 0.3rem;
-  }
-  .hub-filter-btn:hover {
-    border-color: var(--amber);
   }
   .ob-search {
     width: 158px;
@@ -2610,10 +2560,10 @@
     fill: var(--amber);
   }
 
-  /* Lower Two-Column Deck: Workspace Dock (Left ~62%) | Hub Supply & Demand (Right ~38%) */
+  /* Lower Workspace Dock (full width) */
   .lower-deck {
     display: grid;
-    grid-template-columns: minmax(0, 1.55fr) minmax(300px, 1fr);
+    grid-template-columns: minmax(0, 1fr);
     gap: 0.95rem;
     align-items: start;
   }

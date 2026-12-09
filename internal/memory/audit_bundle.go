@@ -77,9 +77,10 @@ type AuditBundle struct {
 	GenesisIssuerPub string                           `json:"genesisIssuerPub,omitempty"`
 	RotationChain    []contracts.RotationCert           `json:"rotationChain,omitempty"`
 	RotationProofs   []*contracts.ProofBundle           `json:"rotationProofs,omitempty"`
-	RevocationProofs []AuditRevocationProof             `json:"revocationProofs,omitempty"`
-	ShardTransitions map[string][]core.TransitionRecord `json:"shardTransitions,omitempty"`
-	TruthNote        string                             `json:"truthNote"`
+	RevocationProofs  []AuditRevocationProof             `json:"revocationProofs,omitempty"`
+	ShardTransitions  map[string][]core.TransitionRecord `json:"shardTransitions,omitempty"`
+	NegationSnapshots map[string][]AuditNegationBatch    `json:"negationSnapshots,omitempty"`
+	TruthNote         string                             `json:"truthNote"`
 }
 
 // AuditVerifyOptions configures standalone offline VerifyAuditBundle (§16).
@@ -436,6 +437,9 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 	}
 	bundle.RevocationProofs = append(bundle.RevocationProofs, revProof)
 	s.populateAuditShardTransitions(&bundle)
+	if err := s.populateAuditNegationSnapshots(ctx, &bundle, principal, opts); err != nil {
+		return nil, err
+	}
 	bh, err := computeAuditBundleHash(bundle)
 	if err != nil {
 		return nil, err
@@ -1187,6 +1191,18 @@ func verifyAuditPolicyProofs(ctx context.Context, bundle *AuditBundle, opts Audi
 		if _, _, err := verifyAuditFragmentEvidence(ctx, *bundle.PolicyFragment, opts); err != nil {
 			return false, "policy fragment: " + err.Error()
 		}
+		if bundle.Receipt.PolicyCommitHash != "" {
+			var pObj struct {
+				Hash string `json:"hash"`
+			}
+			if json.Unmarshal(bundle.PolicyFragment.Data, &pObj) != nil {
+				return false, "policy fragment: invalid JSON payload"
+			}
+			joint := ComputeJointPolicyHash(pObj.Hash, bundle.PolicyDAGRoot)
+			if !strings.EqualFold(pObj.Hash, bundle.Receipt.PolicyCommitHash) && !strings.EqualFold(joint, bundle.Receipt.PolicyCommitHash) {
+				return false, "policy fragment hash mismatches receipt policyCommitHash"
+			}
+		}
 	}
 	wantDAGRoot := strings.TrimSpace(opts.TrustedPolicyDAGRoot)
 	if wantDAGRoot != "" && !strings.EqualFold(wantDAGRoot, bundle.PolicyDAGRoot) {
@@ -1302,7 +1318,11 @@ func verifyAuditCitationsRulesAndClaims(
 		out.RulesVerified++
 	}
 
-	if err := verifyAuditDerivationsOffline(&bundle.Receipt, factsByRef, ruleHashesByRef, committedRules, out); err != nil {
+	negSnapshotFacts, err := verifyAuditNegationSnapshotsOffline(ctx, bundle, opts)
+	if err != nil {
+		return fail(err.Error())
+	}
+	if err := verifyAuditDerivationsOffline(&bundle.Receipt, factsByRef, ruleHashesByRef, committedRules, negSnapshotFacts, out); err != nil {
 		return fail(err.Error())
 	}
 	if len(bundle.Receipt.GroundedClaims) > 0 {
@@ -1334,6 +1354,7 @@ func verifyAuditDerivationsOffline(
 	factsByRef map[reasoning.FragmentRef]verifiedFactInfo,
 	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
 	committedRules []reasoning.CommittedRule,
+	extraNegFacts []string,
 	out *AuditBundleVerification,
 ) error {
 	factVer := func(ref reasoning.FragmentRef, expectedHDP string, atom string) error {
@@ -1369,9 +1390,14 @@ func verifyAuditDerivationsOffline(
 		for line := range strings.SplitSeq(info.text, "\n") {
 			if a, okA := reasoning.ParseGroundFact(line); okA {
 				allFacts = append(allFacts, a.String())
+			} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
+				if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
+					allFacts = append(allFacts, atoms...)
+				}
 			}
 		}
 	}
+	allFacts = append(allFacts, extraNegFacts...)
 	for _, cr := range committedRules {
 		allRules = append(allRules, cr.RuleText)
 	}

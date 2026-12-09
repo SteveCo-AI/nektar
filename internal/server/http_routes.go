@@ -42,6 +42,7 @@ func (a *App) buildMux() http.Handler {
 
 	// 4. Memory, Grounding, Ontology, CLKA Lattice, Bsecret Vault, BRC-167 CHIRP & Receipts REST API.
 	a.registerMemoryRESTRoutes(mux)
+	a.registerSecurityTrustRoutes(mux)
 	a.registerSecretVaultRoutes(mux)
 	mux.HandleFunc("GET /verify", a.handleFragmentVerifyPortal)
 	mux.HandleFunc("HEAD /verify", a.handleFragmentVerifyPortal)

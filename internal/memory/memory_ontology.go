@@ -854,9 +854,6 @@ func (s *Service) ListKnowledgeEdgesAuthorized(_ context.Context, filter store.K
 	if isOperatorPrincipal(principal) {
 		return rows, nil
 	}
-	s.mu.RLock()
-	polText := s.policyText
-	s.mu.RUnlock()
 
 	type fragKey struct {
 		shard string
@@ -872,7 +869,7 @@ func (s *Service) ListKnowledgeEdgesAuthorized(_ context.Context, filter store.K
 			if fErr != nil || frag.Forgotten || frag.BorgGroup != "" {
 				ok = false
 			} else {
-				dec, aErr := policy.Authorize(polText, principal, "read", policy.Resource{
+				dec, aErr := s.AuthorizeAction(principal, "read", policy.Resource{
 					Type:  "Fragment",
 					ID:    fmt.Sprintf("%s#%d", frag.Shard, frag.Seq),
 					Level: int64(frag.Level),

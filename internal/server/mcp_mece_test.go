@@ -423,4 +423,39 @@ func TestPlaygroundAndProxyClaimGranularWiring(t *testing.T) {
 	if pav, _ := verBody["premiseAncestorsVerified"].(float64); pav < 1 {
 		t.Fatalf("expected premiseAncestorsVerified >= 1, got %v", verBody["premiseAncestorsVerified"])
 	}
+	if _, hasTR := verBody["trustReport"].(map[string]any); !hasTR {
+		t.Fatalf("expected trustReport on /v1/verify/bundle response, got %+v", verBody)
+	}
+
+	// Claim mutation endpoint (`POST /v1/memories/{repo}/fragment/{seq}/claim`), key rotation/revocation, and audit log.
+	claimMutReq := httptest.NewRequest(http.MethodPost, "/v1/memories/sla/fragment/1/claim", strings.NewReader(`{"claimIndex":0,"action":"supersede","replacementText":"Enterprise plan guarantees 99.99% uptime SLA."}`))
+	claimMutReq.Header.Set("Content-Type", "application/json")
+	claimMutRec := httptest.NewRecorder()
+	h.ServeHTTP(claimMutRec, claimMutReq)
+	if claimMutRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/memories/sla/fragment/1/claim status=%d body=%s", claimMutRec.Code, claimMutRec.Body.String())
+	}
+
+	rotReq := httptest.NewRequest(http.MethodPost, "/v1/security/keys/rotate", strings.NewReader(`{"reason":"test rotation"}`))
+	rotReq.Header.Set("Content-Type", "application/json")
+	rotRec := httptest.NewRecorder()
+	h.ServeHTTP(rotRec, rotReq)
+	if rotRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/security/keys/rotate status=%d body=%s", rotRec.Code, rotRec.Body.String())
+	}
+
+	audReq := httptest.NewRequest(http.MethodGet, "/v1/security/audit", nil)
+	audRec := httptest.NewRecorder()
+	h.ServeHTTP(audRec, audReq)
+	if audRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/security/audit status=%d body=%s", audRec.Code, audRec.Body.String())
+	}
+	var audBody map[string]any
+	if err := json.Unmarshal(audRec.Body.Bytes(), &audBody); err != nil {
+		t.Fatalf("decode /v1/security/audit: %v", err)
+	}
+	kl, _ := audBody["keyLifecycle"].(map[string]any)
+	if ep, _ := kl["activeEpoch"].(float64); ep < 2 {
+		t.Fatalf("expected activeEpoch >= 2 after rotate, got %v", kl)
+	}
 }

@@ -559,10 +559,15 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 
 	s.mu.RLock()
 	polText := s.policyText
-	polCommitHash := ""
+	cedarHash := ""
 	if s.policyCommit != nil {
-		polCommitHash = s.policyCommit.Hash
+		cedarHash = s.policyCommit.Hash
 	}
+	dagRoot := ""
+	if s.policyDAG != nil {
+		dagRoot = s.policyDAG.RootHex()
+	}
+	polCommitHash := ComputeJointPolicyHash(cedarHash, dagRoot)
 	var polRef *reasoning.FragmentRef
 	if s.policyRef != nil {
 		cp := *s.policyRef
@@ -937,7 +942,7 @@ func (s *Service) verifyReceiptPolicyCommitment(ctx context.Context, rcp *reason
 		var pObj struct {
 			Hash string `json:"hash"`
 		}
-		if json.Unmarshal(pf.Data, &pObj) != nil || !strings.EqualFold(pObj.Hash, rcp.PolicyCommitHash) {
+		if json.Unmarshal(pf.Data, &pObj) != nil || !s.matchesCommittedPolicyHash(pObj.Hash, rcp.PolicyCommitHash) {
 			out.Verdict = "red"
 			out.OK = false
 			out.Reason = "receipt policyCommitHash mismatches committed __policies__ fragment"

@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -19,17 +20,24 @@ import (
 type AxiomKind string
 
 const (
-	AxiomSubClassOf         AxiomKind = "subClassOf"         // Subject ⊑ Object
-	AxiomSubPropertyOf      AxiomKind = "subPropertyOf"      // Subject ⊑ Object (role hierarchy)
-	AxiomDomain             AxiomKind = "domain"             // dom(Subject) ⊑ Object
-	AxiomRange              AxiomKind = "range"              // ran(Subject) ⊑ Object
-	AxiomInverseOf          AxiomKind = "inverseOf"          // Subject ≡ Object^-
-	AxiomTransitiveProperty AxiomKind = "transitiveProperty" // Subject^+ ⊑ Subject
-	AxiomDisjointWith       AxiomKind = "disjointWith"       // Subject ⊓ Object ⊑ ⊥
-	AxiomDeonticObligation  AxiomKind = "obligation"         // Role Subject obligated to perform Object
-	AxiomDeonticProhibition AxiomKind = "prohibition"        // Role Subject prohibited from performing Object
-	AxiomDeonticPermission  AxiomKind = "permission"         // Role Subject permitted to perform Object
-	AxiomMangleRule         AxiomKind = "mangleRule"         // Custom stratified Mangle clause in RuleText
+	AxiomSubClassOf          AxiomKind = "subClassOf"          // Subject ⊑ Object
+	AxiomSubPropertyOf       AxiomKind = "subPropertyOf"       // Subject ⊑ Object (role hierarchy)
+	AxiomDomain              AxiomKind = "domain"              // dom(Subject) ⊑ Object
+	AxiomRange               AxiomKind = "range"               // ran(Subject) ⊑ Object
+	AxiomInverseOf           AxiomKind = "inverseOf"           // Subject ≡ Object^-
+	AxiomTransitiveProperty  AxiomKind = "transitiveProperty"  // Subject^+ ⊑ Subject
+	AxiomSymmetricProperty   AxiomKind = "symmetricProperty"   // owl:SymmetricProperty (prp-symp)
+	AxiomIrreflexiveProperty AxiomKind = "irreflexiveProperty" // owl:IrreflexiveProperty (prp-irp)
+	AxiomFunctionalProperty  AxiomKind = "functionalProperty"  // owl:FunctionalProperty (prp-fp)
+	AxiomPropertyChain       AxiomKind = "propertyChain"       // owl:propertyChainAxiom ("p1,p2" -> Object, prp-spo2)
+	AxiomSameAs              AxiomKind = "sameAs"              // owl:sameAs + congruence (eq-sym/trans/rep-*)
+	AxiomDifferentFrom       AxiomKind = "differentFrom"       // owl:differentFrom (eq-diff1)
+	AxiomDisjointWith        AxiomKind = "disjointWith"        // Subject ⊓ Object ⊑ ⊥ (cax-dw)
+	AxiomComplementOf        AxiomKind = "complementOf"        // owl:complementOf (cls-com)
+	AxiomDeonticObligation   AxiomKind = "obligation"          // Role Subject obligated to perform Object
+	AxiomDeonticProhibition  AxiomKind = "prohibition"         // Role Subject prohibited from performing Object
+	AxiomDeonticPermission   AxiomKind = "permission"          // Role Subject permitted to perform Object
+	AxiomMangleRule          AxiomKind = "mangleRule"          // Custom stratified Mangle clause in RuleText
 )
 
 // OntologyAxiom is an immutable, CBOR-hashed TBox rule committed into the __ontology__ shard (Paper §§7-8).
@@ -98,8 +106,34 @@ func compileAxiomRules(ax OntologyAxiom, sub, obj, id string) ([]string, error) 
 		}
 		qs := strconv.Quote(sub)
 		return []string{fmt.Sprintf("triple(X, %s, Z) :- triple(X, %s, Y), triple(Y, %s, Z).", qs, qs, qs)}, nil
-	case AxiomDisjointWith:
-		return compileBinaryAxiom(sub, obj, "ontology: disjointWith requires subject and object classes",
+	case AxiomSymmetricProperty:
+		if sub == "" {
+			return nil, errors.New("ontology: symmetricProperty requires subject property")
+		}
+		qs := strconv.Quote(sub)
+		return []string{fmt.Sprintf("triple(Y, %s, X) :- triple(X, %s, Y).", qs, qs)}, nil
+	case AxiomIrreflexiveProperty:
+		if sub == "" {
+			return nil, errors.New("ontology: irreflexiveProperty requires subject property")
+		}
+		qs := strconv.Quote(sub)
+		return []string{fmt.Sprintf("ontology_conflict(X, %s, %s) :- triple(X, %s, X).", qs, qs, qs)}, nil
+	case AxiomFunctionalProperty:
+		if sub == "" {
+			return nil, errors.New("ontology: functionalProperty requires subject property")
+		}
+		qs := strconv.Quote(sub)
+		return append([]string{
+			fmt.Sprintf("same_as(Y1, Y2) :- triple(X, %s, Y1), triple(X, %s, Y2).", qs, qs),
+		}, owlSameAsCongruenceRules()...), nil
+	case AxiomPropertyChain:
+		return compilePropertyChainAxiom(sub, obj)
+	case AxiomSameAs:
+		return compileSameAsAxiom(sub, obj)
+	case AxiomDifferentFrom:
+		return compileDifferentFromAxiom(sub, obj)
+	case AxiomDisjointWith, AxiomComplementOf:
+		return compileBinaryAxiom(sub, obj, "ontology: disjointWith/complementOf requires subject and object classes",
 			fmt.Sprintf("ontology_conflict(X, %s, %s) :- rdf_type(X, %s), rdf_type(X, %s).",
 				strconv.Quote(sub), strconv.Quote(obj), strconv.Quote(sub), strconv.Quote(obj)))
 	case AxiomDeonticProhibition:
@@ -134,6 +168,70 @@ func compileBinaryAxiom(sub, obj, errMsg string, rules ...string) ([]string, err
 	return rules, nil
 }
 
+func owlSameAsCongruenceRules() []string {
+	return []string{
+		`same_as(X, Y) :- triple(X, "owl:sameAs", Y).`,
+		`same_as(Y, X) :- same_as(X, Y).`,
+		`same_as(X, Z) :- same_as(X, Y), same_as(Y, Z).`,
+		`rdf_type(Y, C) :- same_as(X, Y), rdf_type(X, C).`,
+		`triple(Y, P, O) :- same_as(X, Y), triple(X, P, O).`,
+		`triple(S, P, Y) :- same_as(X, Y), triple(S, P, X).`,
+	}
+}
+
+func compileSameAsAxiom(sub, obj string) ([]string, error) {
+	if sub == "" || obj == "" {
+		return nil, errors.New("ontology: sameAs requires subject and object individuals")
+	}
+	out := []string{fmt.Sprintf("same_as(%s, %s).", strconv.Quote(sub), strconv.Quote(obj))}
+	return append(out, owlSameAsCongruenceRules()...), nil
+}
+
+func compileDifferentFromAxiom(sub, obj string) ([]string, error) {
+	if sub == "" || obj == "" {
+		return nil, errors.New("ontology: differentFrom requires subject and object individuals")
+	}
+	out := []string{
+		fmt.Sprintf("different_from(%s, %s).", strconv.Quote(sub), strconv.Quote(obj)),
+		`ontology_conflict(X, "differentFrom", Y) :- different_from(X, Y), same_as(X, Y).`,
+	}
+	if sub == obj {
+		out = append(out, fmt.Sprintf("same_as(%s, %s).", strconv.Quote(sub), strconv.Quote(obj)))
+	}
+	return out, nil
+}
+
+func compilePropertyChainAxiom(sub, obj string) ([]string, error) {
+	if sub == "" || obj == "" {
+		return nil, errors.New("ontology: propertyChain requires comma-separated chain in subject and super-property in object")
+	}
+	rawParts := strings.Split(sub, ",")
+	chain := make([]string, 0, len(rawParts))
+	for _, p := range rawParts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			chain = append(chain, trimmed)
+		}
+	}
+	if len(chain) < 2 || len(chain) > 8 {
+		return nil, errors.New("ontology: propertyChain requires 2..8 comma-separated properties")
+	}
+	prems := make([]string, len(chain))
+	for i, prop := range chain {
+		prems[i] = fmt.Sprintf("triple(X%d, %s, X%d)", i, strconv.Quote(prop), i+1)
+	}
+	rule := fmt.Sprintf("triple(X0, %s, X%d) :- %s.", strconv.Quote(obj), len(chain), strings.Join(prems, ", "))
+	return []string{rule}, nil
+}
+
+func writeBuiltinOntologyDecls(b *strings.Builder) {
+	b.WriteString("Decl triple(S, P, O).\n")
+	b.WriteString("Decl rdf_type(S, C).\n")
+	b.WriteString("Decl triple_modality(H, K, Q).\n")
+	b.WriteString("Decl modal_triple(K, Q, S, P, O).\n")
+	b.WriteString("Decl same_as(X, Y).\n")
+	b.WriteString("Decl different_from(X, Y).\n")
+}
+
 // CompileAxiom compiles one DL-Lite / OWL 2 RL / deontic OntologyAxiom into deterministic,
 // validated stratified Mangle Datalog clauses (zero external JVM/reasoner dependency).
 func CompileAxiom(ax OntologyAxiom) ([]string, error) {
@@ -153,14 +251,9 @@ func CompileAxiom(ax OntologyAxiom) ([]string, error) {
 		return nil, err
 	}
 
-	// Validate every compiled clause parses cleanly and passes Mangle stratification/safety analysis.
-	// Prepend EDB declarations for built-in ontology predicates (triple, rdf_type, triple_modality)
-	// so standalone TBox axioms referencing EDB facts validate before ABox facts arrive.
 	var src strings.Builder
 	if ax.Kind != AxiomMangleRule {
-		src.WriteString("Decl triple(S, P, O).\n")
-		src.WriteString("Decl rdf_type(S, C).\n")
-		src.WriteString("Decl triple_modality(H, K, Q).\n")
+		writeBuiltinOntologyDecls(&src)
 	}
 	for _, r := range rules {
 		src.WriteString(r)
@@ -174,40 +267,45 @@ func CompileAxiom(ax OntologyAxiom) ([]string, error) {
 		if _, err := analysis.AnalyzeOneUnit(unit, nil); err != nil {
 			return nil, fmt.Errorf("ontology: analyze compiled axiom %q: %w", id, err)
 		}
-	} else {
-		// For custom Mangle rules, reject bare facts without premises, range-unsafe heads, or unstratified rules.
-		if len(unit.Clauses) == 0 {
-			return nil, fmt.Errorf("ontology: mangleRule %q produced no clauses", id)
-		}
-		for _, cl := range unit.Clauses {
-			if len(cl.Premises) == 0 {
-				return nil, fmt.Errorf("ontology: mangleRule %q must have premises (bare EDB facts forbidden)", id)
-			}
-			switch strings.ToLower(strings.TrimSpace(cl.Head.Predicate.Symbol)) {
-			case "consensus_time", "consensus_height", "permitted", "prohibited", "obligated", "trust_score":
-				return nil, fmt.Errorf("ontology: mangleRule %q cannot derive reserved system predicate %q", id, cl.Head.Predicate.Symbol)
-			}
-		}
-		ensurePremisePredDecls(&unit)
-		info, err := analysis.AnalyzeOneUnit(unit, nil)
-		if err != nil {
-			return nil, fmt.Errorf("ontology: analyze mangleRule %q: %w", id, err)
-		}
-		edbPreds := make(map[ast.PredicateSym]struct{}, len(info.Decls))
-		for k := range info.Decls {
-			if _, isIDB := info.IdbPredicates[k]; !isIDB {
-				edbPreds[k] = struct{}{}
-			}
-		}
-		if _, _, sErr := analysis.Stratify(analysis.Program{
-			EdbPredicates: edbPreds,
-			IdbPredicates: info.IdbPredicates,
-			Rules:         info.Rules,
-		}); sErr != nil {
-			return nil, fmt.Errorf("ontology: unstratified mangleRule %q: %w", id, sErr)
-		}
+		return rules, nil
+	}
+	if err := validateCustomMangleRule(id, &unit); err != nil {
+		return nil, err
 	}
 	return rules, nil
+}
+
+func validateCustomMangleRule(id string, unit *parse.SourceUnit) error {
+	if len(unit.Clauses) == 0 {
+		return fmt.Errorf("ontology: mangleRule %q produced no clauses", id)
+	}
+	for _, cl := range unit.Clauses {
+		if len(cl.Premises) == 0 {
+			return fmt.Errorf("ontology: mangleRule %q must have premises (bare EDB facts forbidden)", id)
+		}
+		if IsReservedSystemPredicate(cl.Head.Predicate.Symbol) {
+			return fmt.Errorf("ontology: mangleRule %q cannot derive reserved system predicate %q", id, cl.Head.Predicate.Symbol)
+		}
+	}
+	ensurePremisePredDecls(unit)
+	info, err := analysis.AnalyzeOneUnit(*unit, nil)
+	if err != nil {
+		return fmt.Errorf("ontology: analyze mangleRule %q: %w", id, err)
+	}
+	edbPreds := make(map[ast.PredicateSym]struct{}, len(info.Decls))
+	for k := range info.Decls {
+		if _, isIDB := info.IdbPredicates[k]; !isIDB {
+			edbPreds[k] = struct{}{}
+		}
+	}
+	if _, _, sErr := analysis.Stratify(analysis.Program{
+		EdbPredicates: edbPreds,
+		IdbPredicates: info.IdbPredicates,
+		Rules:         info.Rules,
+	}); sErr != nil {
+		return fmt.Errorf("ontology: unstratified mangleRule %q: %w", id, sErr)
+	}
+	return nil
 }
 
 func ensurePremisePredDecls(unit *parse.SourceUnit) {
@@ -281,15 +379,13 @@ type ConsistencyReport struct {
 }
 
 // CheckOntologyConsistency evaluates facts + rules and detects any ontology_conflict(...)
-// or deontic_violation(...) derivations.
+// or deontic_violation(...) derivations, plus unsatisfiable TBox classes (C ⊑ ⊥) via synthetic witnesses (§§7-8).
 func CheckOntologyConsistency(facts []string, rules []string) (*ConsistencyReport, error) {
 	if len(rules) > MaxMangleRules {
 		return nil, fmt.Errorf("mangle: rule count %d exceeds max %d", len(rules), MaxMangleRules)
 	}
 	var b strings.Builder
-	b.WriteString("Decl triple(S, P, O).\n")
-	b.WriteString("Decl rdf_type(S, C).\n")
-	b.WriteString("Decl triple_modality(H, K, Q).\n")
+	writeBuiltinOntologyDecls(&b)
 	factCount := 0
 	for _, f := range facts {
 		atom, ok := ParseGroundFact(f)
@@ -303,6 +399,7 @@ func CheckOntologyConsistency(facts []string, rules []string) (*ConsistencyRepor
 		b.WriteString(atom.String())
 		b.WriteString(".\n")
 	}
+	var normRules []string
 	for _, r := range rules {
 		r = strings.TrimSpace(r)
 		if r == "" {
@@ -311,11 +408,9 @@ func CheckOntologyConsistency(facts []string, rules []string) (*ConsistencyRepor
 		if !strings.HasSuffix(r, ".") {
 			r += "."
 		}
+		normRules = append(normRules, r)
 		b.WriteString(r)
 		b.WriteByte('\n')
-	}
-	if b.Len() == 0 {
-		return &ConsistencyReport{Consistent: true}, nil
 	}
 	derived, err := EvalDatalog(b.String())
 	if err != nil {
@@ -331,5 +426,117 @@ func CheckOntologyConsistency(facts []string, rules []string) (*ConsistencyRepor
 			rep.Consistent = false
 		}
 	}
+	if len(normRules) > 0 {
+		tboxConflicts, tErr := checkTBoxClassSatisfiability(normRules)
+		if tErr != nil {
+			return nil, tErr
+		}
+		if len(tboxConflicts) > 0 {
+			rep.Conflicts = append(rep.Conflicts, tboxConflicts...)
+			rep.Consistent = false
+		}
+	}
+	sort.Strings(rep.Conflicts)
+	sort.Strings(rep.DeonticViolations)
 	return rep, nil
+}
+
+func extractTBoxClassLiterals(normRules []string) []string {
+	var src strings.Builder
+	writeBuiltinOntologyDecls(&src)
+	for _, r := range normRules {
+		src.WriteString(r)
+		src.WriteByte('\n')
+	}
+	u, err := parse.Unit(strings.NewReader(src.String()))
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	recordAtom := func(a ast.Atom) {
+		if a.Predicate.Symbol != "rdf_type" || len(a.Args) != 2 {
+			return
+		}
+		if c, ok := a.Args[1].(ast.Constant); ok && c.Type == ast.StringType && c.Symbol != "" {
+			seen[c.Symbol] = true
+		}
+	}
+	for _, cl := range u.Clauses {
+		recordAtom(cl.Head)
+		for _, pr := range cl.Premises {
+			if at, ok := pr.(ast.Atom); ok {
+				recordAtom(at)
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for c := range seen {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	if len(out) > 64 {
+		out = out[:64]
+	}
+	return out
+}
+
+func checkTBoxClassSatisfiability(normRules []string) ([]string, error) {
+	classes := extractTBoxClassLiterals(normRules)
+	if len(classes) == 0 {
+		return nil, nil
+	}
+	var batch strings.Builder
+	writeBuiltinOntologyDecls(&batch)
+	witnessToClass := make(map[string]string, len(classes))
+	for i, cls := range classes {
+		w := fmt.Sprintf("__tbox_w_%d__", i)
+		witnessToClass[w] = cls
+		fmt.Fprintf(&batch, "rdf_type(%s, %s).\n", strconv.Quote(w), strconv.Quote(cls))
+	}
+	for _, r := range normRules {
+		batch.WriteString(r)
+		batch.WriteByte('\n')
+	}
+	derived, err := EvalDatalog(batch.String())
+	if err != nil {
+		return nil, err
+	}
+	suspectClasses := make(map[string]bool)
+	for atomStr := range derived {
+		if !strings.HasPrefix(atomStr, "ontology_conflict(") {
+			continue
+		}
+		for w, cls := range witnessToClass {
+			if strings.Contains(atomStr, strconv.Quote(w)) {
+				suspectClasses[cls] = true
+			}
+		}
+	}
+	if len(suspectClasses) == 0 {
+		return nil, nil
+	}
+	// Stage 2: isolate each suspect class with a single witness so multi-individual rules never false-positive.
+	var confirmed []string
+	for _, cls := range classes {
+		if !suspectClasses[cls] {
+			continue
+		}
+		var single strings.Builder
+		writeBuiltinOntologyDecls(&single)
+		fmt.Fprintf(&single, "rdf_type(\"__tbox_solo__\", %s).\n", strconv.Quote(cls))
+		for _, r := range normRules {
+			single.WriteString(r)
+			single.WriteByte('\n')
+		}
+		soloDerived, sErr := EvalDatalog(single.String())
+		if sErr != nil {
+			return nil, sErr
+		}
+		for atomStr := range soloDerived {
+			if strings.HasPrefix(atomStr, "ontology_conflict(\"__tbox_solo__\"") {
+				confirmed = append(confirmed, fmt.Sprintf("unsatisfiable_class(%s): %s", strconv.Quote(cls), atomStr))
+			}
+		}
+	}
+	return confirmed, nil
 }

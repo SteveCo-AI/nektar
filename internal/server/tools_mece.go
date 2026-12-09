@@ -93,8 +93,10 @@ type MCPGroundedAnswerInput struct {
 	RequireSettledSPV    bool       `json:"requireSettledSPV,omitempty" jsonschema:"Require mined SPV proofs"`
 	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"[Experimental] Gear 1 PLONK ZK attestation (--enable-zk)"`
 	IncludeBundle        bool       `json:"includeBundle,omitempty" jsonschema:"Include .receipt.json AuditBundle"`
-	PersistDerived       bool       `json:"persistDerived,omitempty" jsonschema:"Persist verified answer as derived AORG vertex"`
-	DerivedMemory        string     `json:"derivedMemory,omitempty" jsonschema:"Target Memory for persistDerived"`
+	PersistDerived       bool       `json:"persistDerived,omitempty" jsonschema:"Persist answer as derived vertex"`
+	DerivedMemory        string     `json:"derivedMemory,omitempty" jsonschema:"Target Memory for derived vertex"`
+	CallerClearance      *int       `json:"callerClearance,omitempty" jsonschema:"Max clearance level"`
+	AllowUnanchored      *bool      `json:"allowUnanchored,omitempty" jsonschema:"Allow unsealed drafts"`
 }
 
 type MCPVerifyInput struct {
@@ -313,7 +315,10 @@ func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (a
 
 func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAnswerInput) (any, error) {
 	if len(in.Claims) == 0 && strings.TrimSpace(in.Question) != "" {
-		playRes, err := tb.RunPlaygroundLocal(ctx, in.Question, in.Scope, in.Memory)
+		playRes, err := tb.RunPlaygroundLocalWithGates(ctx, in.Question, in.Scope, in.Memory, playgroundGateOpts{
+			callerClearance: in.CallerClearance,
+			allowUnanchored: in.AllowUnanchored,
+		})
 		if err != nil || playRes == nil {
 			return playRes, err
 		}

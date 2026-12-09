@@ -608,13 +608,12 @@ func formatZKAttestationNotice(in zkNoticeInput) (string, string) {
 	}
 }
 
-// writeVerifyReceiptJSON enriches ReceiptVerification with evaluated ZK attestation policy metadata when present.
+// writeVerifyReceiptJSON enriches ReceiptVerification with evaluated trust report and ZK attestation policy metadata.
 func (a *App) writeVerifyReceiptJSON(w http.ResponseWriter, ver *memory.ReceiptVerification) {
-	if ver == nil || ver.Receipt == nil || ver.Receipt.ZKAttestation == nil {
+	if ver == nil {
 		writeJSON(w, http.StatusOK, ver)
 		return
 	}
-	zkAtt := a.evaluateReceiptZKAttestation(ver.Receipt.ZKAttestation)
 	raw, err := json.Marshal(ver)
 	if err != nil {
 		writeJSON(w, http.StatusOK, ver)
@@ -625,11 +624,17 @@ func (a *App) writeVerifyReceiptJSON(w http.ResponseWriter, ver *memory.ReceiptV
 		writeJSON(w, http.StatusOK, ver)
 		return
 	}
-	payload["zkAttestation"] = zkAtt
-	if zkAtt != nil && !zkAtt.PolicyAllowed {
-		payload["ok"] = false
-		payload["verdict"] = "red"
-		payload["reason"] = zkAtt.PolicyNote
+	if tr := a.buildReceiptTrustReport(ver); tr != nil {
+		payload["trustReport"] = tr
+	}
+	if ver.Receipt != nil && ver.Receipt.ZKAttestation != nil {
+		zkAtt := a.evaluateReceiptZKAttestation(ver.Receipt.ZKAttestation)
+		payload["zkAttestation"] = zkAtt
+		if zkAtt != nil && !zkAtt.PolicyAllowed {
+			payload["ok"] = false
+			payload["verdict"] = "red"
+			payload["reason"] = zkAtt.PolicyNote
+		}
 	}
 	writeJSON(w, http.StatusOK, payload)
 }

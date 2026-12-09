@@ -141,6 +141,8 @@ type App struct {
 	brcProbeMu sync.Mutex
 	brcProbeAt time.Time
 
+	secMu sync.Mutex
+
 	verifyRateMu        sync.Mutex
 	verifyRateIPs       map[string][]int64
 	verifyRateLastPrune int64

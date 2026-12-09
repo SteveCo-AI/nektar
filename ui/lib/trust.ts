@@ -54,10 +54,6 @@ export function clearanceTierForLevel(level?: number): ClearanceTier {
   return CLEARANCE_TIERS[0]
 }
 
-export function clearanceTierById(id?: string): ClearanceTier {
-  return CLEARANCE_TIERS.find((t) => t.id === id) ?? CLEARANCE_TIERS[0]
-}
-
 export interface AtomicClaimSlice {
   index: number
   text: string
@@ -155,7 +151,7 @@ export function projectActiveClaimsText(claims: FragmentClaim[] | undefined, fal
   return active.join(' ')
 }
 
-export type TrustCheckStatus = 'pass' | 'warn' | 'fail'
+type TrustCheckStatus = 'pass' | 'warn' | 'fail'
 
 export interface TrustCheckItem {
   id: 'log' | 'author' | 'claims' | 'clearance'

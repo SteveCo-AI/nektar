@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -48,6 +49,8 @@ type PlaygroundRecalledFragment struct {
 	Settled  bool                `json:"settled"`
 	Branch   string              `json:"branch,omitempty"`
 	Rev      int                 `json:"rev,omitempty"`
+	Level    int                 `json:"level,omitempty"`
+	AORGKind core.AORGKind       `json:"aorgKind,omitempty"`
 }
 
 // PlaygroundCitedSource extends memory.CitedSource with market purchase provenance for SEP-1865 popovers.
@@ -90,8 +93,23 @@ type PlaygroundResult struct {
 	CitationsMined    int                          `json:"citationsMined,omitempty"`
 	TruthNote         string                       `json:"truthNote"`
 	DerivedVertex     *memory.RememberResult       `json:"derivedVertex,omitempty"`
+	CallerClearance   *int                         `json:"callerClearance,omitempty"`
+	AllowUnanchored   *bool                        `json:"allowUnanchored,omitempty"`
+	HiddenByClearance int                          `json:"hiddenByClearance,omitempty"`
+	BlockedUnanchored int                          `json:"blockedUnanchored,omitempty"`
 	RecalledFragments []PlaygroundRecalledFragment `json:"recalledFragments"`
 	ToolTrace         []PlaygroundToolTrace        `json:"toolTrace"`
+}
+
+type playgroundGateOpts struct {
+	callerClearance *int
+	allowUnanchored *bool
+}
+
+type playgroundGateResult struct {
+	hiddenByClearance int
+	blockedUnanchored int
+	traceSteps        []PlaygroundToolTrace
 }
 
 func defaultPlaygroundMCPApp() PlaygroundMCPAppMeta {
@@ -373,6 +391,48 @@ func (tb *Toolbox) enrichPlaygroundSources(sources []memory.CitedSource, boughtM
 	return out
 }
 
+func applyPlaygroundGates(items []memory.RecalledFragment, gates playgroundGateOpts) ([]memory.RecalledFragment, playgroundGateResult) {
+	if gates.callerClearance == nil && gates.allowUnanchored == nil {
+		return items, playgroundGateResult{}
+	}
+	maxClearance := 100
+	if gates.callerClearance != nil {
+		maxClearance = *gates.callerClearance
+	}
+	allowDrafts := true
+	if gates.allowUnanchored != nil {
+		allowDrafts = *gates.allowUnanchored
+	}
+	kept := make([]memory.RecalledFragment, 0, len(items))
+	var gr playgroundGateResult
+	for _, item := range items {
+		if gates.callerClearance != nil && item.Level > maxClearance {
+			gr.hiddenByClearance++
+			continue
+		}
+		if !allowDrafts && item.AnchorState != "mined" {
+			gr.blockedUnanchored++
+			continue
+		}
+		kept = append(kept, item)
+	}
+	if gr.hiddenByClearance > 0 {
+		gr.traceSteps = append(gr.traceSteps, PlaygroundToolTrace{
+			Tool:   "clearance-gate",
+			Ms:     1,
+			Detail: fmt.Sprintf("%d fragment(s) hidden above L%d clearance", gr.hiddenByClearance, maxClearance),
+		})
+	}
+	if gr.blockedUnanchored > 0 {
+		gr.traceSteps = append(gr.traceSteps, PlaygroundToolTrace{
+			Tool:   "spv-gate",
+			Ms:     1,
+			Detail: fmt.Sprintf("%d unsealed draft(s) blocked before decrypt", gr.blockedUnanchored),
+		})
+	}
+	return kept, gr
+}
+
 func buildPlaygroundRecalledList(db *store.DB, top []memory.RecalledFragment, boughtMap map[string]*PurchaseProvenance) []PlaygroundRecalledFragment {
 	out := make([]PlaygroundRecalledFragment, 0, len(top))
 	for _, h := range top {
@@ -390,6 +450,8 @@ func buildPlaygroundRecalledList(db *store.DB, top []memory.RecalledFragment, bo
 			Settled:  h.AnchorState == "mined",
 			Branch:   branch,
 			Rev:      1,
+			Level:    h.Level,
+			AORGKind: h.AORGKind,
 		})
 	}
 	return out
@@ -397,16 +459,26 @@ func buildPlaygroundRecalledList(db *store.DB, top []memory.RecalledFragment, bo
 
 // RunPlaygroundLocal executes Recall -> GroundedAnswer -> VerifyReceipt using real local Nektar storage.
 func (tb *Toolbox) RunPlaygroundLocal(ctx context.Context, question, scope, notebook string) (*PlaygroundResult, error) {
+	return tb.RunPlaygroundLocalWithGates(ctx, question, scope, notebook, playgroundGateOpts{})
+}
+
+// RunPlaygroundLocalWithGates runs local Playground recall + grounding with optional clearance and SPV gates.
+func (tb *Toolbox) RunPlaygroundLocalWithGates(ctx context.Context, question, scope, notebook string, gates playgroundGateOpts) (*PlaygroundResult, error) {
 	q := strings.TrimSpace(question)
 	if q == "" {
 		return nil, errors.New("question is required")
 	}
 	cleanScope := normalizePlaygroundScope(scope)
-	hits, boughtMap, recallMs, err := tb.recallForPlayground(ctx, q, cleanScope, notebook)
+	rawHits, boughtMap, recallMs, err := tb.recallForPlayground(ctx, q, cleanScope, notebook)
 	if err != nil {
 		return nil, err
 	}
+	hits, gateRes := applyPlaygroundGates(rawHits, gates)
 	if len(hits) == 0 {
+		trace := []PlaygroundToolTrace{
+			{Tool: "recall", Ms: recallMs, Detail: fmt.Sprintf("0 fragments passed gates (scope: %s)", cleanScope)},
+		}
+		trace = append(trace, gateRes.traceSteps...)
 		return &PlaygroundResult{
 			OK:                true,
 			Mode:              "local",
@@ -416,19 +488,21 @@ func (tb *Toolbox) RunPlaygroundLocal(ctx context.Context, question, scope, note
 			Scope:             cleanScope,
 			Grounded:          false,
 			Verdict:           "ungrounded",
-			Answer:            fmt.Sprintf("No saved memory matched %q in the selected scope. Save a memory or acquire one from the Market to ground this question.", q),
+			Answer:            fmt.Sprintf("No readable memory matched %q under current clearance and SPV settings. Under Nektar's grounding rules, no unverified answer or receipt was generated.", q),
 			TruthNote:         reasoning.TruthNote,
+			CallerClearance:   gates.callerClearance,
+			AllowUnanchored:   gates.allowUnanchored,
+			HiddenByClearance: gateRes.hiddenByClearance,
+			BlockedUnanchored: gateRes.blockedUnanchored,
 			RecalledFragments: []PlaygroundRecalledFragment{},
-			ToolTrace: []PlaygroundToolTrace{
-				{Tool: "recall", Ms: recallMs, Detail: fmt.Sprintf("0 fragments matched (scope: %s)", cleanScope)},
-			},
+			ToolTrace:         trace,
 		}, nil
 	}
 	top := hits
 	if len(top) > 3 {
 		top = top[:3]
 	}
-	return tb.groundAndVerifyPlayground(ctx, playgroundGroundOpts{
+	res, err := tb.groundAndVerifyPlayground(ctx, playgroundGroundOpts{
 		question:   q,
 		scope:      cleanScope,
 		mode:       "local",
@@ -437,7 +511,15 @@ func (tb *Toolbox) RunPlaygroundLocal(ctx context.Context, question, scope, note
 		top:        top,
 		boughtMap:  boughtMap,
 		recallMs:   recallMs,
+		extraTrace: gateRes.traceSteps,
 	})
+	if res != nil {
+		res.CallerClearance = gates.callerClearance
+		res.AllowUnanchored = gates.allowUnanchored
+		res.HiddenByClearance = gateRes.hiddenByClearance
+		res.BlockedUnanchored = gateRes.blockedUnanchored
+	}
+	return res, err
 }
 
 type playgroundGroundOpts struct {
@@ -556,11 +638,13 @@ func (tb *Toolbox) groundAndVerifyPlayground(ctx context.Context, opts playgroun
 
 func (a *App) handlePlaygroundAsk(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Question    string `json:"question"`
-		Mode        string `json:"mode"`
-		Scope       string `json:"scope"`
-		Notebook    string `json:"notebook"`
-		ClientLabel string `json:"clientLabel"`
+		Question        string `json:"question"`
+		Mode            string `json:"mode"`
+		Scope           string `json:"scope"`
+		Notebook        string `json:"notebook"`
+		ClientLabel     string `json:"clientLabel"`
+		CallerClearance *int   `json:"callerClearance,omitempty"`
+		AllowUnanchored *bool  `json:"allowUnanchored,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -580,13 +664,18 @@ func (a *App) handlePlaygroundAsk(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(in.ClientLabel) != "" {
 		ctx = WithCallerLabel(ctx, in.ClientLabel)
 	}
+	gates := playgroundGateOpts{
+		callerClearance: in.CallerClearance,
+		allowUnanchored: in.AllowUnanchored,
+	}
 
 	if mode == "local" {
-		res, err := a.toolbox.RunPlaygroundLocal(ctx, q, cleanScope, in.Notebook)
+		res, err := a.toolbox.RunPlaygroundLocalWithGates(ctx, q, cleanScope, in.Notebook, gates)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		a.auditPlaygroundResult(in.ClientLabel, in.Notebook, gates, res)
 		if res.Grounded && res.ReceiptToken != "" {
 			a.recordTTFV()
 			a.BroadcastDashboardEvent("grounded")
@@ -595,10 +684,64 @@ func (a *App) handlePlaygroundAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	a.handlePlaygroundLiveLLM(ctx, w, q, cleanScope, in.Notebook, in.ClientLabel)
+	a.handlePlaygroundLiveLLM(ctx, w, playgroundLiveLLMReq{
+		question:    q,
+		scope:       cleanScope,
+		notebook:    in.Notebook,
+		clientLabel: in.ClientLabel,
+		gates:       gates,
+	})
 }
 
-func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter, q, scope, notebook, clientLabel string) {
+type playgroundLiveLLMReq struct {
+	question    string
+	scope       string
+	notebook    string
+	clientLabel string
+	gates       playgroundGateOpts
+}
+
+func (a *App) auditPlaygroundResult(clientLabel, notebook string, gates playgroundGateOpts, res *PlaygroundResult) {
+	if res == nil {
+		return
+	}
+	actor := firstNonEmpty(strings.TrimSpace(clientLabel), "Playground")
+	callerClr := 100
+	if gates.callerClearance != nil {
+		callerClr = *gates.callerClearance
+	}
+	shard := firstNonEmpty(strings.TrimSpace(notebook), "all")
+	var seq int64
+	reqClr := 0
+	if len(res.RecalledFragments) > 0 {
+		shard = res.RecalledFragments[0].Shard
+		seq = res.RecalledFragments[0].Seq
+		reqClr = res.RecalledFragments[0].Level
+	}
+	outcome := "allowed"
+	detail := fmt.Sprintf("%d fragment(s) recalled", len(res.RecalledFragments))
+	if res.HiddenByClearance > 0 && len(res.RecalledFragments) == 0 {
+		outcome = "blocked_clearance"
+		detail = fmt.Sprintf("%d fragment(s) hidden above L%d", res.HiddenByClearance, callerClr)
+	} else if res.BlockedUnanchored > 0 && len(res.RecalledFragments) == 0 {
+		outcome = "blocked_spv"
+		detail = fmt.Sprintf("%d unsealed draft(s) blocked", res.BlockedUnanchored)
+	}
+	a.recordAccessAudit(AccessAuditEntry{
+		Actor:             actor,
+		Action:            "groundedAnswer",
+		Shard:             shard,
+		Seq:               seq,
+		CallerClearance:   callerClr,
+		RequiredClearance: reqClr,
+		Outcome:           outcome,
+		SPVVerified:       res.Grounded && res.BlockedUnanchored == 0,
+		Detail:            detail,
+	})
+}
+
+func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter, req playgroundLiveLLMReq) {
+	q, scope, notebook, clientLabel, gates := req.question, req.scope, req.notebook, req.clientLabel, req.gates
 	geminiKey := strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
 	openaiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 	if geminiKey == "" && openaiKey == "" {
@@ -607,13 +750,16 @@ func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter
 		})
 		return
 	}
-	hits, boughtMap, recallMs, err := a.toolbox.recallForPlayground(ctx, q, scope, notebook)
+	rawHits, boughtMap, recallMs, err := a.toolbox.recallForPlayground(ctx, q, scope, notebook)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	hits, gateRes := applyPlaygroundGates(rawHits, gates)
 	if len(hits) == 0 {
-		writeJSON(w, http.StatusOK, &PlaygroundResult{
+		trace := []PlaygroundToolTrace{{Tool: "recall", Ms: recallMs, Detail: fmt.Sprintf("0 fragments matched (scope: %s)", scope)}}
+		trace = append(trace, gateRes.traceSteps...)
+		res := &PlaygroundResult{
 			OK:                true,
 			Mode:              "live-llm",
 			ModelLabel:        liveLLMModelLabel(geminiKey),
@@ -622,11 +768,17 @@ func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter
 			Scope:             scope,
 			Grounded:          false,
 			Verdict:           "ungrounded",
-			Answer:            fmt.Sprintf("No saved memory matched %q in the selected scope. Under Nektar's grounding rules, no unverified answer or receipt was generated.", q),
+			Answer:            fmt.Sprintf("No readable memory matched %q under current clearance and SPV settings. Under Nektar's grounding rules, no unverified answer or receipt was generated.", q),
 			TruthNote:         reasoning.TruthNote,
+			CallerClearance:   gates.callerClearance,
+			AllowUnanchored:   gates.allowUnanchored,
+			HiddenByClearance: gateRes.hiddenByClearance,
+			BlockedUnanchored: gateRes.blockedUnanchored,
 			RecalledFragments: []PlaygroundRecalledFragment{},
-			ToolTrace:         []PlaygroundToolTrace{{Tool: "recall", Ms: recallMs, Detail: fmt.Sprintf("0 fragments matched (scope: %s)", scope)}},
-		})
+			ToolTrace:         trace,
+		}
+		a.auditPlaygroundResult(clientLabel, notebook, gates, res)
+		writeJSON(w, http.StatusOK, res)
 		return
 	}
 	top := hits
@@ -644,6 +796,8 @@ func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter
 	if lbl == "" {
 		lbl = "Playground"
 	}
+	extraTrace := append([]PlaygroundToolTrace{}, gateRes.traceSteps...)
+	extraTrace = append(extraTrace, PlaygroundToolTrace{Tool: modelName, Ms: llmMs, Detail: fmt.Sprintf("Synthesized grounded reply via %s", lbl)})
 	res, err := a.toolbox.groundAndVerifyPlayground(ctx, playgroundGroundOpts{
 		question:    q,
 		scope:       scope,
@@ -654,14 +808,17 @@ func (a *App) handlePlaygroundLiveLLM(ctx context.Context, w http.ResponseWriter
 		top:         top,
 		boughtMap:   boughtMap,
 		recallMs:    recallMs,
-		extraTrace: []PlaygroundToolTrace{
-			{Tool: modelName, Ms: llmMs, Detail: fmt.Sprintf("Synthesized grounded reply via %s", lbl)},
-		},
+		extraTrace:  extraTrace,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 		return
 	}
+	res.CallerClearance = gates.callerClearance
+	res.AllowUnanchored = gates.allowUnanchored
+	res.HiddenByClearance = gateRes.hiddenByClearance
+	res.BlockedUnanchored = gateRes.blockedUnanchored
+	a.auditPlaygroundResult(clientLabel, notebook, gates, res)
 	if res.Grounded && res.ReceiptToken != "" {
 		a.recordTTFV()
 		a.BroadcastDashboardEvent("grounded")

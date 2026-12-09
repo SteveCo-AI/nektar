@@ -150,7 +150,9 @@ func (a *App) buildDashboardStateUncached(ctx context.Context, baseURL string, i
 			"pending": autoSec.pendingRows, "standingOrders": autoSec.standingOrders, "ops": autoSec.ops, "deals": autoSec.dealFeed,
 			"rt": map[string]any{"executor": autoSec.rtExecutor, "adminUrl": adminURL, "pending": autoSec.rtPending, "nextAt": autoSec.rtNextAt, "journal": autoSec.rtJournal},
 		},
-		"share": map[string]any{"enabled": true, "url": baseURL + "/card"},
+		"share":        map[string]any{"enabled": true, "url": baseURL + "/card"},
+		"keyLifecycle": a.buildKeyLifecycleState(),
+		"accessAudit":  a.listAccessAudit(60),
 		"settings": map[string]any{
 			"policies": polSec.policyRows,
 			"hosts":    map[string]any{"env": netSec.envHosts, "added": netSec.addedHosts, "blocked": netSec.blockedHosts},
@@ -415,31 +417,41 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 			anchorHeight:  anchorHeight,
 			commitMeta:    cMeta,
 		})
+		keyEpoch := f.LatticeEpoch
+		if keyEpoch == 0 {
+			keyEpoch = 1
+		}
+		envelopeScheme := "plaintext-spv"
+		if encrypted {
+			envelopeScheme = "clka-v3-ecdh"
+		}
 		row := map[string]any{
-			"shard":        f.Shard,
-			"seq":          f.Seq,
-			"hdp":          f.HDP,
-			"text":         txt,
-			"encrypted":    encrypted,
-			"borgGroup":    f.BorgGroup,
-			"level":        f.Level,
-			"class":        f.Class,
-			"batchN":       f.BatchN,
-			"anchorTxid":   f.AnchorTxID,
-			"blockHeight":  anchorHeight[batchKey],
-			"settled":      settled,
-			"tainted":      f.Tainted,
-			"createdAt":    f.CreatedAt,
-			"path":         f.Path,
-			"mediaType":    f.MediaType,
-			"chirpUrl":     f.ChirpURL,
-			"mpeRoot":      f.MPERoot,
-			"commitHash":   f.CommitHash,
-			"activeBranch": activeBranch,
-			"branches":     branches,
-			"origin":       origin,
-			"revisions":    revs,
-			"aorgKind":     aorgKind,
+			"shard":          f.Shard,
+			"seq":            f.Seq,
+			"hdp":            f.HDP,
+			"text":           txt,
+			"encrypted":      encrypted,
+			"borgGroup":      f.BorgGroup,
+			"level":          f.Level,
+			"class":          f.Class,
+			"batchN":         f.BatchN,
+			"anchorTxid":     f.AnchorTxID,
+			"blockHeight":    anchorHeight[batchKey],
+			"settled":        settled,
+			"tainted":        f.Tainted,
+			"createdAt":      f.CreatedAt,
+			"path":           f.Path,
+			"mediaType":      f.MediaType,
+			"chirpUrl":       f.ChirpURL,
+			"mpeRoot":        f.MPERoot,
+			"commitHash":     f.CommitHash,
+			"activeBranch":   activeBranch,
+			"branches":       branches,
+			"origin":         origin,
+			"revisions":      revs,
+			"aorgKind":       aorgKind,
+			"keyEpoch":       keyEpoch,
+			"envelopeScheme": envelopeScheme,
 		}
 		if len(claims) > 0 {
 			row["claims"] = claims

@@ -564,10 +564,10 @@ func (tb *Toolbox) callImportPackTool(ctx context.Context, rawArgs json.RawMessa
 	return tb.ExecImportPack(ctx, in)
 }
 
-// ExecAuthorize evaluates the active Cedar policy set and returns a signed decision receipt.
+// ExecAuthorize evaluates the conjoined active Cedar ∧ PolicyDAG ∧ DeonticOntology policy set and returns a signed decision receipt.
 func (tb *Toolbox) ExecAuthorize(ctx context.Context, in AuthorizeToolInput) (map[string]any, error) {
 	pc := tb.mem.PolicyCommit()
-	dec, err := policy.Authorize(pc.Text, in.Principal, in.Action, in.Resource)
+	dec, err := tb.mem.AuthorizeAction(in.Principal, in.Action, in.Resource)
 	if err != nil {
 		return nil, err
 	}

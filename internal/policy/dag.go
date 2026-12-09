@@ -26,7 +26,13 @@ var DefaultPolicyDAGRules = []string{
 	`permit(P, "rotate", R) :- requested_action(P, "rotate", R), level_ok(P, R), !forbid(P, "rotate", R).`,
 	`permit(P, "revoke", R) :- requested_action(P, "revoke", R), level_ok(P, R), !forbid(P, "revoke", R).`,
 	`permit(P, "sell", R) :- requested_action(P, "sell", R), level_ok(P, R), resource_distilled(R, "true"), !forbid(P, "sell", R).`,
+	`permit(P, "sell", R) :- requested_action(P, "sell", R), level_ok(P, R), context_attr("allowRawOverride", "true"), !forbid(P, "sell", R).`,
 	`permit(P, "execute_skill", R) :- requested_action(P, "execute_skill", R), level_ok(P, R), !forbid(P, "execute_skill", R).`,
+	`permit(P, "cap_recall", R) :- requested_action(P, "cap_recall", R), level_ok(P, R), !forbid(P, "cap_recall", R).`,
+	`permit(P, "cap_remember", R) :- requested_action(P, "cap_remember", R), level_ok(P, R), !forbid(P, "cap_remember", R).`,
+	`permit(P, "cap_fs_read", R) :- requested_action(P, "cap_fs_read", R), level_ok(P, R), !forbid(P, "cap_fs_read", R).`,
+	`permit(P, "cap_http", R) :- requested_action(P, "cap_http", R), level_ok(P, R), !forbid(P, "cap_http", R).`,
+	`permit(P, "match", R) :- requested_action(P, "match", R), level_ok(P, R), !forbid(P, "match", R).`,
 }
 
 // PolicyRuleInclusion proves one canonical Mangle policy rule belongs to PolicyDAG.RootHex (§14).
@@ -244,6 +250,15 @@ func quoteMangleStr(s string) string {
 }
 
 func buildPolicyRequestFacts(principal Principal, action string, resource Resource) ([]reasoning.CommittedFact, string) {
+	return buildPolicyRequestFactsWithContext(principal, action, resource, nil)
+}
+
+func buildPolicyRequestFactsWithContext(
+	principal Principal,
+	action string,
+	resource Resource,
+	ctxAttrs map[string]string,
+) ([]reasoning.CommittedFact, string) {
 	pID := principal.ID
 	if pID == "" {
 		pID = "anonymous"
@@ -276,6 +291,20 @@ func buildPolicyRequestFacts(principal Principal, action string, resource Resour
 	}
 	if principal.Level >= resource.Level {
 		rawAtoms = append(rawAtoms, fmt.Sprintf("level_ok(%s, %s)", quoteMangleStr(pID), quoteMangleStr(rID)))
+	}
+	if len(ctxAttrs) > 0 {
+		keys := make([]string, 0, len(ctxAttrs))
+		for k := range ctxAttrs {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			v := ctxAttrs[k]
+			rawAtoms = append(rawAtoms, fmt.Sprintf("context_attr(%s, %s)", quoteMangleStr(k), quoteMangleStr(v)))
+			if strings.EqualFold(k, "jurisdiction") && strings.TrimSpace(v) != "" {
+				rawAtoms = append(rawAtoms, fmt.Sprintf("active_jurisdiction(%s)", quoteMangleStr(strings.TrimSpace(v))))
+			}
+		}
 	}
 	facts := make([]reasoning.CommittedFact, 0, len(rawAtoms))
 	for i, a := range rawAtoms {
@@ -313,12 +342,36 @@ func (d *PolicyDAG) Authorize(principal Principal, action string, resource Resou
 	return allow, nil
 }
 
+// AuthorizeWithContext evaluates whether d entails permit(Principal, Action, Resource) under ctxAttrs.
+func (d *PolicyDAG) AuthorizeWithContext(
+	principal Principal,
+	action string,
+	resource Resource,
+	ctxAttrs map[string]string,
+) (bool, error) {
+	if len(ctxAttrs) == 0 {
+		return d.Authorize(principal, action, resource)
+	}
+	_, allow, err := d.EvaluateAndProveWithContext(principal, action, resource, ctxAttrs)
+	return allow, err
+}
+
 // EvaluateAndProve evaluates d on (principal, action, resource) and returns a Merkle-proven PolicyDAGProof when permitted.
 func (d *PolicyDAG) EvaluateAndProve(principal Principal, action string, resource Resource) (*PolicyDAGProof, bool, error) {
+	return d.EvaluateAndProveWithContext(principal, action, resource, nil)
+}
+
+// EvaluateAndProveWithContext evaluates d on (principal, action, resource, ctxAttrs) and returns a PolicyDAGProof when permitted.
+func (d *PolicyDAG) EvaluateAndProveWithContext(
+	principal Principal,
+	action string,
+	resource Resource,
+	ctxAttrs map[string]string,
+) (*PolicyDAGProof, bool, error) {
 	if d == nil {
 		return nil, false, errors.New("policy: nil PolicyDAG")
 	}
-	facts, goal := buildPolicyRequestFacts(principal, action, resource)
+	facts, goal := buildPolicyRequestFactsWithContext(principal, action, resource, ctxAttrs)
 	step, ok, err := reasoning.EntailsWithProof(facts, d.committedRules, goal)
 	if err != nil || !ok || step == nil {
 		return nil, false, err

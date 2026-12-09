@@ -131,6 +131,15 @@ func collectBaseFacts(facts []CommittedFact) (map[string]CommittedFact, []string
 	return baseByAtom, factStrings
 }
 
+func isGroundAtomHead(a ast.Atom) bool {
+	for _, arg := range a.Args {
+		if !isGroundBaseTerm(arg) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseCommittedRules(rules []CommittedRule) ([]parsedCommittedRule, []string, error) {
 	var parsedRules []parsedCommittedRule
 	ruleStrings := make([]string, 0, len(rules))
@@ -151,7 +160,7 @@ func parseCommittedRules(rules []CommittedRule) ([]parsedCommittedRule, []string
 			rh = ComputeRuleHash(rt)
 		}
 		for _, cl := range u.Clauses {
-			if len(cl.Premises) == 0 {
+			if len(cl.Premises) == 0 && !isGroundAtomHead(cl.Head) {
 				continue
 			}
 			meta := cr

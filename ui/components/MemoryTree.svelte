@@ -1952,11 +1952,6 @@
     justify-content: space-between;
     gap: 0.5rem;
   }
-  .sec-hd-left {
-    display: flex;
-    align-items: center;
-    gap: 0.35rem;
-  }
   .sec-lbl {
     font-size: var(--text-sm);
     font-weight: 600;

@@ -120,10 +120,17 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 }
 
 func (a *App) handleRemember(w http.ResponseWriter, r *http.Request) {
-	var in memory.RememberInput
-	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&in); err != nil {
+	var wire struct {
+		memory.RememberInput
+		Memory string `json:"memory,omitempty"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&wire); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	in := wire.RememberInput
+	if strings.TrimSpace(in.Shard) == "" && strings.TrimSpace(wire.Memory) != "" {
+		in.Shard = strings.TrimSpace(wire.Memory)
 	}
 	cc := CallerContextFor(r.Context(), policy.Principal{})
 	if cc.FromHTTP {
@@ -613,6 +620,7 @@ func (a *App) handleVerifyAuditBundle(w http.ResponseWriter, r *http.Request) {
 		"citations":                citations,
 		"claimProofsVerified":      ver.ClaimProofsVerified,
 		"premiseAncestorsVerified": ver.PremiseAncestorsVerified,
+		"trustReport":              a.buildBundleTrustReport(&bundle, ver),
 		"verification":             ver,
 		"truthNote":                ver.TruthNote,
 	})

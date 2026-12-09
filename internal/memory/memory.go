@@ -416,7 +416,7 @@ func (s *Service) hydratePolicyShard(ctx context.Context, polName string, pc *po
 			}
 			if json.Unmarshal(f.Data, &rec) == nil && strings.EqualFold(rec.Hash, pc.Hash) {
 				s.policyRef = &reasoning.FragmentRef{Shard: PoliciesShard, Seq: f.Seq}
-				return nil
+				return s.hydratePolicyDAGShard(ctx)
 			}
 		}
 	}
@@ -766,18 +766,45 @@ func (s *Service) CommittedRules() []reasoning.CommittedRule {
 	return out
 }
 
-// SetPolicy updates the active Cedar policy set atomically, commits it into the __policies__ audit
-// shard as immutable verifiable memory, and persists it to SQLite. Fails closed on any error.
+// SetPolicy updates the active Cedar policy set atomically, verifies zero Conflict(pi) against PolicyDAG (§14),
+// commits it with policy refinement lineage into __policies__, and persists it to SQLite. Fails closed on any error.
 func (s *Service) SetPolicy(name, text string) (*policy.PolicyCommitment, error) {
 	pc, err := policy.Canonicalize(name, text)
 	if err != nil {
 		return nil, err
 	}
-	stored, _, err := s.CommitSystemAuditRecord(context.Background(), PoliciesShard, "cedar-policy", map[string]any{
+	s.mu.RLock()
+	dag := s.policyDAG
+	prevCommit := s.policyCommit
+	var prevRef *reasoning.FragmentRef
+	if s.policyRef != nil {
+		cp := *s.policyRef
+		prevRef = &cp
+	}
+	s.mu.RUnlock()
+
+	if conflicts, cErr := policy.DetectPolicyConflicts(text, dag); cErr != nil {
+		return nil, cErr
+	} else if len(conflicts) > 0 {
+		return nil, fmt.Errorf("memory: policy conflict detected (§14): %s", strings.Join(conflicts, "; "))
+	}
+	payload := map[string]any{
 		"name":      name,
 		"hash":      pc.Hash,
 		"canonical": pc.Text,
-	}, false)
+	}
+	if prevRef != nil && prevCommit != nil {
+		payload["prevSeq"] = prevRef.Seq
+		payload["prevHash"] = prevCommit.Hash
+		if edge, eErr := policy.FinalizePolicyEdge(policy.PolicyEdgeCommitment{
+			ParentHash: prevCommit.Hash,
+			ChildHash:  pc.Hash,
+			Timestamp:  time.Now().Unix(),
+		}); eErr == nil {
+			payload["inheritanceEdge"] = edge
+		}
+	}
+	stored, _, err := s.CommitSystemAuditRecord(context.Background(), PoliciesShard, "cedar-policy", payload, false)
 	if err != nil {
 		return nil, fmt.Errorf("memory: commit cedar policy to %s: %w", PoliciesShard, err)
 	}
@@ -871,7 +898,12 @@ func (s *Service) CommitOntologyAxioms(ctx context.Context, axioms []reasoning.O
 		compiledList = append(compiledList, compiledAx{axiom: f, rules: rules})
 		allCompiledRules = append(allCompiledRules, rules...)
 	}
-	if rep, err := reasoning.CheckOntologyConsistency(nil, allCompiledRules); err != nil {
+	s.mu.RLock()
+	cumulativeTBox := make([]string, 0, len(s.rules)+len(allCompiledRules))
+	cumulativeTBox = append(cumulativeTBox, s.rules...)
+	s.mu.RUnlock()
+	cumulativeTBox = append(cumulativeTBox, allCompiledRules...)
+	if rep, err := reasoning.CheckOntologyConsistency(nil, cumulativeTBox); err != nil {
 		return nil, fmt.Errorf("memory: ontology consistency check failed: %w", err)
 	} else if rep != nil && !rep.Consistent {
 		return nil, fmt.Errorf("memory: inconsistent ontology (conflicts=%v violations=%v)", rep.Conflicts, rep.DeonticViolations)
@@ -975,8 +1007,8 @@ func (s *Service) PolicyDAGRef() *reasoning.FragmentRef {
 	return &cp
 }
 
-// SetPolicyDAG compiles a new Mangle Deductive Policy DAG (§14), verifies structural level isolation,
-// commits its Merkle root + rules into __policies__, and atomically activates it alongside Cedar.
+// SetPolicyDAG compiles a new Mangle Deductive Policy DAG (§14), verifies structural level isolation and zero Conflict(pi),
+// commits its Merkle root + rules + inheritance lineage into __policies__, and atomically activates it alongside Cedar.
 func (s *Service) SetPolicyDAG(rules []string) (*policy.PolicyDAG, error) {
 	dag, err := policy.CompilePolicyDAG(rules)
 	if err != nil {
@@ -985,11 +1017,38 @@ func (s *Service) SetPolicyDAG(rules []string) (*policy.PolicyDAG, error) {
 	if err := policy.ProvePolicyDAGLevelIsolation(dag); err != nil {
 		return nil, err
 	}
-	stored, _, err := s.CommitSystemAuditRecord(context.Background(), PoliciesShard, "mangle-policy-dag", map[string]any{
+	s.mu.RLock()
+	polText := s.policyText
+	prevDAG := s.policyDAG
+	var prevRef *reasoning.FragmentRef
+	if s.policyDAGRef != nil {
+		cp := *s.policyDAGRef
+		prevRef = &cp
+	}
+	s.mu.RUnlock()
+
+	if conflicts, cErr := policy.DetectPolicyConflicts(polText, dag); cErr != nil {
+		return nil, cErr
+	} else if len(conflicts) > 0 {
+		return nil, fmt.Errorf("memory: PolicyDAG conflict detected (§14): %s", strings.Join(conflicts, "; "))
+	}
+	payload := map[string]any{
 		"kind":    "mangle-policy-dag",
 		"rootHex": dag.RootHex(),
 		"rules":   dag.Rules(),
-	}, false)
+	}
+	if prevRef != nil && prevDAG != nil {
+		payload["prevSeq"] = prevRef.Seq
+		payload["prevRootHex"] = prevDAG.RootHex()
+		if edge, eErr := policy.FinalizePolicyEdge(policy.PolicyEdgeCommitment{
+			ParentHash: prevDAG.RootHex(),
+			ChildHash:  dag.RootHex(),
+			Timestamp:  time.Now().Unix(),
+		}); eErr == nil {
+			payload["inheritanceEdge"] = edge
+		}
+	}
+	stored, _, err := s.CommitSystemAuditRecord(context.Background(), PoliciesShard, "mangle-policy-dag", payload, false)
 	if err != nil {
 		return nil, fmt.Errorf("memory: commit PolicyDAG to %s: %w", PoliciesShard, err)
 	}
@@ -1013,7 +1072,7 @@ func (s *Service) ProvePolicyAuthorization(principal policy.Principal, action st
 		return nil, err
 	}
 	if !dec.Allow {
-		return nil, errors.New("memory: authorization denied by conjoined Cedar ∧ PolicyDAG policy")
+		return nil, errors.New("memory: authorization denied by conjoined Cedar ∧ PolicyDAG ∧ DeonticOntology policy")
 	}
 	s.mu.RLock()
 	dag := s.policyDAG
@@ -1031,25 +1090,8 @@ func (s *Service) ProvePolicyAuthorization(principal policy.Principal, action st
 	return proof, nil
 }
 
-// AuthorizeAction evaluates the conjoined active AWS Cedar policy ∧ Mangle Deductive Policy DAG (§14)
-// for any action ("read"|"write"|"disclose"|"rotate"|"revoke"|"sell").
+// AuthorizeAction evaluates the conjoined active AWS Cedar policy ∧ Mangle Deductive Policy DAG
+// ∧ committed __ontology__ deontic prohibitions (§14) for any action.
 func (s *Service) AuthorizeAction(principal policy.Principal, action string, resource policy.Resource) (policy.Decision, error) {
-	s.mu.RLock()
-	polText := s.policyText
-	dag := s.policyDAG
-	s.mu.RUnlock()
-	dec, err := policy.Authorize(polText, principal, action, resource)
-	if err != nil || !dec.Allow {
-		return dec, err
-	}
-	if dag != nil {
-		dagAllow, dErr := dag.Authorize(principal, action, resource)
-		if dErr != nil {
-			return policy.Decision{Allow: false}, dErr
-		}
-		if !dagAllow {
-			return policy.Decision{Allow: false, Reasons: []string{"mangle-policy-dag-deny"}}, nil
-		}
-	}
-	return dec, nil
+	return s.AuthorizeActionWithContext(principal, action, resource, nil)
 }

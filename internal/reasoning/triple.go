@@ -193,23 +193,53 @@ func DecodeTripleCBOR(raw []byte) (Triple, error) {
 	return tr, nil
 }
 
+// IsAssertoricModality reports whether m permits unconditional ground assertion of triple(S,P,O) / rdf_type(S,O).
+// Non-assertoric modalities (e.g. deontic obligations/prohibitions or hypothetical/contested/alleged qualifiers)
+// emit only modal_triple(Kind, Qualifier, S, P, O) + triple_modality(Hash, Kind, Qualifier) so hypothetical or
+// deontic statements never masquerade as unconditional ABox facts (Paper §§7-8).
+func IsAssertoricModality(m *core.Modality) bool {
+	if m == nil {
+		return true
+	}
+	kind := strings.ToLower(strings.TrimSpace(m.Kind))
+	if kind == "deontic" || kind == "hypothetical" || kind == "counterfactual" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(m.Qualifier)) {
+	case "hypothetical", "counterfactual", "contested", "alleged", "prohibited", "obligated", "pending", "retracted", "denied":
+		return false
+	default:
+		return true
+	}
+}
+
 // ToMangleAtoms translates a canonical Triple into sanitized, injection-proof ground Mangle atoms.
-// Automatically emits rdf_type(s, o) when predicate is "rdf:type" / "type" / "isA" so DL-Lite
-// subclass and disjointness rules operate over committed triples seamlessly.
+// Automatically emits rdf_type(s, o) when predicate is "rdf:type" / "type" / "isA" for assertoric triples
+// so DL-Lite / OWL 2 RL rules operate over committed triples seamlessly, while non-assertoric modalities
+// remain isolated inside modal_triple(Kind, Qualifier, S, P, O).
 func (t Triple) ToMangleAtoms() ([]string, error) {
 	fin, err := FinalizeTriple(t)
 	if err != nil {
 		return nil, err
 	}
-	atoms := []string{
-		fmt.Sprintf("triple(%s, %s, %s)", strconv.Quote(fin.Subject), strconv.Quote(fin.Predicate), strconv.Quote(fin.Object)),
-	}
-	lp := strings.ToLower(fin.Predicate)
-	if lp == "rdf:type" || lp == "type" || lp == "isa" || lp == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" {
-		atoms = append(atoms, fmt.Sprintf("rdf_type(%s, %s)", strconv.Quote(fin.Subject), strconv.Quote(fin.Object)))
+	var atoms []string
+	if IsAssertoricModality(fin.Modality) {
+		atoms = append(atoms, fmt.Sprintf("triple(%s, %s, %s)", strconv.Quote(fin.Subject), strconv.Quote(fin.Predicate), strconv.Quote(fin.Object)))
+		lp := strings.ToLower(fin.Predicate)
+		if lp == "rdf:type" || lp == "type" || lp == "isa" || lp == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" {
+			atoms = append(atoms, fmt.Sprintf("rdf_type(%s, %s)", strconv.Quote(fin.Subject), strconv.Quote(fin.Object)))
+		}
 	}
 	if fin.Modality != nil {
-		atoms = append(atoms, fmt.Sprintf("triple_modality(%s, %s, %s)", strconv.Quote(fin.Hash), strconv.Quote(fin.Modality.Kind), strconv.Quote(fin.Modality.Qualifier)))
+		atoms = append(atoms,
+			fmt.Sprintf("modal_triple(%s, %s, %s, %s, %s)",
+				strconv.Quote(fin.Modality.Kind),
+				strconv.Quote(fin.Modality.Qualifier),
+				strconv.Quote(fin.Subject),
+				strconv.Quote(fin.Predicate),
+				strconv.Quote(fin.Object)),
+			fmt.Sprintf("triple_modality(%s, %s, %s)", strconv.Quote(fin.Hash), strconv.Quote(fin.Modality.Kind), strconv.Quote(fin.Modality.Qualifier)),
+		)
 	}
 	// Verify every emitted atom passes ParseGroundFact strictly (zero syntax injection).
 	valid := make([]string, 0, len(atoms))

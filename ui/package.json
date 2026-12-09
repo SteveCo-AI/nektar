@@ -9,7 +9,7 @@
     "build": "vite build",
     "check": "svelte-check",
     "knip": "knip",
-    "test": "node --experimental-strip-types --test lib/telemetry.test.ts lib/orderBook.test.ts lib/playground.test.ts lib/router.test.ts",
+    "test": "node --experimental-strip-types --test lib/telemetry.test.ts lib/orderBook.test.ts lib/playground.test.ts lib/router.test.ts lib/trust.test.ts",
     "test:e2e": "playwright test"
   },
   "knip": {

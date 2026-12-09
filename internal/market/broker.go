@@ -153,6 +153,17 @@ func (b *Broker) SetTelemetry(c *telemetry.Collector) {
 	b.telMu.Unlock()
 }
 
+func (b *Broker) snapshotBboxPostages() (sale, wallet *bstack.CarrierPostage) {
+	if b == nil {
+		return nil, nil
+	}
+	b.bboxPostageMu.Lock()
+	sale = b.bboxPostage
+	wallet = b.walletBboxPostage
+	b.bboxPostageMu.Unlock()
+	return sale, wallet
+}
+
 // PostageDepths returns remaining carrier slots for initialized bbox postage trees (0 if cold/uninitialized).
 func (b *Broker) PostageDepths() map[string]int {
 	out := map[string]int{
@@ -162,10 +173,7 @@ func (b *Broker) PostageDepths() map[string]int {
 	if b == nil {
 		return out
 	}
-	b.mu.Lock()
-	bp := b.bboxPostage
-	wbp := b.walletBboxPostage
-	b.mu.Unlock()
+	bp, wbp := b.snapshotBboxPostages()
 	if bp != nil {
 		out["bbox_sale"] = bp.PostageDepth()
 	}
@@ -773,14 +781,11 @@ func (b *Broker) Stop() {
 	}
 	b.wg.Wait()
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	b.mu.Lock()
-	bp := b.bboxPostage
-	wbp := b.walletBboxPostage
-	b.mu.Unlock()
+	bp, wbp := b.snapshotBboxPostages()
 	if bp != nil {
 		bp.Close(drainCtx)
 	}
-	if wbp != nil {
+	if wbp != nil && wbp != bp {
 		wbp.Close(drainCtx)
 	}
 	if b.disc != nil {

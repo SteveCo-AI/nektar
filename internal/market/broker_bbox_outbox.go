@@ -60,7 +60,7 @@ func (b *Broker) preflightNATDeliveryWithPostage(hosts []string, useWalletPostag
 	}
 	pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if b.bboxPostage == nil {
+	if cur, _ := b.snapshotBboxPostages(); cur == nil {
 		b.WarmPostageTrees(pCtx)
 	}
 	postage := b.ensureBboxPostage()
@@ -99,7 +99,8 @@ func (b *Broker) WarmPostageTrees(ctx context.Context) {
 		}
 	}
 	if w := b.mem.Chain().WalletInterface(); w != nil {
-		if wp := b.ensureWalletBboxPostage(); wp != nil && wp != b.bboxPostage {
+		salePostage, _ := b.snapshotBboxPostages()
+		if wp := b.ensureWalletBboxPostage(); wp != nil && wp != salePostage {
 			if err := wp.WarmStock(wCtx, w); err != nil && wCtx.Err() == nil {
 				log.Printf("market: eager warm wallet bb\\x02 bbox postage tree: %v", err)
 			}

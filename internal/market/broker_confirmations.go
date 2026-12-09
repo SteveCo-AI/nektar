@@ -472,8 +472,13 @@ func (b *Broker) HandleReorg(_ context.Context, forkHeight uint32) {
 	if b == nil || forkHeight == 0 {
 		return
 	}
-	if b.bboxPostage != nil {
-		b.bboxPostage.HandleReorg(forkHeight)
+	if bp, wbp := b.snapshotBboxPostages(); bp != nil || wbp != nil {
+		if bp != nil {
+			bp.HandleReorg(forkHeight)
+		}
+		if wbp != nil && wbp != bp {
+			wbp.HandleReorg(forkHeight)
+		}
 	}
 	if b.mem == nil || b.mem.DB() == nil {
 		return

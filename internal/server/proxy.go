@@ -118,12 +118,13 @@ type proxyTurnMeta struct {
 }
 
 type proxyInferenceOpts struct {
-	provider      string
-	subPath       string
-	shard         string
-	groundingMode string
-	skipRecall    bool
-	publicOnly    bool
+	provider        string
+	subPath         string
+	shard           string
+	groundingMode   string
+	skipRecall      bool
+	publicOnly      bool
+	allowUnanchored bool
 }
 
 func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInferenceOpts, rawBody []byte) ([]byte, string, int, []reasoning.FragmentRef, bool) {
@@ -141,7 +142,7 @@ func (a *App) prepareProxyInferenceBody(ctx context.Context, opts proxyInference
 	var refs []reasoning.FragmentRef
 	if !opts.skipRecall {
 		var memCtx string
-		memCtx, hits, refs = a.buildPromptMemoryContextWithRefs(ctx, opts.shard, userPrompt, opts.publicOnly)
+		memCtx, hits, refs = a.buildPromptMemoryContextWithRefs(ctx, opts.shard, userPrompt, opts.publicOnly, opts.allowUnanchored)
 		if memCtx != "" {
 			if opts.groundingMode == "strict" || opts.groundingMode == "flag" {
 				memCtx += "\nCite [shard:seq] or [[N]] on every factual assertion so Nektar can verify and attach a nektarr1.* receipt.\n"
@@ -314,18 +315,21 @@ func (a *App) handleLLMProxy(w http.ResponseWriter, r *http.Request, provider, s
 	publicOnly := strings.TrimSpace(r.Header.Get("X-Nektar-Public-Only")) == "1"
 	groundingMode := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Nektar-Grounding")))
 	requireSPV := strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Nektar-SPV")), "required")
+	allowUnanchoredHdr := strings.TrimSpace(r.Header.Get("X-Nektar-Allow-Unanchored"))
+	allowUnanchored := !requireSPV && (strings.EqualFold(allowUnanchoredHdr, "true") || allowUnanchoredHdr == "1")
 	var userPrompt string
 	var memoryHits int
 	var recalledRefs []reasoning.FragmentRef
 	var clientStream bool
 	if isInferencePost {
 		rawBody, userPrompt, memoryHits, recalledRefs, clientStream = a.prepareProxyInferenceBody(r.Context(), proxyInferenceOpts{
-			provider:      provider,
-			subPath:       subPath,
-			shard:         shard,
-			groundingMode: groundingMode,
-			skipRecall:    skipRecall,
-			publicOnly:    publicOnly,
+			provider:        provider,
+			subPath:         subPath,
+			shard:           shard,
+			groundingMode:   groundingMode,
+			skipRecall:      skipRecall,
+			publicOnly:      publicOnly,
+			allowUnanchored: allowUnanchored,
 		}, rawBody)
 	}
 
@@ -674,10 +678,10 @@ func (a *App) handleProxyGroundedSSEStream(
 	}
 }
 
-func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, prompt string, publicOnly bool) (string, int, []reasoning.FragmentRef) {
+func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, prompt string, publicOnly, allowUnanchored bool) (string, int, []reasoning.FragmentRef) {
 	rCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
-	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + never Borg secrets + never tainted external market text.
+	// External LLM disclosure: strictly Level 0 + Cedar "disclose" + SPV Verify-Before-Decrypt + never Borg secrets + never tainted external market text.
 	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
 	excludeCode := []string{"repo-", "code-"}
 	_, frags, err := a.mem.RecallAllShards(rCtx, memory.RecallInput{
@@ -688,7 +692,8 @@ func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, promp
 		DisallowBorg:         true,
 		DisallowPrivate:      publicOnly,
 		ExcludeShardPrefixes: excludeCode,
-		AllowUnanchoredDraft: true,
+		VerifySPV:            true,
+		AllowUnanchoredDraft: allowUnanchored,
 		Limit:                8,
 	})
 	if err != nil || len(frags) == 0 {
@@ -722,7 +727,11 @@ func (a *App) buildPromptMemoryContextWithRefs(ctx context.Context, shard, promp
 	for idx, f := range kept {
 		refs = append(refs, reasoning.FragmentRef{Shard: f.Shard, Seq: f.Seq})
 		cleanLine := policy.ScanInboundKnowledge(f.Text).SanitizedText
-		fmt.Fprintf(&sb, "%d. [%s:%d] %s\n", idx+1, f.Shard, f.Seq, cleanLine)
+		stagePrefix := ""
+		if f.AnchorState == "unanchored" {
+			stagePrefix = "[unverified_staging] "
+		}
+		fmt.Fprintf(&sb, "%d. [%s:%d] %s%s\n", idx+1, f.Shard, f.Seq, stagePrefix, cleanLine)
 	}
 	return sb.String(), len(kept), refs
 }

@@ -175,10 +175,22 @@ func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRec
 }
 
 // OpenLocalFragmentPreview ephemerally decrypts a local CLKA-encrypted fragment for the
-// authenticated operator dashboard timeline (never opening BorgGroup secrets, failing closed on HDP mismatch).
+// authenticated operator dashboard timeline (never opening BorgGroup secrets, enforcing leaf & SPV Verify-Before-Decrypt on anchored batches).
 func (s *Service) OpenLocalFragmentPreview(ctx context.Context, r store.FragmentRecord) (string, bool) {
 	if s == nil || r.Forgotten || r.BorgGroup != "" {
 		return "", false
+	}
+	if !verifyStoredFragmentLeaf(r) {
+		return "", false
+	}
+	if r.BatchN >= 0 {
+		st := &recallBuildState{
+			allowUnanchoredDraft: true,
+			spvMemos:             make(map[recallBatchKey]*contracts.AnchorBatchMemo),
+		}
+		if _, okSPV := s.verifyRecallRecordSPV(ctx, r, st); !okSPV {
+			return "", false
+		}
 	}
 	if r.LatticeEpoch == 0 {
 		return string(r.Data), len(r.Data) > 0
@@ -500,7 +512,11 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
 			continue
 		}
-		if !s.authorizeRecallRecord(polText, principal, action, r) || !verifyStoredFragmentLeaf(r) {
+		if !s.authorizeRecallRecord(polText, principal, action, r) {
+			s.logAccessEvent(ctx, action, r.Shard, r.Seq, principal, false)
+			continue
+		}
+		if !verifyStoredFragmentLeaf(r) {
 			continue
 		}
 		var preSPV *contracts.VerifyResult
@@ -538,13 +554,14 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 	return out, nil
 }
 
-// logAccessEvent appends an opt-in signed access-audit vertex into __access__ when NEKTAR_ACCESS_LOG=1 (Paper Appendix E).
+// logAccessEvent appends a signed access-audit vertex into __access__ (default-on unless NEKTAR_ACCESS_LOG=0)
+// and forwards it to the LightBSV `blogs` audit stream when attached (Paper Appendix E).
 func (s *Service) logAccessEvent(ctx context.Context, action, shard string, seq int64, principal policy.Principal, allowed bool) {
-	if s == nil || s.db == nil || s.port == nil || IsSystemShard(shard) || os.Getenv("NEKTAR_ACCESS_LOG") != "1" {
+	if s == nil || s.db == nil || s.port == nil || IsSystemShard(shard) || os.Getenv("NEKTAR_ACCESS_LOG") == "0" {
 		return
 	}
 	now := time.Now().UnixNano()
-	bodyJSON, err := core.CanonicalJSON(map[string]any{
+	evPayload := map[string]any{
 		"kind":           "access_audit",
 		"action":         action,
 		"shard":          shard,
@@ -553,7 +570,9 @@ func (s *Service) logAccessEvent(ctx context.Context, action, shard string, seq 
 		"principalLevel": principal.Level,
 		"allowed":        allowed,
 		"timestampNs":    now,
-	})
+	}
+	_ = s.EnqueueAuditEvent(ctx, evPayload)
+	bodyJSON, err := core.CanonicalJSON(evPayload)
 	if err != nil {
 		return
 	}
@@ -814,7 +833,11 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
 			continue
 		}
-		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) || !verifyStoredFragmentLeaf(r) {
+		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) {
+			s.logAccessEvent(ctx, qctx.action, r.Shard, r.Seq, qctx.principal, false)
+			continue
+		}
+		if !verifyStoredFragmentLeaf(r) {
 			continue
 		}
 		coord := store.FragmentCoord{Shard: r.Shard, Seq: r.Seq}

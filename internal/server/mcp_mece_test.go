@@ -347,4 +347,84 @@ func TestPlaygroundAndProxyClaimGranularWiring(t *testing.T) {
 	if !proxyClaims[1].Cites[0].Claim.HasIndex() || proxyClaims[1].Cites[0].Claim.Index() != 0 || proxyClaims[1].Cites[0].Seq != 2 {
 		t.Fatalf("unexpected second proxy claim cite: %+v", proxyClaims[1].Cites)
 	}
+
+	// Dashboard HTTP feed/fragment & POST /v1/verify/bundle surface AORG kind, atomic claims, and MPE claim proof stats.
+	app, err := NewApp(tb.mem, market.NewEngine(tb.mem, market.DefaultPolicy()), Config{})
+	if err != nil {
+		t.Fatalf("NewApp: %v", err)
+	}
+	h := app.Handler()
+
+	fragReq := httptest.NewRequest(http.MethodGet, "/v1/memory-fragment?shard=sla&seq=1", nil)
+	fragRec := httptest.NewRecorder()
+	h.ServeHTTP(fragRec, fragReq)
+	if fragRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/memory-fragment sla#1 status=%d body=%s", fragRec.Code, fragRec.Body.String())
+	}
+	var fragBody struct {
+		OK    bool           `json:"ok"`
+		Entry map[string]any `json:"entry"`
+	}
+	if err := json.Unmarshal(fragRec.Body.Bytes(), &fragBody); err != nil || !fragBody.OK {
+		t.Fatalf("decode /v1/memory-fragment sla#1: err=%v body=%s", err, fragRec.Body.String())
+	}
+	if fragBody.Entry["aorgKind"] != string(core.AORGKindEpisode) {
+		t.Fatalf("expected sla#1 aorgKind=episode, got %v", fragBody.Entry["aorgKind"])
+	}
+	rawClaims, _ := fragBody.Entry["claims"].([]any)
+	if len(rawClaims) != 2 {
+		t.Fatalf("expected 2 atomic claims on sla#1 dashboard view, got %v", fragBody.Entry["claims"])
+	}
+	if txt, _ := fragBody.Entry["text"].(string); strings.Contains(txt, "Old Bob") || !strings.Contains(txt, "99.95% uptime") {
+		t.Fatalf("expected dashboard feed text to project active claim only, got %q", txt)
+	}
+
+	derivReq := httptest.NewRequest(http.MethodGet, "/v1/memory-fragment?shard=sla-answers&seq=1", nil)
+	derivRec := httptest.NewRecorder()
+	h.ServeHTTP(derivRec, derivReq)
+	if derivRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/memory-fragment sla-answers#1 status=%d body=%s", derivRec.Code, derivRec.Body.String())
+	}
+	var derivBody struct {
+		Entry map[string]any `json:"entry"`
+	}
+	if err := json.Unmarshal(derivRec.Body.Bytes(), &derivBody); err != nil {
+		t.Fatalf("decode /v1/memory-fragment sla-answers#1: %v", err)
+	}
+	if derivBody.Entry["aorgKind"] != string(core.AORGKindDerived) {
+		t.Fatalf("expected sla-answers#1 aorgKind=derived, got %v", derivBody.Entry["aorgKind"])
+	}
+
+	bundle, err := tb.mem.ExportAuditBundle(ctx, memory.ProveBundleInput{
+		Shard: "sla-answers",
+		Seq:   playRes.DerivedVertex.Seq,
+		Claim: core.IntPtr(0),
+	})
+	if err != nil {
+		t.Fatalf("ExportAuditBundle derived claim 0: %v", err)
+	}
+	bundleJSON, err := json.Marshal(bundle)
+	if err != nil {
+		t.Fatalf("Marshal bundle: %v", err)
+	}
+	verReq := httptest.NewRequest(http.MethodPost, "/v1/verify/bundle", bytes.NewReader(bundleJSON))
+	verReq.Header.Set("Content-Type", "application/json")
+	verRec := httptest.NewRecorder()
+	h.ServeHTTP(verRec, verReq)
+	if verRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/verify/bundle status=%d body=%s", verRec.Code, verRec.Body.String())
+	}
+	var verBody map[string]any
+	if err := json.Unmarshal(verRec.Body.Bytes(), &verBody); err != nil {
+		t.Fatalf("decode /v1/verify/bundle: %v", err)
+	}
+	if okVal, _ := verBody["ok"].(bool); !okVal {
+		t.Fatalf("expected /v1/verify/bundle ok=true, got %+v", verBody)
+	}
+	if cpv, _ := verBody["claimProofsVerified"].(float64); cpv < 1 {
+		t.Fatalf("expected claimProofsVerified >= 1, got %v", verBody["claimProofsVerified"])
+	}
+	if pav, _ := verBody["premiseAncestorsVerified"].(float64); pav < 1 {
+		t.Fatalf("expected premiseAncestorsVerified >= 1, got %v", verBody["premiseAncestorsVerified"])
+	}
 }

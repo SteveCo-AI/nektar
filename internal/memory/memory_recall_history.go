@@ -97,6 +97,7 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 			Class: cls,
 		})
 		if aErr != nil || !dec.Allow {
+			s.logAccessEvent(ctx, action, in.Shard, int64(idx+1), principal, false)
 			continue
 		}
 		plaintext, opened := s.openBlobPlaintext(ctx, b, openOpts)
@@ -130,6 +131,7 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 			AnchorState:  anchorState,
 			CreatedAt:    c.Timestamp,
 		})
+		s.logAccessEvent(ctx, action, in.Shard, int64(idx+1), principal, true)
 		if in.Limit > 0 && len(out) >= in.Limit {
 			break
 		}

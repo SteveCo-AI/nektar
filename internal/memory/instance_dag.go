@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -142,6 +143,10 @@ func (s *Service) selectInstanceDAGSeqs(
 	selected := make(map[int64]bool)
 	atomsBySeq := make(map[int64][]string)
 	openOpts := openPlaintextOpts{principal: principal, callerPub: s.port.IdentityPubHex()}
+	spvState := &recallBuildState{
+		verifySPV: true,
+		spvMemos:  make(map[recallBatchKey]*contracts.AnchorBatchMemo),
+	}
 	for _, r := range records {
 		if r.Forgotten || r.BatchN < 0 || sup[r.Seq] > 0 {
 			continue
@@ -149,13 +154,22 @@ func (s *Service) selectInstanceDAGSeqs(
 		if contra, _ := s.HasUnresolvedContradiction(shard, r.Seq); contra {
 			continue
 		}
-		if !s.authorizeRecallRecord("", principal, "read", r) || !verifyStoredFragmentLeaf(r) {
+		if !s.authorizeRecallRecord("", principal, "read", r) {
+			s.logAccessEvent(ctx, "read", shard, r.Seq, principal, false)
+			continue
+		}
+		if !verifyStoredFragmentLeaf(r) {
+			continue
+		}
+		// Paper §6 & §13 Verify-Before-Decrypt: anchored InstanceDAG vertices MUST pass SPV before opening plaintext.
+		if _, okSPV := s.verifyRecallRecordSPV(ctx, r, spvState); !okSPV {
 			continue
 		}
 		pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
 			continue
 		}
+		s.logAccessEvent(ctx, "read", shard, r.Seq, principal, true)
 		matched := extractMatchingInstanceAtoms(s.appendAcceptedEdgeAtoms(shard, r.Seq, string(pt)), predFilter)
 		if len(predFilter) > 0 && len(matched) == 0 {
 			continue

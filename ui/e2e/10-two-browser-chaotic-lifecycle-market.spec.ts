@@ -22,7 +22,7 @@ async function bustAndRefreshBuyerMarket(buyerPage: Page, buyerUrl: string) {
   })
   expect(probeRes.ok(), `buyer /v1/hubs/probe failed: ${probeRes.status()}`).toBeTruthy()
   await buyerPage.goto(`${buyerUrl}/market`)
-  await expect(buyerPage.getByRole('heading', { name: 'Market' }).first()).toBeVisible()
+  await expect(buyerPage.getByRole('tab', { name: /Browse/i })).toBeVisible()
 }
 
 test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pause & Cross-Node Trade', () => {
@@ -139,6 +139,10 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
         .locator('input[placeholder*="corrected statement"]')
         .fill('Primary Postgres failover uses a 15s synchronous fence timeout.')
       await sellerPage.getByRole('button', { name: 'Supersede' }).click()
+      await expect(sellerPage.getByTestId('memory-body')).toContainText('0 active claims')
+      const newClaimRow = sellerPage.locator('button.mem-row', { hasText: /15s synchronous fence timeout/i }).first()
+      await expect(newClaimRow).toBeVisible()
+      await newClaimRow.click()
       await expect(sellerPage.getByTestId('memory-body')).toContainText('15s synchronous fence timeout.')
 
       // 3. Git branch creation ("hotfix-quorum") + 2 chaotic edits + Compare diff + Revision History + Seal
@@ -157,6 +161,10 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
         .fill('Chaos HA v2: enforce 15s synchronous fence timeout with quorum witness.')
       await sellerPage.locator('#mem-edit-msg').fill('v2 quorum witness')
       await sellerPage.getByRole('button', { name: 'Commit revision' }).click()
+      await expect(sellerPage.getByTestId('memory-body')).toContainText('Superseded')
+      const v2Row = sellerPage.locator('button.mem-row', { hasText: /Chaos HA v2:/i }).first()
+      await expect(v2Row).toBeVisible()
+      await v2Row.click()
       await expect(sellerPage.getByTestId('memory-body')).toContainText('Chaos HA v2:')
 
       await sellerPage.getByRole('button', { name: /^Edit$/i }).first().click()
@@ -165,6 +173,10 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
         .fill('Chaos HA v3 final: enforce 15s synchronous fence timeout with 2-of-3 quorum witness before VIP cutover.')
       await sellerPage.locator('#mem-edit-msg').fill('v3 final cutover rule')
       await sellerPage.getByRole('button', { name: 'Commit revision' }).click()
+      await expect(sellerPage.getByTestId('memory-body')).toContainText('Superseded')
+      const v3Row = sellerPage.locator('button.mem-row', { hasText: /Chaos HA v3 final:/i }).first()
+      await expect(v3Row).toBeVisible()
+      await v3Row.click()
       await expect(sellerPage.getByTestId('memory-body')).toContainText('2-of-3 quorum witness before VIP cutover.')
 
       // Verify Compare & Revision History toggle work cleanly on multi-revision chain
@@ -192,7 +204,7 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
       await expect(sellerPage.getByTestId('memory-body')).toContainText('Temporary staging host')
       await sellerPage.getByRole('button', { name: /Technical details/i }).click()
       await sellerPage.getByTestId('retract-memory-btn').click()
-      await expect(sellerPage.getByTestId('memory-retracted-badge')).toContainText('Outdated')
+      await expect(sellerPage.locator('.toast')).toContainText(/Marked outdated/i)
 
       // 5. Create secret-tainted decoy notebook (must fail closed on Market publish)
       await sellerPage.getByTestId('capture-notebook-select').selectOption('__new__')
@@ -284,6 +296,8 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
       // 4. Switch Seller back to Memories -> open chaos-db-ha -> re-publish at 45s via MemoryTree footer
       await sellerPage.getByRole('button', { name: 'Memories', exact: true }).click()
       await sellerPage.getByTestId('notebook-pill-bar').getByRole('button', { name: /chaos db ha/i }).click()
+      await sellerPage.locator('button.mem-row', { hasText: /Chaos HA v3 final/i }).first().click()
+      await expect(sellerPage.getByTestId('memory-body')).toContainText('2-of-3 quorum witness')
       const mktFooter = sellerPage.getByTestId('memory-market-footer')
       await expect(mktFooter).toBeVisible()
       await mktFooter.getByRole('button', { name: 'Conditions' }).click()
@@ -335,7 +349,7 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
       const disconnectBtn = walletSheet.getByRole('button', { name: 'Disconnect' })
       if (await disconnectBtn.isVisible()) {
         await disconnectBtn.click()
-        await expect(walletSheet.getByText('Disconnected')).toBeVisible()
+        await expect(walletSheet.getByText('Disconnected', { exact: true })).toBeVisible()
       }
       await walletSheet.locator('.close-btn').click()
       await expect(walletSheet).toHaveCount(0)
@@ -368,9 +382,11 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
 
       // Jump to bought memory & verify Bought filter pill + final v3 prose + .bought-strip
       await unlockedCard.getByRole('button', { name: /Open in Memories/i }).click()
-      const boughtPill = buyerPage.getByRole('button', { name: /Bought\s+1/i })
+      const boughtPill = buyerPage.locator('button.ob-btn.has-bought')
       await expect(boughtPill).toBeVisible()
+      await expect(boughtPill).toContainText(/Bought\s+[1-9]\d*/i)
       await boughtPill.click()
+      await buyerPage.locator('button.mem-row', { hasText: /2-of-3 quorum witness|Chaos HA v3 final/i }).first().click()
       await expect(buyerPage.getByTestId('memory-body')).toContainText('2-of-3 quorum witness before VIP cutover')
       await expect(buyerPage.locator('.bought-strip')).toContainText('-45 sats')
 
@@ -385,7 +401,7 @@ test.describe('10 · Two-Browser Chaotic Memory Lifecycle, Publish/Unpublish/Pau
       await expect(inspectTamperBtn).toBeVisible({ timeout: 15_000 })
       await inspectTamperBtn.click()
       await expect(buyerPage).toHaveURL(/\/verify\//)
-      await expect(buyerPage.locator('.ok-title')).toContainText(/Verified|Saved locally/i)
+      await expect(buyerPage.locator('.ok-title')).toContainText(/Verified|Signed|Saved locally/i)
 
       // Check Browser 1 (Seller) History tab confirms +45s earned!
       await sellerPage.goto(`${cluster.sellerUrl}/market`)

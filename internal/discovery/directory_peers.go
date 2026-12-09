@@ -912,6 +912,9 @@ func (s *Service) LookupCatalogOffers(ctx context.Context, hosts []string) []Ver
 			if off.Exp <= nowMs || off.Exp > maxExpMs || off.PriceSats == 0 || off.Shard == "" {
 				continue
 			}
+			if !strings.HasPrefix(off.WantID, "catalog:") {
+				continue
+			}
 			if bstack.VerifyArtifactRaw(off.Pub, so.Sig, off.DomainTag(), so.RawCBOR) != nil {
 				continue
 			}

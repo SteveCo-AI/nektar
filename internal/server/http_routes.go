@@ -433,6 +433,9 @@ func (a *App) handleDeleteSellListing(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard required"})
 		return
 	}
+	// Deactivate before retiring so RetireSellListing -> AnnounceSelf sees the listing as
+	// inactive (preserving domains for RetirementAd) and does not re-publish a fresh catalog offer.
+	_ = a.mem.DB().SetSellListingActive(shard, false) //nolint:contextcheck // store.DB.SetSellListingActive has no context parameter
 	retiredOffers := 0
 	if a.broker != nil {
 		retiredOffers = a.broker.RetireSellListing(r.Context(), shard)

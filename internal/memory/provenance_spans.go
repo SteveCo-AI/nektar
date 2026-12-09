@@ -3,8 +3,10 @@ package memory
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -46,6 +48,8 @@ type CitedSource struct {
 	SupersededBy   int64  `json:"supersededBy,omitempty"`
 	HistoryCount   int    `json:"historyCount,omitempty"`
 	VerifyAnchor   string `json:"verifyAnchor,omitempty"`
+	MemoryURL      string `json:"memoryUrl,omitempty"`
+	CommitURL      string `json:"commitUrl,omitempty"`
 	TrustTier      string `json:"trustTier,omitempty"`
 	EigenTrustBP   int64  `json:"eigenTrustBp,omitempty"`
 }
@@ -479,14 +483,126 @@ func FormatCiteURL(verifyURL string, sourceIndex int) string {
 	return fmt.Sprintf("%s#cite-%d", verifyURL, sourceIndex)
 }
 
+// OriginFromVerifyURL returns the scheme+host origin (e.g. "http://127.0.0.1:18420")
+// from an absolute verifyURL, or "" for relative / invalid URLs.
+func OriginFromVerifyURL(verifyURL string) string {
+	u, err := url.Parse(strings.TrimSpace(verifyURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+// IsLocalOrigin reports whether origin points at a local loopback daemon (127.0.0.1, localhost, ::1)
+// where Memory Hyperlinks (`/m/<shard>/<seq>`) can open the local Nektar Dashboard directly.
+func IsLocalOrigin(origin string) bool {
+	u, err := url.Parse(strings.TrimSpace(origin))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// ExtractReceiptTokenFromVerifyURL extracts the nektarr1.* (or nektarx1.*) receipt token
+// from either path-based (`.../v1/verify/<tok>`) or fragment-based (`.../#<tok>`) verify URLs.
+func ExtractReceiptTokenFromVerifyURL(verifyURL string) string {
+	raw := strings.TrimSpace(verifyURL)
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil {
+		frag := strings.TrimSpace(u.Fragment)
+		if strings.HasPrefix(frag, "nektarr1.") || strings.HasPrefix(frag, "nektarx1.") {
+			return frag
+		}
+		if _, after, ok := strings.Cut(u.Path, "/verify/"); ok {
+			tok := strings.Trim(after, "/")
+			if tok != "" {
+				return tok
+			}
+		}
+	}
+	return ""
+}
+
+// escapeShardPath URL-escapes each slash-delimited segment of a shard name while preserving `/`
+// separators (e.g. "bought/mainnet-v1" -> "bought/mainnet-v1", "my memory" -> "my%20memory").
+func escapeShardPath(shard string) string {
+	parts := strings.Split(strings.Trim(strings.TrimSpace(shard), "/"), "/")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		out = append(out, url.PathEscape(p))
+	}
+	return strings.Join(out, "/")
+}
+
+// FormatMemoryURL builds a canonical Memory Hyperlink (`/m/<shard>/<seq>`) with optional
+// citation context (`?receipt=<tok>&cite=<N>`) or pinned commit (`?rev=<sha>`).
+// If baseOrigin is empty, a root-relative path (`/m/...`) is returned.
+func FormatMemoryURL(baseOrigin, shard string, seq int64, receiptToken string, citeIdx int, commitHash string) string {
+	escShard := escapeShardPath(shard)
+	if escShard == "" {
+		return ""
+	}
+	prefix := strings.TrimRight(strings.TrimSpace(baseOrigin), "/")
+	p := prefix + "/m/" + escShard
+	if seq > 0 {
+		p += "/" + strconv.FormatInt(seq, 10)
+	}
+	q := url.Values{}
+	if tok := strings.TrimSpace(receiptToken); tok != "" {
+		q.Set("receipt", tok)
+	}
+	if citeIdx > 0 {
+		q.Set("cite", strconv.Itoa(citeIdx))
+	}
+	if rev := strings.TrimSpace(commitHash); rev != "" {
+		q.Set("rev", rev)
+	}
+	if encoded := q.Encode(); encoded != "" {
+		return p + "?" + encoded
+	}
+	return p
+}
+
+// ResolveSpanLinkURL chooses the best click destination for a verified phrase span:
+// on local origins (`127.0.0.1` / `localhost` / relative local links) it returns the direct
+// Memory Hyperlink (`cs.MemoryURL`) so clicking lands immediately on the exact Memory fragment
+// with citation context; on remote/public origins it preserves FormatCiteURL(verifyURL, sourceIndex)
+// so public shares never leak loopback links.
+func ResolveSpanLinkURL(verifyURL string, sourceIndex int, srcByIdx map[int]CitedSource) string {
+	if cs, ok := srcByIdx[sourceIndex]; ok && strings.TrimSpace(cs.MemoryURL) != "" {
+		origin := OriginFromVerifyURL(verifyURL)
+		if origin == "" || IsLocalOrigin(origin) {
+			return cs.MemoryURL
+		}
+	}
+	return FormatCiteURL(verifyURL, sourceIndex)
+}
+
 // BuildLinkedAnswer formats answer as clean standard Markdown where ONLY strictly verified spans
 // become clickable inline links pointing to FormatCiteURL(verifyURL, sourceIndex). Zero HTML tags.
 func BuildLinkedAnswer(answer string, spans []VerifiedSpan, verifyURL string) string {
+	return BuildLinkedAnswerWithSources(answer, spans, nil, verifyURL)
+}
+
+// BuildLinkedAnswerWithSources formats answer as standard Markdown where verified spans link
+// directly to local Memory Hyperlinks (`cs.MemoryURL`) on loopback daemons and fall back to
+// FormatCiteURL(verifyURL, sourceIndex) on public/remote verifiers or when sources are absent.
+func BuildLinkedAnswerWithSources(answer string, spans []VerifiedSpan, sources []CitedSource, verifyURL string) string {
 	if verifyURL == "" || len(spans) == 0 || answer == "" {
 		return answer
 	}
+	srcByIdx := make(map[int]CitedSource, len(sources))
+	for _, s := range sources {
+		srcByIdx[s.Index] = s
+	}
 	var sb strings.Builder
-	sb.Grow(len(answer) + len(spans)*(len(verifyURL)+16))
+	sb.Grow(len(answer) + len(spans)*(len(verifyURL)+24))
 	pos := 0
 	for _, sp := range spans {
 		if sp.Start < pos || sp.End > len(answer) {
@@ -494,7 +610,7 @@ func BuildLinkedAnswer(answer string, spans []VerifiedSpan, verifyURL string) st
 		}
 		sb.WriteString(answer[pos:sp.Start])
 		label := strings.ReplaceAll(strings.ReplaceAll(answer[sp.Start:sp.End], "[", `\[`), "]", `\]`)
-		fmt.Fprintf(&sb, "[%s](%s)", label, FormatCiteURL(verifyURL, sp.SourceIndex))
+		fmt.Fprintf(&sb, "[%s](%s)", label, ResolveSpanLinkURL(verifyURL, sp.SourceIndex, srcByIdx))
 		pos = sp.End
 	}
 	sb.WriteString(answer[pos:])
@@ -502,9 +618,10 @@ func BuildLinkedAnswer(answer string, spans []VerifiedSpan, verifyURL string) st
 }
 
 // BuildReferenceLinkedAnswer formats answer as clean reference-style Markdown (`[verified phrase][1]`
-// plus `[1]: <citeURL> "<title>"` definitions at the bottom). In rich CLI TUIs (Claude Code, Codex,
+// plus `[1]: <targetURL> "<title>"` definitions at the bottom). In rich CLI TUIs (Claude Code, Codex,
 // Gemini CLI, OpenCode), reference links render as underlined clickable phrases without inline URL
-// clutter; in plain-text terminals, prose stays completely readable.
+// clutter; on local daemons phrases link directly to the cited Memory Hyperlink while the footer
+// `verify:` URL preserves standalone receipt verification.
 func BuildReferenceLinkedAnswer(answer string, spans []VerifiedSpan, sources []CitedSource, verifyURL string) string {
 	if verifyURL == "" || len(spans) == 0 || answer == "" {
 		return answer
@@ -514,7 +631,7 @@ func BuildReferenceLinkedAnswer(answer string, spans []VerifiedSpan, sources []C
 		srcByIdx[s.Index] = s
 	}
 	var sb strings.Builder
-	sb.Grow(len(answer) + len(spans)*12 + len(sources)*(len(verifyURL)+32))
+	sb.Grow(len(answer) + len(spans)*12 + len(sources)*(len(verifyURL)+40))
 	pos := 0
 	usedOrder := make([]int, 0, len(sources))
 	usedSeen := make(map[int]bool, len(sources))
@@ -540,7 +657,7 @@ func BuildReferenceLinkedAnswer(answer string, spans []VerifiedSpan, sources []C
 		if i > 0 {
 			sb.WriteByte('\n')
 		}
-		citeURL := FormatCiteURL(verifyURL, idx)
+		citeURL := ResolveSpanLinkURL(verifyURL, idx, srcByIdx)
 		title := ""
 		if cs, ok := srcByIdx[idx]; ok {
 			title = fmt.Sprintf("%s#%d", cs.Shard, cs.Seq)
@@ -622,6 +739,11 @@ func (s *Service) buildCitedSources(
 		}
 		if verifyURL != "" {
 			cs.VerifyAnchor = FormatCiteURL(verifyURL, idx)
+			origin := OriginFromVerifyURL(verifyURL)
+			if origin == "" || IsLocalOrigin(origin) {
+				tok := ExtractReceiptTokenFromVerifyURL(verifyURL)
+				cs.MemoryURL = FormatMemoryURL(origin, ref.Shard, ref.Seq, tok, idx, "")
+			}
 		}
 		if f, err := s.db.GetFragment(ref.Shard, ref.Seq); err == nil {
 			cs.Path = f.Path
@@ -632,6 +754,12 @@ func (s *Service) buildCitedSources(
 			cs.HDP = f.HDP
 			cs.Leaf = f.Leaf
 			cs.CommitHash = shortCommitSHA(f.CommitHash)
+			if cs.CommitHash != "" && verifyURL != "" {
+				origin := OriginFromVerifyURL(verifyURL)
+				if origin == "" || IsLocalOrigin(origin) {
+					cs.CommitURL = FormatMemoryURL(origin, ref.Shard, ref.Seq, "", 0, cs.CommitHash)
+				}
+			}
 			cs.TransitionHash = shortCommitSHA(f.TransitionHash)
 			cs.Level = f.Level
 			cs.Class = f.Class

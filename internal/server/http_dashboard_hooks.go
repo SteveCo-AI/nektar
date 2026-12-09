@@ -288,6 +288,29 @@ type demandProbe struct {
 	sats     uint64
 }
 
+const (
+	claimableCacheTTL    = 60 * time.Second
+	claimableProbeBudget = 2500 * time.Millisecond
+)
+
+func buildClaimableCacheKey(busSeq int64, wants []store.UnmatchedWantRecord, listings []store.SellListing) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "seq=%d|", busSeq)
+	for i, uw := range wants {
+		if i >= 5 {
+			break
+		}
+		fmt.Fprintf(&b, "%s:%d:%s|", uw.WantID, uw.MaxSats, strings.TrimSpace(uw.Query))
+	}
+	for _, l := range listings {
+		if l.Active {
+			b.WriteString(strings.ToLower(l.Shard))
+			b.WriteByte(',')
+		}
+	}
+	return b.String()
+}
+
 func (a *App) buildDashboardClaimable(
 	ctx context.Context,
 	wants []store.UnmatchedWantRecord,
@@ -296,16 +319,28 @@ func (a *App) buildDashboardClaimable(
 	if a.mem == nil || len(wants) == 0 {
 		return []ClaimableMatch{}
 	}
+	var busSeq int64
+	if a.mem.EventBus() != nil {
+		busSeq = a.mem.EventBus().Seq()
+	}
+	cacheKey := buildClaimableCacheKey(busSeq, wants, listings)
+	if a.claimableCache != nil {
+		if cached, ok := a.claimableCache.Get(cacheKey); ok {
+			return cached
+		}
+	}
 	listed := make(map[string]bool, len(listings))
 	for _, l := range listings {
 		if l.Active {
 			listed[strings.ToLower(l.Shard)] = true
 		}
 	}
+	probeCtx, cancel := context.WithTimeout(ctx, claimableProbeBudget)
+	defer cancel()
 	out := make([]ClaimableMatch, 0, 6)
 	seen := make(map[string]bool)
 	for i, uw := range wants {
-		if i >= 5 || len(out) >= 6 {
+		if i >= 5 || len(out) >= 6 || probeCtx.Err() != nil {
 			break
 		}
 		q := strings.TrimSpace(uw.Query)
@@ -313,11 +348,14 @@ func (a *App) buildDashboardClaimable(
 			q = uw.Domain
 		}
 		probe := demandProbe{id: "want:" + uw.WantID, kind: "want", domain: uw.Domain, query: q, sats: uw.MaxSats}
-		if m, ok := a.matchLocalMemoryForDemand(ctx, probe, listed, seen); ok {
+		if m, ok := a.matchLocalMemoryForDemand(probeCtx, probe, listed, seen); ok {
 			out = append(out, m)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].RewardSats > out[j].RewardSats })
+	if a.claimableCache != nil {
+		a.claimableCache.Set(cacheKey, out, claimableCacheTTL)
+	}
 	return out
 }
 

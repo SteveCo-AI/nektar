@@ -128,7 +128,7 @@ func ResolveOrGenerateTokens(dataDir, apiTok, opTok string, requireAuth bool) (h
 func ReadOrCreateTokenFile(path string) (string, bool, error) {
 	if raw, err := os.ReadFile(path); err == nil {
 		if s := strings.TrimSpace(string(raw)); len(s) >= 16 {
-			_ = os.Chmod(path, 0o600)
+			_ = core.HardenSecretFileACL(path)
 			return s, false, nil
 		}
 	} else if !os.IsNotExist(err) {
@@ -164,7 +164,7 @@ func ReadOrCreateTokenFile(path string) (string, bool, error) {
 		_ = os.Remove(path)
 		return "", false, fmt.Errorf("close token %s: %w", path, cErr)
 	}
-	_ = os.Chmod(path, 0o600)
+	_ = core.HardenSecretFileACL(path)
 	return tok, true, nil
 }
 
@@ -180,7 +180,7 @@ func readExistingTokenOnRace(path string, openErr error) (string, error) {
 	if len(s) < 16 {
 		return "", fmt.Errorf("existing token %s is invalid", path)
 	}
-	_ = os.Chmod(path, 0o600)
+	_ = core.HardenSecretFileACL(path)
 	return s, nil
 }
 

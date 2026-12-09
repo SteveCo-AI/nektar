@@ -421,10 +421,19 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 				</div>
 			</div>`, src.Index, src.Index, html.EscapeString(src.Snippet), src.Index, src.Index, src.Index, html.EscapeString(src.Shard), src.Seq)
 		}
+		memHref := memory.FormatMemoryURL("", src.Shard, src.Seq, ver.ReceiptToken, src.Index, "")
+		openMemLink := ""
+		if canEdit && memHref != "" {
+			openMemLink = fmt.Sprintf(
+				`<a class="btn-link accent" href="%s">Open in Memory →</a><button type="button" class="btn-link js-copy-link" data-idx="%d" data-href="%s">Copy link</button>`,
+				html.EscapeString(memHref), src.Index, html.EscapeString(memHref),
+			)
+		}
 		fmt.Fprintf(&sourcesHTML, `<div class="src" id="cite-%d" data-shard="%s" data-seq="%d">
 			<div class="src-top">
 				<div><span class="src-title">%s</span>%s%s</div>
 				<div class="src-actions">
+					%s
 					<button class="btn-link js-hist-toggle" data-idx="%d" data-shard="%s" data-seq="%d">%s</button>
 					%s
 				</div>
@@ -436,6 +445,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		</div>`,
 			src.Index, html.EscapeString(src.Shard), src.Seq,
 			html.EscapeString(src.Label), authorBadge, supTag,
+			openMemLink,
 			src.Index, html.EscapeString(src.Shard), src.Seq, html.EscapeString(histLabel),
 			editBtn,
 			highlightMatchedHTML(src.Snippet, src.MatchedText),
@@ -452,6 +462,10 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		"sources": ver.Sources,
 		"canEdit": canEdit,
 	})
+	dashLink := ""
+	if canEdit {
+		dashLink = `<a class="btn-link accent" href="/">Dashboard →</a>`
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -466,7 +480,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 <style>%s</style></head><body>
 <div class="top">
   <div class="brand-row">%s<h1 class="title">nektar Receipt</h1></div>
-  <div style="display:flex;align-items:center;gap:.65rem"><span class="status %s"><span class="sdot"></span>%s</span>%s</div>
+  <div style="display:flex;align-items:center;gap:.85rem"><span class="status %s"><span class="sdot"></span>%s</span>%s%s</div>
 </div>
 %s
 <div class="section" id="ans-card">
@@ -501,7 +515,7 @@ func (a *App) renderVerifyInspectorHTML(w http.ResponseWriter, r *http.Request, 
 		html.EscapeString(ver.Reason),
 		verifyInspectorCSS,
 		nektarBrandSVG,
-		html.EscapeString(verdict), html.EscapeString(verdictLabel), zkPill,
+		html.EscapeString(verdict), html.EscapeString(verdictLabel), zkPill, dashLink,
 		banners.String(),
 		renderDottedAnswerHTML(answer, ver.VerifiedSpans),
 		len(ver.Sources),
@@ -795,6 +809,16 @@ const verifyInspectorJS = `
   });
   document.querySelectorAll('.js-edit-save').forEach(btn=>{
     btn.addEventListener('click', ()=>window.saveEdit(parseInt(btn.dataset.idx,10), btn.dataset.shard, parseInt(btn.dataset.seq,10)));
+  });
+  document.querySelectorAll('.js-copy-link').forEach(btn=>{
+    btn.addEventListener('click', ()=>{
+      const full = new URL(btn.dataset.href || '/', location.origin).href;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(full).catch(()=>{});
+      }
+      const toast = document.getElementById('toast-' + btn.dataset.idx);
+      if (toast) toast.textContent = 'Memory link copied: ' + full;
+    });
   });
 })();
 `

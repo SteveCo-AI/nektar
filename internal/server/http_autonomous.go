@@ -43,7 +43,7 @@ func (a *App) handleDistillRun(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) handleReputationGet(w http.ResponseWriter, r *http.Request) {
 	ontID := strings.TrimSpace(r.URL.Query().Get("ontologyId"))
-	writeJSON(w, http.StatusOK, a.buildReputationPayload(ontID))
+	writeJSON(w, http.StatusOK, a.buildReputationPayload(ontID, true))
 }
 
 func (a *App) handleReputationRate(w http.ResponseWriter, r *http.Request) {
@@ -140,7 +140,17 @@ func (a *App) handleReputationOutcome(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "reputation": row})
 }
 
-func (a *App) buildReputationPayload(ontologyID string) map[string]any {
+func trustMapKeys(m map[string]bool) []string {
+	var out []string
+	for p, ok := range m {
+		if ok {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (a *App) buildReputationPayload(ontologyID string, includeTokens bool) map[string]any {
 	selfPub := ""
 	if a.broker != nil {
 		selfPub = a.broker.PubHex()
@@ -164,6 +174,10 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 	atts, _ := a.mem.DB().ListReputationAttestations(ontologyID, 50)
 	if atts == nil {
 		atts = []store.ReputationAttestationRow{}
+	} else if !includeTokens {
+		for i := range atts {
+			atts[i].Token = ""
+		}
 	}
 	outcomes, _ := a.mem.DB().ListDealOutcomes(25)
 	if outcomes == nil {
@@ -181,31 +195,11 @@ func (a *App) buildReputationPayload(ontologyID string) map[string]any {
 
 	var trusted, sandbox, priority, slashed, untrusted []string
 	if eval != nil {
-		for p, ok := range eval.TrustedSellers {
-			if ok {
-				trusted = append(trusted, p)
-			}
-		}
-		for p, ok := range eval.SandboxSellers {
-			if ok {
-				sandbox = append(sandbox, p)
-			}
-		}
-		for p, ok := range eval.PriorityBuyers {
-			if ok {
-				priority = append(priority, p)
-			}
-		}
-		for p, ok := range eval.SybilOrSlashed {
-			if ok {
-				slashed = append(slashed, p)
-			}
-		}
-		for p, ok := range eval.SybilOrUntrusted {
-			if ok {
-				untrusted = append(untrusted, p)
-			}
-		}
+		trusted = trustMapKeys(eval.TrustedSellers)
+		sandbox = trustMapKeys(eval.SandboxSellers)
+		priority = trustMapKeys(eval.PriorityBuyers)
+		slashed = trustMapKeys(eval.SybilOrSlashed)
+		untrusted = trustMapKeys(eval.SybilOrUntrusted)
 	}
 	return map[string]any{
 		"ontologyId":       ont,
@@ -258,7 +252,7 @@ func (a *App) buildDashboardAutonomous(_ context.Context, cutoff24h int64) dashb
 			"today":   todayEcon,
 			"allTime": allEcon,
 		},
-		reputation: a.buildReputationPayload(""),
+		reputation: a.buildReputationPayload("", false),
 		distill: map[string]any{
 			"distilledCount":   distilledCount,
 			"quarantinedCount": quarantinedCount,

@@ -606,7 +606,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	sources := s.buildCitedSources(ctx, rcp.FragmentRefs, gf.fetchedTexts, verifyURL, in.PrivateMode, gf.supCache, nil)
 	spans := ComputeVerifiedSpans(answer, report.Kept, sources, in.PrivateMode)
 	attachMatchedTextToSources(sources, spans)
-	linkedAnswer := BuildLinkedAnswer(answer, spans, verifyURL)
+	linkedAnswer := BuildLinkedAnswerWithSources(answer, spans, sources, verifyURL)
 	refLinkedAnswer := BuildReferenceLinkedAnswer(answer, spans, sources, verifyURL)
 	traceText := BuildReasoningTraceText(report, sources, verifyURL, in.PrivateMode)
 

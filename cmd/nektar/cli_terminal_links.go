@@ -81,8 +81,25 @@ func RenderTerminalHyperlink(label, targetURL string, styled bool) string {
 // underline + OSC 8 clickable hyperlinks pointing to FormatCiteURL(verifyURL, sourceIndex).
 // Unverified phrasing stays completely unstyled. When styled is false, returns plain answer.
 func RenderTerminalGroundedAnswer(answer string, spans []memory.VerifiedSpan, verifyURL string, styled bool) string {
+	return RenderTerminalGroundedAnswerWithSources(answer, spans, nil, verifyURL, styled)
+}
+
+// RenderTerminalGroundedAnswerWithSources renders answer with OSC 8 hyperlinks that jump
+// directly to local Memory Hyperlinks (cs.MemoryURL) when available, falling back cleanly
+// to FormatCiteURL(verifyURL, sourceIndex) for remote/public verifier URLs.
+func RenderTerminalGroundedAnswerWithSources(
+	answer string,
+	spans []memory.VerifiedSpan,
+	sources []memory.CitedSource,
+	verifyURL string,
+	styled bool,
+) string {
 	if !styled || strings.TrimSpace(verifyURL) == "" || len(spans) == 0 || answer == "" {
 		return answer
+	}
+	srcByIdx := make(map[int]memory.CitedSource, len(sources))
+	for _, s := range sources {
+		srcByIdx[s.Index] = s
 	}
 	ordered := make([]memory.VerifiedSpan, len(spans))
 	copy(ordered, spans)
@@ -100,7 +117,8 @@ func RenderTerminalGroundedAnswer(answer string, spans []memory.VerifiedSpan, ve
 			continue
 		}
 		sb.WriteString(answer[pos:sp.Start])
-		citeURL := sanitizeOSC8URL(memory.FormatCiteURL(verifyURL, sp.SourceIndex))
+		targetURL := memory.ResolveSpanLinkURL(verifyURL, sp.SourceIndex, srcByIdx)
+		citeURL := sanitizeOSC8URL(targetURL)
 		phrase := answer[sp.Start:sp.End]
 		if citeURL != "" {
 			sb.WriteString(osc8StartPrefix)
@@ -131,6 +149,7 @@ type cliAskPayload struct {
 	Footer          string                `json:"footer"`
 	TruthNote       string                `json:"truthNote"`
 	VerifiedSpans   []memory.VerifiedSpan `json:"verifiedSpans"`
+	Sources         []memory.CitedSource  `json:"sources"`
 }
 
 func runAskQuery(q, memName, scope, dataDir, netName string) (any, error) {
@@ -170,7 +189,7 @@ func printAskMarkdown(parsed cliAskPayload) {
 
 func printAskTerminal(parsed cliAskPayload) {
 	styled := ShouldUseTerminalLinks(os.Stdout)
-	fmt.Println(RenderTerminalGroundedAnswer(parsed.Answer, parsed.VerifiedSpans, parsed.VerifyURL, styled))
+	fmt.Println(RenderTerminalGroundedAnswerWithSources(parsed.Answer, parsed.VerifiedSpans, parsed.Sources, parsed.VerifyURL, styled))
 	if parsed.ReceiptToken == "" {
 		fmt.Println("\n(ungrounded — no receipt token emitted)")
 		return

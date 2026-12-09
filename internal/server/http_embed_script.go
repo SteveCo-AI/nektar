@@ -29,7 +29,20 @@ const nektarProvenanceEmbedJS = `(function(){
   window.__nektarProvenanceLoaded = true;
 
   var VERIFY_RE = /^(https?:\/\/[^\/]+)\/v1\/verify\/(nektarr1\.[A-Za-z0-9_-]{16,})(?:#cite-(\d+))?$/;
+  var MEMORY_LINK_RE = /^(https?:\/\/[^\/]+)\/m\/.+[?&]receipt=(nektarr1\.[A-Za-z0-9_-]{16,})/;
   var cache = new Map();
+
+  function parseNektarHref(href){
+    if (!href) return null;
+    var m = VERIFY_RE.exec(href);
+    if (m) return { origin: m[1], token: m[2], citeIdx: m[3] || '' };
+    var mm = MEMORY_LINK_RE.exec(href);
+    if (mm){
+      var citeM = /[?&]cite=(\d+)/.exec(href);
+      return { origin: mm[1], token: mm[2], citeIdx: citeM ? citeM[1] : '' };
+    }
+    return null;
+  }
 
   function esc(s){
     return String(s||'').replace(/[&<>"']/g,function(c){
@@ -150,11 +163,13 @@ const nektarProvenanceEmbedJS = `(function(){
       var srcHTML = sources.map(function(s){
         var isHL = citeIdx && String(s.index) === String(citeIdx);
         var histURL = origin + '/v1/lineage/' + encodeURIComponent(s.shard) + '/' + s.seq;
+        var memURL = s.memoryUrl || (origin + '/m/' + encodeURIComponent(s.shard) + '/' + s.seq + '?receipt=' + encodeURIComponent(token) + '&cite=' + s.index);
         var aTag = s.author ? '<span class="author">' + (s.authorVerified ? '✓ ' : '') + esc(s.author) + '</span>' : '';
         var supTag = s.supersededBy ? '<span class="tag">updated</span>' : '';
         return '<div class="src' + (isHL ? ' hl' : '') + '" id="d-cite-' + s.index + '">'
           + '<div class="row"><div><strong>' + esc(s.label || s.shard) + '</strong>' + aTag + supTag + '</div>'
-          + '<a class="link" href="' + esc(histURL) + '" target="_blank" rel="noopener">History' + (s.historyCount > 1 ? ' (' + s.historyCount + ')' : '') + ' ↗</a></div>'
+          + '<div class="row" style="gap:10px"><a class="link" style="color:var(--amber)" href="' + esc(memURL) + '" target="_blank" rel="noopener">Open in Memory →</a>'
+          + '<a class="link" href="' + esc(histURL) + '" target="_blank" rel="noopener">History' + (s.historyCount > 1 ? ' (' + s.historyCount + ')' : '') + ' ↗</a></div></div>'
           + '<div style="margin-top:5px;color:var(--ink2)">' + hlMatch(s.snippet, s.matchedText) + '</div>'
           + '</div>';
       }).join('') || '<div class="mut" style="padding:10px 0">Private or ZK-redacted receipt.</div>';
@@ -192,10 +207,10 @@ const nektarProvenanceEmbedJS = `(function(){
 
   function enhanceLink(a){
     if (a.dataset.nektarEnhanced) return;
-    var m = VERIFY_RE.exec(a.href || '');
-    if (!m) return;
+    var parsed = parseNektarHref(a.href || '');
+    if (!parsed) return;
     a.dataset.nektarEnhanced = '1';
-    var origin = m[1], token = m[2], citeIdx = m[3] || '';
+    var origin = parsed.origin, token = parsed.token, citeIdx = parsed.citeIdx || '';
     a.style.textDecoration = 'none';
     a.style.color = 'inherit';
     a.style.borderBottom = '1.5px dotted #f7991b';
@@ -240,7 +255,7 @@ const nektarProvenanceEmbedJS = `(function(){
   function scan(root){
     if (!root || !root.querySelectorAll) return;
     if (root.tagName === 'A') enhanceLink(root);
-    root.querySelectorAll('a[href*="/v1/verify/nektarr1."]').forEach(enhanceLink);
+    root.querySelectorAll('a[href*="/v1/verify/nektarr1."], a[href*="/m/"][href*="receipt=nektarr1."]').forEach(enhanceLink);
   }
 
   function init(){

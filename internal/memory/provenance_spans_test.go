@@ -103,14 +103,20 @@ func TestProvenanceSpansStrictWordsOnly(t *testing.T) {
 			t.Fatalf("AI unverified guess was erroneously marked as strict verified word: %+v", sp)
 		}
 	}
-	if !strings.Contains(ga.LinkedAnswer, "[peanuts]("+ga.VerifyURL+"#cite-1)") {
-		t.Fatalf("expected peanuts linked to #cite-1, got: %s", ga.LinkedAnswer)
+	wantMem1 := FormatMemoryURL("http://127.0.0.1:18420", f1.Shard, f1.Seq, ga.ReceiptToken, 1, "")
+	wantMem2 := FormatMemoryURL("http://127.0.0.1:18420", f2.Shard, f2.Seq, ga.ReceiptToken, 2, "")
+	wantMem3 := FormatMemoryURL("http://127.0.0.1:18420", f3.Shard, f3.Seq, ga.ReceiptToken, 3, "")
+	if ga.Sources[0].MemoryURL != wantMem1 || ga.Sources[0].VerifyAnchor != ga.VerifyURL+"#cite-1" {
+		t.Fatalf("unexpected MemoryURL/VerifyAnchor on source 0: %+v", ga.Sources[0])
 	}
-	if !strings.Contains(ga.LinkedAnswer, "$2,000]("+ga.VerifyURL+"#cite-2)") {
-		t.Fatalf("expected $2,000 phrase linked to #cite-2, got: %s", ga.LinkedAnswer)
+	if !strings.Contains(ga.LinkedAnswer, "[peanuts]("+wantMem1+")") {
+		t.Fatalf("expected peanuts linked to local MemoryURL %s, got: %s", wantMem1, ga.LinkedAnswer)
 	}
-	if !strings.Contains(ga.LinkedAnswer, "[Tokyo on May 10]("+ga.VerifyURL+"#cite-3)") {
-		t.Fatalf("expected Tokyo on May 10 linked to #cite-3, got: %s", ga.LinkedAnswer)
+	if !strings.Contains(ga.LinkedAnswer, "$2,000]("+wantMem2+")") {
+		t.Fatalf("expected $2,000 phrase linked to local MemoryURL %s, got: %s", wantMem2, ga.LinkedAnswer)
+	}
+	if !strings.Contains(ga.LinkedAnswer, "[Tokyo on May 10]("+wantMem3+")") {
+		t.Fatalf("expected Tokyo on May 10 linked to local MemoryURL %s, got: %s", wantMem3, ga.LinkedAnswer)
 	}
 	if strings.Contains(ga.Sources[0].Snippet, "consensus_time(") {
 		t.Fatalf("internal consensus_time atom leaked into Snippet: %q", ga.Sources[0].Snippet)
@@ -118,11 +124,20 @@ func TestProvenanceSpansStrictWordsOnly(t *testing.T) {
 	if strings.Contains(ga.LinkedAnswer, "[$45]") || strings.Contains(ga.LinkedAnswer, "[around $45]") {
 		t.Fatalf("unverified AI guess '$45' MUST NOT be hyperlinked: %s", ga.LinkedAnswer)
 	}
-	if !strings.Contains(ga.RefLinkedAnswer, "[peanuts][1]") || !strings.Contains(ga.RefLinkedAnswer, "[1]: "+ga.VerifyURL+"#cite-1") {
-		t.Fatalf("expected reference-style Markdown link for peanuts, got: %s", ga.RefLinkedAnswer)
+	if !strings.Contains(ga.RefLinkedAnswer, "[peanuts][1]") || !strings.Contains(ga.RefLinkedAnswer, "[1]: "+wantMem1) {
+		t.Fatalf("expected reference-style Markdown link to MemoryURL for peanuts, got: %s", ga.RefLinkedAnswer)
 	}
 	if strings.Contains(ga.RefLinkedAnswer, "[$45]") {
 		t.Fatalf("unverified AI guess '$45' MUST NOT be reference-linked: %s", ga.RefLinkedAnswer)
+	}
+	// Public remote verifier URL MUST never leak 127.0.0.1 Memory Hyperlinks.
+	pubLinked := BuildLinkedAnswerWithSources(ga.Answer, ga.VerifiedSpans, ga.Sources, "https://verify.nektar.run/#"+ga.ReceiptToken)
+	if !strings.Contains(pubLinked, "https://verify.nektar.run/?cite=1#"+ga.ReceiptToken) || strings.Contains(pubLinked, "127.0.0.1") {
+		t.Fatalf("remote public verifyURL must stay on verify host without leaking loopback: %s", pubLinked)
+	}
+	// Nested shard names must escape cleanly while preserving `/` separators.
+	if got := FormatMemoryURL("http://127.0.0.1:18420", "bought/mainnet-v1", 4, "nektarr1.abc", 2, ""); got != "http://127.0.0.1:18420/m/bought/mainnet-v1/4?cite=2&receipt=nektarr1.abc" {
+		t.Fatalf("FormatMemoryURL nested shard = %q", got)
 	}
 	if got := FormatCiteURL("https://verify.nektar.run/#nektarr1.abc", 2); got != "https://verify.nektar.run/?cite=2#nektarr1.abc" {
 		t.Fatalf("FormatCiteURL fragment URL = %q, want ?cite=2#nektarr1.abc", got)

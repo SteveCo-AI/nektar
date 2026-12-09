@@ -29,13 +29,14 @@ func (a *App) buildDashboardReceipts(
 	rcps []store.ReceiptRecord,
 	deals []store.DealRecord,
 	cutoff24h int64,
+	anchoredRecs int,
 ) dashboardReceiptsSection {
 	sec := dashboardReceiptsSection{
 		amounts: make([]uint64, 0, len(rcps)+len(deals)),
 		list:    make([]map[string]any, 0, len(rcps)),
 	}
 	for idx, r := range rcps {
-		sec.list = append(sec.list, a.buildDashboardReceiptRow(ctx, idx, r, cutoff24h, &sec))
+		sec.list = append(sec.list, a.buildDashboardReceiptRow(ctx, idx, r, cutoff24h, anchoredRecs, &sec))
 	}
 	accumulateSettledDealTotals(deals, cutoff24h, &sec)
 	return sec
@@ -47,12 +48,13 @@ func (a *App) buildShardReceipts(ctx context.Context, shard string, limit int) [
 	if err != nil || len(rcps) == 0 {
 		return []map[string]any{}
 	}
+	_, anchoredRecs, _ := a.mem.DB().CountFragments() //nolint:contextcheck // store.DB.CountFragments has no context parameter
 	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
 	sec := dashboardReceiptsSection{
 		list: make([]map[string]any, 0, len(rcps)),
 	}
 	for idx, r := range rcps {
-		sec.list = append(sec.list, a.buildDashboardReceiptRow(ctx, idx, r, cutoff24h, &sec))
+		sec.list = append(sec.list, a.buildDashboardReceiptRow(ctx, idx, r, cutoff24h, anchoredRecs, &sec))
 	}
 	return sec.list
 }
@@ -62,6 +64,7 @@ func (a *App) buildDashboardReceiptRow(
 	idx int,
 	r store.ReceiptRecord,
 	cutoff24h int64,
+	anchoredRecs int,
 	sec *dashboardReceiptsSection,
 ) map[string]any {
 	tok, _ := reasoning.ReceiptToken(r.ReceiptHash)
@@ -86,7 +89,7 @@ func (a *App) buildDashboardReceiptRow(
 	}
 	verdict := "amber"
 	if idx < 20 && tok != "" {
-		verdict = a.cachedVerifyReceiptVerdict(ctx, tok, r.AnchorTxID != "")
+		verdict = a.cachedVerifyReceiptVerdict(ctx, tok, r.AnchorTxID != "", anchoredRecs)
 	}
 	row := map[string]any{
 		"seq":      r.ShardSeq,
@@ -129,8 +132,7 @@ func accumulateSettledDealTotals(deals []store.DealRecord, cutoff24h int64, sec 
 	}
 }
 
-func (a *App) cachedVerifyReceiptVerdict(ctx context.Context, tok string, hasAnchor bool) string {
-	_, anchoredRecs, _ := a.mem.DB().CountFragments() //nolint:contextcheck // store.DB.CountFragments has no context parameter
+func (a *App) cachedVerifyReceiptVerdict(ctx context.Context, tok string, hasAnchor bool, anchoredRecs int) string {
 	cacheKey := fmt.Sprintf("%s:%t", tok, hasAnchor)
 	if entry, ok := a.rcpVerdictCache.Get(cacheKey); ok && entry.anchoredRecs == anchoredRecs {
 		return entry.verdict

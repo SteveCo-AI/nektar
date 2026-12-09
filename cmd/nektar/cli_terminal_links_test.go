@@ -63,4 +63,18 @@ func TestRenderTerminalGroundedAnswerOSC8AndPlain(t *testing.T) {
 	if ShouldUseTerminalLinks(&buf) {
 		t.Fatal("NEKTAR_CLI_LINKS=0 should disable terminal links")
 	}
+
+	// 6. Dual-Link OSC 8: local origins link directly to cs.MemoryURL while remote public origins stay on verify host.
+	localMemURL := "http://127.0.0.1:18420/m/policy/1?cite=1&receipt=nektarr1.abc123"
+	srcs := []memory.CitedSource{
+		{Index: 1, Shard: "policy", Seq: 1, MemoryURL: localMemURL, VerifyAnchor: pathURL + "#cite-1"},
+	}
+	dualLocal := RenderTerminalGroundedAnswerWithSources(ans, spans[:1], srcs, pathURL, true)
+	if !strings.Contains(dualLocal, "\x1b]8;;"+localMemURL+"\x1b\\\x1b[4;33m$500\x1b[0m\x1b]8;;\x1b\\") {
+		t.Fatalf("expected local OSC 8 span to jump to MemoryURL, got %q", dualLocal)
+	}
+	dualRemote := RenderTerminalGroundedAnswerWithSources(ans, spans[:1], srcs, fragURL, true)
+	if strings.Contains(dualRemote, "127.0.0.1") || !strings.Contains(dualRemote, "https://verify.nektar.run/?cite=1#nektarr1.abc123") {
+		t.Fatalf("remote public verifyURL must stay on verify host without leaking 127.0.0.1: %q", dualRemote)
+	}
 }

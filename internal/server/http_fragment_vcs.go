@@ -142,31 +142,39 @@ func computeSimpleLineDiff(prevText, nextText string) []FragmentDiffLine {
 	return out
 }
 
+type fragmentRevisionBuildCtx struct {
+	isOperator    bool
+	activeBranch  string
+	unsettledKeys map[string]bool
+	anchorHeight  map[string]int64
+	commitMeta    map[string]memrepo.CommitObject
+}
+
 // buildFragmentRevisions constructs the chronological revision chain for one fragment from real
 // supersession edges and repo commits (bounded to at most 24 revisions for fast /state serialization).
 func (a *App) buildFragmentRevisions(
 	ctx context.Context,
-	isOperator bool,
 	f store.FragmentRecord,
-	activeBranch string,
-	unsettledKeys map[string]bool,
-	anchorHeight map[string]int64,
+	rc fragmentRevisionBuildCtx,
 ) []FragmentRevisionEntry {
 	chain := a.collectSupersessionChain(f)
-	commitMeta := a.loadCommitMetaMap(ctx, f.Shard)
+	commitMeta := rc.commitMeta
+	if commitMeta == nil {
+		commitMeta = a.loadCommitMetaMap(ctx, f.Shard)
+	}
 	revs := make([]FragmentRevisionEntry, 0, len(chain))
 	prevText := ""
 	prevHash := ""
 	for idx, rec := range chain {
-		restricted := !isOperator && (rec.Level > 0 || strings.HasPrefix(rec.Shard, "repo-") || strings.HasPrefix(rec.Shard, "code-"))
-		txt := a.dashboardFeedText(ctx, isOperator, restricted, rec)
+		restricted := !rc.isOperator && (rec.Level > 0 || strings.HasPrefix(rec.Shard, "repo-") || strings.HasPrefix(rec.Shard, "code-"))
+		txt := a.dashboardFeedText(ctx, rc.isOperator, restricted, rec)
 		bKey := fmt.Sprintf("%s#%d", rec.Shard, rec.BatchN)
-		settled := rec.BatchN >= 0 && rec.AnchorTxID != "" && !unsettledKeys[bKey]
+		settled := rec.BatchN >= 0 && rec.AnchorTxID != "" && !rc.unsettledKeys[bKey]
 		hash := rec.CommitHash
 		if hash == "" {
 			hash = rec.HDP
 		}
-		branch := activeBranch
+		branch := rc.activeBranch
 		msg := fmt.Sprintf("Revision v%d", idx+1)
 		if idx == 0 {
 			msg = "Initial memory"
@@ -193,7 +201,7 @@ func (a *App) buildFragmentRevisions(
 			Author:      author,
 			Timestamp:   rec.CreatedAt,
 			AnchorTxID:  rec.AnchorTxID,
-			BlockHeight: anchorHeight[bKey],
+			BlockHeight: rc.anchorHeight[bKey],
 			Settled:     settled,
 			Diff:        computeSimpleLineDiff(prevText, txt),
 		})

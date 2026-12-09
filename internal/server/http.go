@@ -121,7 +121,9 @@ type App struct {
 	skillExecInserts  atomic.Uint64
 	skillExecPruning  atomic.Bool
 	skillExecPruneAt  atomic.Int64
+	stateSF           singleflight.Group
 	stateCache        *ttlCache[stateCacheKey, map[string]any]
+	claimableCache    *ttlCache[string, []ClaimableMatch]
 
 	metricsSF    singleflight.Group
 	metricsCache *ttlCache[string, []byte]
@@ -337,6 +339,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		rcpVerdictCache:   newTTLCache[string, cachedReceiptVerdict](512),
 		skillExecMemCache: newTTLCache[string, cachedSkillExecEntry](4096),
 		stateCache:        newTTLCache[stateCacheKey, map[string]any](8),
+		claimableCache:    newTTLCache[string, []ClaimableMatch](16),
 		metricsCache:    newTTLCache[string, []byte](4),
 		tickerCache:     newTTLCache[string, CommodityTickerResponse](256),
 		pairCodes:       make(map[string]pairTicket),

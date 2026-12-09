@@ -465,6 +465,8 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 	if dataDir != "" {
 		candidates := []string{
 			filepath.Join(dataDir, "wallet", "wallet.sqlite"),
+			filepath.Join(dataDir, "http-token"),
+			filepath.Join(dataDir, "operator-token"),
 			filepath.Join(dataDir, "workflows.key"),
 			filepath.Join(dataDir, "api-tokens.json"),
 			filepath.Join(dataDir, "handle-recovery.json"),

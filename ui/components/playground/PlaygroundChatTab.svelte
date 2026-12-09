@@ -21,6 +21,8 @@
   interface Props {
     s: State
     dockSummary: DockRollupSummary
+    scopedMemory?: string
+    onClearScopedMemory?: () => void
     marketEnabled: boolean
     theme: ResolvedTheme
     mcpReady: boolean
@@ -37,6 +39,8 @@
   let {
     s,
     dockSummary,
+    scopedMemory = '',
+    onClearScopedMemory,
     marketEnabled,
     theme,
     mcpReady,
@@ -132,6 +136,8 @@
     try {
       if (mode === 'local') {
         const tCall = performance.now()
+        const rpcArgs: Record<string, unknown> = { question: q, scope }
+        if (scopedMemory) rpcArgs.memory = scopedMemory
         const rpc = await mcpJsonRpc<{
           structuredContent?: Record<string, unknown>
           content?: Array<{ type?: string; text?: string }>
@@ -139,7 +145,7 @@
           'tools/call',
           {
             name: 'groundedAnswer',
-            arguments: { question: q, scope }
+            arguments: rpcArgs
           },
           turnId
         )
@@ -234,6 +240,7 @@
         question: q,
         mode,
         scope,
+        notebook: scopedMemory || undefined,
         clientLabel
       })
 
@@ -390,6 +397,16 @@
           {/if}
           →
         </button>
+        {#if scopedMemory}
+          <span class="sep" aria-hidden="true">·</span>
+          <span class="pf-item mono xs" data-testid="playground-scoped-memory">
+            <span class="dot ok"></span>
+            Memory: <strong class="amber">{prettyMemoryName(scopedMemory)}</strong>
+            {#if onClearScopedMemory}
+              <button type="button" class="mini-act" onclick={onClearScopedMemory} aria-label="Clear memory scope">×</button>
+            {/if}
+          </span>
+        {/if}
       </div>
     </div>
 

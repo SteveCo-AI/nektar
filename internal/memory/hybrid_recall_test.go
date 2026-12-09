@@ -248,6 +248,78 @@ func TestHybridRecallDoesNotAlterCapsuleOrDAGHashes(t *testing.T) {
 	}
 }
 
+type countingQueryEmbedder struct {
+	inner      vector.Embedder
+	queryCalls int
+}
+
+func (c *countingQueryEmbedder) ModelID() string { return c.inner.ModelID() }
+func (c *countingQueryEmbedder) Dims() int       { return c.inner.Dims() }
+func (c *countingQueryEmbedder) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	return c.inner.Embed(ctx, texts)
+}
+func (c *countingQueryEmbedder) EmbedTyped(ctx context.Context, kind vector.EmbedKind, texts []string) ([][]float32, error) {
+	if kind == vector.KindQuery {
+		c.queryCalls++
+	}
+	return c.inner.Embed(ctx, texts)
+}
+
+func TestRecallAllShardsCachesQueryEmbedding(t *testing.T) {
+	ctx := context.Background()
+	ce := &countingQueryEmbedder{inner: vector.NewHashEmbedder(128)}
+	svc := newHybridTestService(t, ce)
+
+	for _, sh := range []string{"alpha", "beta", "gamma", "delta", "epsilon"} {
+		if _, err := svc.Remember(ctx, RememberInput{
+			Shard:  sh,
+			Text:   fmt.Sprintf("Shard %s stores BSV Merkle SPV anchor receipts for audit verification.", sh),
+			Public: true,
+		}); err != nil {
+			t.Fatalf("Remember %s: %v", sh, err)
+		}
+	}
+
+	_, hits, err := svc.RecallAllShards(ctx, RecallInput{
+		Query:                "BSV Merkle SPV anchor receipts",
+		AllowUnanchoredDraft: true,
+		Limit:                5,
+	})
+	if err != nil {
+		t.Fatalf("RecallAllShards: %v", err)
+	}
+	if len(hits) == 0 {
+		t.Fatal("expected RecallAllShards to return hits across shards")
+	}
+	if ce.queryCalls != 1 {
+		t.Fatalf("expected exactly 1 query embedding call across 5 shards + global pass, got %d", ce.queryCalls)
+	}
+
+	// Repeating the same query must reuse the cached query vector (0 additional calls).
+	if _, _, err := svc.RecallAllShards(ctx, RecallInput{
+		Query:                "BSV Merkle SPV anchor receipts",
+		AllowUnanchoredDraft: true,
+		Limit:                5,
+	}); err != nil {
+		t.Fatalf("second RecallAllShards: %v", err)
+	}
+	if ce.queryCalls != 1 {
+		t.Fatalf("expected cached query vector on repeat RecallAllShards, got %d calls", ce.queryCalls)
+	}
+
+	// A distinct query must compute a fresh query vector once.
+	if _, _, err := svc.RecallAllShards(ctx, RecallInput{
+		Query:                "audit verification",
+		AllowUnanchoredDraft: true,
+		Limit:                5,
+	}); err != nil {
+		t.Fatalf("distinct RecallAllShards: %v", err)
+	}
+	if ce.queryCalls != 2 {
+		t.Fatalf("expected 2 total query embedding calls after distinct query, got %d", ce.queryCalls)
+	}
+}
+
 func BenchmarkHybridRecallRRF(b *testing.B) {
 	ctx := context.Background()
 	db, err := store.Open(":memory:")

@@ -4,6 +4,8 @@
     BoxCatalogItem,
     DockClient,
     FeedFragment,
+    MemoryDeepLink,
+    MemoryDeepLinkAction,
     PlaygroundTab,
     PulseSignal,
     StageLens,
@@ -21,6 +23,7 @@
   import { downloadReceiptBundle, operatorJSON, postJSON, proveReceiptBundle } from '../lib/api'
   import { canSignWithBrc100 } from '../lib/custodyZk'
   import { agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
+  import { buildLensHref, buildMemoryHref } from '../lib/router'
   import type { ResolvedTheme } from '../lib/theme'
   import ThreadPanel from './ThreadPanel.svelte'
   import ReceiptXRay from './ReceiptXRay.svelte'
@@ -35,6 +38,8 @@
     lens: StageLens
     playgroundTab?: PlaygroundTab
     playgroundTabSeq?: number
+    playgroundMemory?: string
+    memoryDeepLink?: MemoryDeepLink | null
     marketEnabled: boolean
     theme: ResolvedTheme
     notebookFilter: string
@@ -45,9 +50,13 @@
     incomingCapsule: File | null
     incomingReceiptFile: File | null
     onClearVerifyToken: () => void
+    onClearMemoryDeepLink?: () => void
     onClearIncoming: () => void
     onNotebookFilterChange: (nb: string) => void
     onSelectLens: (l: StageLens) => void
+    onNavigateUrl?: (href: string, replace?: boolean) => void
+    onPlaygroundTabChange?: (tab: PlaygroundTab) => void
+    onPlaygroundMemoryChange?: (shard: string) => void
     onOpenAppsSheet: () => void
     onOpenWalletSheet: () => void
     onOpenSettingsSheet: () => void
@@ -64,6 +73,8 @@
     lens,
     playgroundTab = 'chat',
     playgroundTabSeq = 0,
+    playgroundMemory = '',
+    memoryDeepLink = null,
     marketEnabled,
     theme,
     notebookFilter,
@@ -74,9 +85,13 @@
     incomingCapsule,
     incomingReceiptFile,
     onClearVerifyToken,
+    onClearMemoryDeepLink,
     onClearIncoming,
     onNotebookFilterChange,
     onSelectLens,
+    onNavigateUrl,
+    onPlaygroundTabChange,
+    onPlaygroundMemoryChange,
     onOpenAppsSheet,
     onOpenWalletSheet,
     onOpenSettingsSheet,
@@ -88,11 +103,31 @@
 
   let selected = $state<ThreadNode>(null)
   let history = $state<ThreadNode[]>([])
+  let hydratedFact = $state<FeedFragment | null>(null)
+  let activeDeepLink = $state<MemoryDeepLink | null>(null)
+  let hydrateReqId = 0
 
-  function selectNode(next: ThreadNode, push = false) {
+  function selectNode(next: ThreadNode, push = false, skipUrlSync = false) {
     if (push && selected) history = [...history, selected]
     else if (!push) history = []
     selected = next
+    if (!skipUrlSync && next?.kind === 'fact') {
+      if (
+        activeDeepLink &&
+        (activeDeepLink.shard !== next.shard || (activeDeepLink.seq && activeDeepLink.seq !== next.seq))
+      ) {
+        activeDeepLink = null
+      }
+      onNavigateUrl?.(
+        buildMemoryHref({
+          shard: next.shard,
+          seq: next.seq,
+          receipt: activeDeepLink?.receipt,
+          cite: activeDeepLink?.cite,
+          rev: activeDeepLink?.rev
+        })
+      )
+    }
   }
 
   function goBack() {
@@ -100,6 +135,9 @@
     const prev = history[history.length - 1]
     history = history.slice(0, -1)
     selected = prev
+    if (prev?.kind === 'fact') {
+      onNavigateUrl?.(buildMemoryHref({ shard: prev.shard, seq: prev.seq }))
+    }
   }
 
   const notebooks = $derived(buildNotebooks(s))
@@ -162,8 +200,8 @@
     const g2 = list.find((r) => r.token && r.zkTier === 'gear2_groth16')
     return [
       spv?.token ? { id: 'spv', label: 'Standard SPV', token: spv.token } : null,
-      g1?.token ? { id: 'g1', label: 'Gear 1 · PLONK', token: g1.token } : null,
-      g2?.token ? { id: 'g2', label: 'Gear 2 · Groth16', token: g2.token } : null
+      s.zk?.enabled && g1?.token ? { id: 'g1', label: 'Gear 1 · PLONK (Exp)', token: g1.token } : null,
+      s.zk?.enabled && g2?.token ? { id: 'g2', label: 'Gear 2 · Groth16 (Exp)', token: g2.token } : null
     ].filter((x): x is { id: string; label: string; token: string } => Boolean(x))
   })
 
@@ -251,14 +289,48 @@
     if (lens === lastLens && (selected !== null || lens !== 'memories')) return
     lastLens = lens
     history = []
-    if (lens === 'memories' && visibleFacts.length > 0) {
+    if (lens === 'memories' && !memoryDeepLink && !activeDeepLink && selected === null && visibleFacts.length > 0) {
       selected = { kind: 'fact', shard: visibleFacts[0].fact.shard, seq: visibleFacts[0].fact.seq }
     } else if (lens === 'market') {
       void loadBoxes()
       selected = null
-    } else {
+    } else if (lens !== 'memories') {
       selected = null
     }
+  })
+
+  let lastHandledDeepLinkNonce = 0
+  $effect(() => {
+    if (!memoryDeepLink || memoryDeepLink.nonce === lastHandledDeepLinkNonce) return
+    lastHandledDeepLinkNonce = memoryDeepLink.nonce
+    void openMemoryInWorkspace(memoryDeepLink.shard, memoryDeepLink.seq, {
+      receipt: memoryDeepLink.receipt,
+      cite: memoryDeepLink.cite,
+      rev: memoryDeepLink.rev,
+      quote: memoryDeepLink.quote,
+      action: memoryDeepLink.action,
+      fromRev: memoryDeepLink.fromRev,
+      toRev: memoryDeepLink.toRev,
+      fromPopstate: true
+    })
+  })
+
+  // Keep older hydrated fragments fresh whenever SSE mutations arrive (edit, anchor, restore).
+  let lastHydratePulseSeq = 0
+  $effect(() => {
+    const pSeq = pulse?.seq ?? 0
+    if (!pSeq || pSeq === lastHydratePulseSeq || !hydratedFact) return
+    lastHydratePulseSeq = pSeq
+    const sh = hydratedFact.shard
+    const sq = hydratedFact.seq
+    void fetch(`/v1/memory-fragment?shard=${encodeURIComponent(sh)}&seq=${sq}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { ok?: boolean; entry?: FeedFragment } | null) => {
+        if (j?.ok && j.entry && hydratedFact?.shard === sh && hydratedFact?.seq === sq) {
+          hydratedFact = j.entry
+        }
+      })
+      .catch(() => {})
   })
 
   $effect(() => {
@@ -687,20 +759,128 @@
     onSelectLens('market')
   }
 
-  function openMemoryInWorkspace(shard: string, seq?: number) {
+  type OpenMemoryOpts = {
+    receipt?: string
+    cite?: number
+    rev?: string
+    quote?: string
+    action?: MemoryDeepLinkAction
+    fromRev?: number
+    toRev?: number
+    fromPopstate?: boolean
+  }
+
+  let localDeepLinkNonce = 10_000
+
+  async function openMemoryInWorkspace(shard: string, seq?: number, opts?: OpenMemoryOpts) {
+    const cleanShard = (shard || '').trim()
+    if (!cleanShard) return
+    const switchedLens = lens !== 'memories'
     originFilter = 'all'
-    if (notebookFilter && notebookFilter !== shard) onNotebookFilterChange('')
-    onSelectLens('memories')
-    const list = s.feed ?? []
-    const hit = (seq ? list.find((f) => f.shard === shard && f.seq === seq) : null) ?? list.find((f) => f.shard === shard)
-    if (hit) selectNode({ kind: 'fact', shard: hit.shard, seq: hit.seq })
+    if (notebookFilter && notebookFilter !== cleanShard) onNotebookFilterChange('')
+    if (switchedLens) onSelectLens('memories')
+
+    const nextLink: MemoryDeepLink | null =
+      opts?.receipt || opts?.rev || opts?.quote || opts?.action || opts?.fromRev || opts?.toRev
+        ? {
+            shard: cleanShard,
+            seq,
+            rev: opts.rev,
+            receipt: opts.receipt,
+            cite: opts.cite,
+            quote: opts.quote,
+            action: opts.action,
+            fromRev: opts.fromRev,
+            toRev: opts.toRev,
+            nonce: ++localDeepLinkNonce
+          }
+        : null
+    activeDeepLink = nextLink
+
+    const list = [...(remoteFeed ?? []), ...(s.feed ?? [])]
+    const hit =
+      (seq ? list.find((f) => f.shard === cleanShard && f.seq === seq) : null) ??
+      (!seq ? list.find((f) => f.shard === cleanShard) : null)
+
+    if (hit) {
+      hydratedFact = null
+      selectNode({ kind: 'fact', shard: hit.shard, seq: hit.seq }, false, true)
+      if (!opts?.fromPopstate) {
+        onNavigateUrl?.(
+          buildMemoryHref({
+            shard: hit.shard,
+            seq: hit.seq,
+            receipt: opts?.receipt,
+            cite: opts?.cite,
+            rev: opts?.rev,
+            quote: opts?.quote,
+            action: opts?.action,
+            fromRev: opts?.fromRev,
+            toRev: opts?.toRev
+          }),
+          switchedLens
+        )
+      }
+      return
+    }
+
+    // Fragment is older than the top-60 feed (or shard-only deep link) — hydrate on demand!
+    const reqId = ++hydrateReqId
+    try {
+      const qs = new URLSearchParams({ shard: cleanShard })
+      if (seq && seq > 0) qs.set('seq', String(seq))
+      const r = await fetch(`/v1/memory-fragment?${qs.toString()}`)
+      if (reqId !== hydrateReqId) return
+      if (!r.ok) {
+        onToast(`Memory ${seq ? `${cleanShard}#${seq}` : cleanShard} was not found`, true)
+        return
+      }
+      const j = (await r.json()) as { ok?: boolean; entry?: FeedFragment }
+      if (!j.ok || !j.entry) {
+        onToast(`Memory ${seq ? `${cleanShard}#${seq}` : cleanShard} unavailable`, true)
+        return
+      }
+      hydratedFact = j.entry
+      if (activeDeepLink && !activeDeepLink.seq) {
+        activeDeepLink = { ...activeDeepLink, seq: j.entry.seq }
+      }
+      selectNode({ kind: 'fact', shard: j.entry.shard, seq: j.entry.seq }, false, true)
+      if (!opts?.fromPopstate) {
+        onNavigateUrl?.(
+          buildMemoryHref({
+            shard: j.entry.shard,
+            seq: j.entry.seq,
+            receipt: opts?.receipt,
+            cite: opts?.cite,
+            rev: opts?.rev,
+            quote: opts?.quote,
+            action: opts?.action,
+            fromRev: opts?.fromRev,
+            toRev: opts?.toRev
+          }),
+          switchedLens
+        )
+      }
+    } catch {
+      if (reqId === hydrateReqId) {
+        onToast(`Could not load memory ${cleanShard}`, true)
+      }
+    }
   }
 
   function inspectReceiptInVerify(tok: string) {
     if (!tok) return
+    const switchedLens = lens !== 'verify'
     verifyInput = tok
-    onSelectLens('verify')
+    if (switchedLens) onSelectLens('verify')
+    onNavigateUrl?.(buildLensHref('verify', { verifyToken: tok }), switchedLens)
     void verifyTokenOrJson(tok)
+  }
+
+  function testMemoryInPlayground(shard: string) {
+    onSelectLens('playground')
+    onPlaygroundMemoryChange?.(shard)
+    onToast(`Playground scoped to ${prettyMemoryName(shard)}`)
   }
 
   function isSelected(n: ThreadNode): boolean {
@@ -745,9 +925,12 @@
     {pulse}
     initialTab={playgroundTab}
     initialTabSeq={playgroundTabSeq}
+    scopedMemory={playgroundMemory}
+    onClearScopedMemory={() => onPlaygroundMemoryChange?.('')}
+    onTabChange={onPlaygroundTabChange}
     {marketEnabled}
     {theme}
-    onOpenMemory={openMemoryInWorkspace}
+    onOpenMemory={(sh, seq, opts) => void openMemoryInWorkspace(sh, seq, opts)}
     onInspectReceipt={inspectReceiptInVerify}
     {onOpenAppsSheet}
     {onRefreshDock}
@@ -829,7 +1012,9 @@
         token={externalVerify.token}
         verifyUrl={externalVerify.url}
         stampAnimate
-        onOpenSource={(shard, seq) => openMemoryInWorkspace(shard, seq)}
+        onOpenSource={(shard, seq) =>
+          void openMemoryInWorkspace(shard, seq, { receipt: externalVerify?.token || undefined })
+        }
         {onToast}
       />
     {:else}
@@ -1150,6 +1335,8 @@
       {s}
       {seals}
       node={selected}
+      {hydratedFact}
+      deepLink={activeDeepLink}
       canBack={history.length > 0}
       {marketEnabled}
       {externalVerify}
@@ -1158,7 +1345,16 @@
       onBack={goBack}
       onNavigate={(next) => selectNode(next, true)}
       onOpenShelf={openShelfForShard}
-      onOpenMemory={openMemoryInWorkspace}
+      onOpenMemory={(sh, seq, opts) => void openMemoryInWorkspace(sh, seq, opts)}
+      onInspectReceipt={inspectReceiptInVerify}
+      onTestInPlayground={testMemoryInPlayground}
+      onDismissDeepLink={() => {
+        activeDeepLink = null
+        onClearMemoryDeepLink?.()
+        if (selected?.kind === 'fact') {
+          onNavigateUrl?.(buildMemoryHref({ shard: selected.shard, seq: selected.seq }), true)
+        }
+      }}
       onProveFact={proveFact}
       onAnchorShard={(sh) => anchorShard(sh)}
       {onForgetFact}

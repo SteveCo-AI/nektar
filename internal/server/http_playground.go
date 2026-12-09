@@ -476,7 +476,7 @@ func (tb *Toolbox) groundAndVerifyPlayground(ctx context.Context, opts playgroun
 	if len(spans) == 0 && len(gaRes.VerifiedSpans) > 0 {
 		spans = gaRes.VerifiedSpans
 	}
-	linkedAnswer := memory.BuildLinkedAnswer(answer, spans, verifyURL)
+	linkedAnswer := memory.BuildLinkedAnswerWithSources(answer, spans, rawSources, verifyURL)
 	refLinkedAnswer := memory.BuildReferenceLinkedAnswer(answer, spans, rawSources, verifyURL)
 	footer := gaRes.Footer
 	if footer == "" {

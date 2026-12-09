@@ -2,11 +2,14 @@
   import type {
     FeedFragment,
     FragmentRevision,
+    MemoryBacklink,
+    MemoryDeepLink,
     Receipt,
     RepoBlob,
     RepoCommit,
     RepoTreeEntry,
-    State
+    State,
+    VerifyReceiptPayload
   } from '../lib/types'
   import { operatorFetch, postJSON, proveReceiptBundle } from '../lib/api'
   import {
@@ -21,17 +24,23 @@
   } from '../lib/diff'
   import { agoUnix, decodeInline, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
   import { receiptKey, type FactConnections } from '../lib/graph'
+  import { buildMemoryHref, parseWikiMemoryLinks, splitHighlightedSegments } from '../lib/router'
 
   interface Props {
     s: State
     fact: FeedFragment
     links: FactConnections
+    deepLink?: MemoryDeepLink | null
     marketEnabled: boolean
     proving: boolean
     anchoring: boolean
     onAnchorShard: (shard: string) => Promise<void>
     onProveFact: (f: FeedFragment) => Promise<void>
     onOpenProof: (r: Receipt) => void
+    onOpenMemory?: (shard: string, seq?: number, opts?: { receipt?: string; cite?: number }) => void
+    onInspectReceipt?: (token: string) => void
+    onTestInPlayground?: (shard: string) => void
+    onDismissDeepLink?: () => void
     onOpenShelf: (shard: string) => void
     onForgetFact: (shard: string, seq: number) => void
     onRefresh: () => Promise<void>
@@ -42,12 +51,17 @@
     s,
     fact,
     links,
+    deepLink = null,
     marketEnabled,
     proving,
     anchoring,
     onAnchorShard,
     onProveFact,
     onOpenProof,
+    onOpenMemory,
+    onInspectReceipt,
+    onTestInPlayground,
+    onDismissDeepLink,
     onOpenShelf,
     onForgetFact,
     onRefresh,
@@ -124,10 +138,120 @@
       editing = false
       askOpen = false
       branchFormOpen = false
+      linkMenuOpen = false
       showFiles = false
       showTech = false
     }
   })
+
+  // Deep-link Citation Context, auto-focus (?rev=, ?action=edit|diff), Copy Link menu, and Backlinks
+  let linkMenuOpen = $state(false)
+  let citeReceipt = $state<VerifyReceiptPayload | null>(null)
+  let citeLoading = $state(false)
+  let backlinks = $state<MemoryBacklink[]>([])
+  let lastAppliedLinkNonce = 0
+  let citeReqId = 0
+  let backlinkReqId = 0
+
+  $effect(() => {
+    const tok = deepLink?.receipt?.trim() || ''
+    if (!tok) {
+      citeReceipt = null
+      citeLoading = false
+      return
+    }
+    const id = ++citeReqId
+    citeLoading = true
+    void fetch(`/v1/verify/${encodeURIComponent(tok)}`, { headers: { accept: 'application/json' } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => {
+        if (id === citeReqId && j) citeReceipt = j as VerifyReceiptPayload
+      })
+      .catch(() => {
+        if (id === citeReqId) citeReceipt = null
+      })
+      .finally(() => {
+        if (id === citeReqId) citeLoading = false
+      })
+  })
+
+  $effect(() => {
+    const sh = fact.shard
+    const sq = fact.seq
+    const id = ++backlinkReqId
+    void fetch(`/v1/memory-backlinks?shard=${encodeURIComponent(sh)}&seq=${sq}`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j: { backlinks?: MemoryBacklink[] } | null) => {
+        if (id === backlinkReqId) backlinks = j?.backlinks ?? []
+      })
+      .catch(() => {
+        if (id === backlinkReqId) backlinks = []
+      })
+  })
+
+  $effect(() => {
+    if (!deepLink || deepLink.nonce === lastAppliedLinkNonce) return
+    if (deepLink.shard !== fact.shard || (deepLink.seq && deepLink.seq !== fact.seq)) return
+    lastAppliedLinkNonce = deepLink.nonce
+
+    if (deepLink.rev) {
+      const targetRev = deepLink.rev.toLowerCase()
+      const hit = allRevisions.find(
+        (r) =>
+          (r.commitHash && r.commitHash.toLowerCase().startsWith(targetRev)) ||
+          String(r.rev) === targetRev
+      )
+      if (hit) expandedRev = hit.rev
+    }
+    if (deepLink.action === 'edit') {
+      startEdit()
+    } else if (deepLink.action === 'diff' && allRevisions.length > 1) {
+      compareOpen = true
+      if (deepLink.fromRev && allRevisions.some((r) => r.rev === deepLink.fromRev)) {
+        compareFromRev = deepLink.fromRev
+      }
+      if (deepLink.toRev && allRevisions.some((r) => r.rev === deepLink.toRev)) {
+        compareToRev = deepLink.toRev
+      }
+    }
+  })
+
+  const matchedCiteSource = $derived.by(() => {
+    const srcs = citeReceipt?.sources ?? []
+    if (srcs.length === 0) return null
+    if (deepLink?.cite) {
+      const byIdx = srcs.find((x) => x.index === deepLink.cite)
+      if (byIdx) return byIdx
+    }
+    return srcs.find((x) => x.shard === fact.shard && x.seq === fact.seq) ?? srcs[0] ?? null
+  })
+
+  const highlightedQuote = $derived(
+    (deepLink?.quote || matchedCiteSource?.matchedText || '').trim()
+  )
+
+  const bodySegments = $derived(parseWikiMemoryLinks(fact.text || ''))
+
+  async function copyMemoryLink(kind: 'url' | 'rev' | 'md' | 'wiki') {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420'
+    const baseHref = buildMemoryHref({ origin, shard: fact.shard, seq: fact.seq })
+    let out = baseHref
+    let label = 'Memory link'
+    if (kind === 'rev') {
+      const sha = shortSha(latestRev?.commitHash || fact.commitHash || fact.hdp || '')
+      out = buildMemoryHref({ origin, shard: fact.shard, seq: fact.seq, rev: sha || undefined })
+      label = 'Pinned revision link'
+    } else if (kind === 'md') {
+      out = `[${fact.shard}#${fact.seq}](${baseHref})`
+      label = 'Markdown link'
+    } else if (kind === 'wiki') {
+      out = `[[${fact.shard}#${fact.seq}]]`
+      label = 'Wiki reference'
+    }
+    linkMenuOpen = false
+    await navigator.clipboard.writeText(out).catch(() => {})
+    onToast(`${label} copied`)
+  }
 
   // Sync draft market fields whenever listing changes
   $effect(() => {
@@ -512,11 +636,108 @@
         </button>
       {/if}
 
+      <div class="link-menu-wrap">
+        <button
+          type="button"
+          class="tool-btn"
+          class:on={linkMenuOpen}
+          data-testid="copy-memory-link-btn"
+          aria-expanded={linkMenuOpen}
+          aria-haspopup="menu"
+          onclick={() => (linkMenuOpen = !linkMenuOpen)}
+        >
+          Link ▾
+        </button>
+        {#if linkMenuOpen}
+          <div class="link-pop" role="menu" data-testid="copy-memory-link-menu">
+            <button type="button" role="menuitem" onclick={() => void copyMemoryLink('url')}>
+              <span>Copy Memory link</span>
+              <span class="mut xs mono">/m/{fact.shard}/{fact.seq}</span>
+            </button>
+            <button type="button" role="menuitem" onclick={() => void copyMemoryLink('rev')}>
+              <span>Copy pinned revision link</span>
+              <span class="mut xs mono">?rev={shortSha(latestRev?.commitHash || fact.commitHash || '')}</span>
+            </button>
+            <button type="button" role="menuitem" onclick={() => void copyMemoryLink('md')}>
+              <span>Copy Markdown link</span>
+              <span class="mut xs mono">[{fact.shard}#{fact.seq}](…)</span>
+            </button>
+            <button type="button" role="menuitem" onclick={() => void copyMemoryLink('wiki')}>
+              <span>Copy Wiki ref</span>
+              <span class="mut xs mono">[[{fact.shard}#{fact.seq}]]</span>
+            </button>
+            {#if onTestInPlayground}
+              <button
+                type="button"
+                role="menuitem"
+                onclick={() => {
+                  linkMenuOpen = false
+                  onTestInPlayground?.(fact.shard)
+                }}
+              >
+                <span>Test in Playground</span>
+                <span class="amber xs">→</span>
+              </button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+
       {#if !editing}
         <button type="button" class="tool-btn pri-outline" onclick={startEdit}>Edit</button>
       {/if}
     </div>
   </header>
+
+  <!-- Citation Context Banner (shown when landed via ?receipt=nektarr1...&cite=N or Verify/Playground click) -->
+  {#if deepLink?.receipt}
+    {@const cVerdict = citeReceipt?.verdict || (isSealed ? 'green' : 'amber')}
+    <div class="cite-banner" role="region" aria-label="Citation context" data-testid="citation-context-banner">
+      <div class="cb-top">
+        <div class="cb-left">
+          <span class="cb-dot" class:ok={cVerdict === 'green'} class:amber={cVerdict !== 'green'} aria-hidden="true"></span>
+          <strong>
+            {citeLoading
+              ? 'Verifying citing receipt…'
+              : cVerdict === 'green'
+                ? 'Cited & Verified on BSV'
+                : 'Cited & Verified locally'}
+          </strong>
+          {#if deepLink.cite}
+            <span class="mono xs mut">· Claim #{deepLink.cite}</span>
+          {/if}
+          <span class="mono xs mut">· {shortHash(deepLink.receipt, 12, 6)}</span>
+        </div>
+        <div class="cb-acts">
+          {#if onInspectReceipt}
+            <button
+              type="button"
+              class="text-act accent"
+              onclick={() => onInspectReceipt?.(deepLink.receipt!)}
+            >
+              Inspect receipt →
+            </button>
+          {/if}
+          {#if !editing}
+            <button type="button" class="text-act" onclick={startEdit}>Edit to update</button>
+          {/if}
+          {#if onDismissDeepLink}
+            <button
+              type="button"
+              class="cb-close"
+              aria-label="Dismiss citation banner"
+              onclick={onDismissDeepLink}
+            >
+              ×
+            </button>
+          {/if}
+        </div>
+      </div>
+      {#if citeReceipt?.truthNote}
+        <p class="cb-note xs mut">{citeReceipt.truthNote}</p>
+      {/if}
+    </div>
+  {/if}
 
   <!-- Purchased Provenance Strip (for memories acquired from the Market) -->
   {#if fact.origin === 'bought' && fact.purchase}
@@ -646,7 +867,29 @@
       </div>
     </form>
   {:else}
-    <p class="mem-body">{fact.text}</p>
+    <p class="mem-body" data-testid="memory-body">
+      {#each bodySegments as seg, sIdx (sIdx)}
+        {#if seg.kind === 'link'}
+          <button
+            type="button"
+            class="wiki-chip mono"
+            data-testid="wiki-memory-link"
+            title={`Open ${seg.seq ? `${seg.shard}#${seg.seq}` : seg.shard}`}
+            onclick={() => onOpenMemory?.(seg.shard, seg.seq)}
+          >
+            {seg.text}
+          </button>
+        {:else}
+          {#each splitHighlightedSegments(seg.text, highlightedQuote) as piece, pIdx (pIdx)}
+            {#if piece.highlight}
+              <mark class="cite-mark" data-testid="cited-quote-mark">{piece.text}</mark>
+            {:else}
+              {piece.text}
+            {/if}
+          {/each}
+        {/if}
+      {/each}
+    </p>
   {/if}
 
   <!-- Compare Any Two Revisions Panel -->
@@ -920,6 +1163,24 @@
             <span class="mut">→</span>
           </button>
         {/each}
+      </div>
+    {/if}
+
+    {#if backlinks.length > 0}
+      <div class="backlinks-box" data-testid="memory-backlinks">
+        <span class="bl-kicker xs mut mono">LINKED BY ({backlinks.length})</span>
+        <div class="bl-list">
+          {#each backlinks as bl (`${bl.shard}#${bl.seq}`)}
+            <button
+              type="button"
+              class="bl-item"
+              onclick={() => onOpenMemory?.(bl.shard, bl.seq)}
+            >
+              <span class="bl-ref mono xs amber">{bl.shard}#{bl.seq}</span>
+              <span class="bl-snip xs mut">{bl.snippet}</span>
+            </button>
+          {/each}
+        </div>
       </div>
     {/if}
   </section>
@@ -1801,5 +2062,181 @@
   }
   .mut {
     color: var(--mut);
+  }
+
+  /* Memory Hyperlinks: Copy Link Popover, Citation Context Banner, Wiki Chips, Backlinks */
+  .link-menu-wrap {
+    position: relative;
+  }
+  .link-pop {
+    position: absolute;
+    right: 0;
+    top: calc(100% + 6px);
+    z-index: 30;
+    min-width: 310px;
+    max-width: min(380px, 90vw);
+    background: var(--surf);
+    border: 1px solid var(--line2);
+    border-radius: 10px;
+    padding: 0.35rem;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.32);
+    display: flex;
+    flex-direction: column;
+    gap: 0.14rem;
+  }
+  .link-pop button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.85rem;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-radius: 7px;
+    padding: 0.48rem 0.65rem;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    cursor: pointer;
+    transition: background-color 120ms var(--ease);
+  }
+  .link-pop button > span:first-child {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .link-pop button > span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 165px;
+  }
+  .link-pop button:hover {
+    background: var(--surf2);
+  }
+
+  .cite-banner {
+    background: var(--amber-soft);
+    border: 1px solid rgba(247, 153, 27, 0.34);
+    border-radius: 10px;
+    padding: 0.65rem 0.8rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .cb-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+  }
+  .cb-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+    font-size: var(--text-sm);
+    color: var(--ink);
+  }
+  .cb-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .cb-dot.ok {
+    background: var(--ok);
+  }
+  .cb-dot.amber {
+    background: var(--amber);
+  }
+  .cb-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.65rem;
+  }
+  .cb-close {
+    background: none;
+    border: 0;
+    color: var(--mut);
+    font-size: 15px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0.1rem 0.25rem;
+  }
+  .cb-close:hover {
+    color: var(--ink);
+  }
+  .cb-note {
+    margin: 0;
+    line-height: 1.45;
+  }
+
+  .wiki-chip {
+    display: inline-flex;
+    align-items: center;
+    background: var(--amber-soft);
+    color: var(--amber);
+    border: 1px solid rgba(247, 153, 27, 0.35);
+    border-radius: 6px;
+    padding: 0.05rem 0.42rem;
+    font-size: 0.86em;
+    font-weight: 500;
+    cursor: pointer;
+    vertical-align: baseline;
+    transition: background-color 120ms var(--ease), border-color 120ms var(--ease);
+  }
+  .wiki-chip:hover {
+    background: rgba(247, 153, 27, 0.24);
+    border-color: var(--amber);
+  }
+  .cite-mark {
+    background: rgba(247, 153, 27, 0.24);
+    color: inherit;
+    padding: 0.06rem 0.22rem;
+    border-radius: 4px;
+    border-bottom: 1.5px solid var(--amber);
+  }
+
+  .backlinks-box {
+    margin-top: 0.75rem;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .bl-kicker {
+    letter-spacing: 0.06em;
+  }
+  .bl-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .bl-item {
+    display: flex;
+    align-items: baseline;
+    gap: 0.55rem;
+    width: 100%;
+    text-align: left;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 0.42rem 0.65rem;
+    cursor: pointer;
+    transition: border-color 120ms var(--ease);
+  }
+  .bl-item:hover {
+    border-color: var(--amber);
+  }
+  .bl-ref {
+    flex-shrink: 0;
+    font-weight: 600;
+  }
+  .bl-snip {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 </style>

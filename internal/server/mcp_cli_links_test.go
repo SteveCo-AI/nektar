@@ -107,13 +107,15 @@ func TestMCPGroundedAnswerCapabilityAwareCLILinks(t *testing.T) {
 	if !strings.HasPrefix(verifyURL, "http://127.0.0.1:18420/v1/verify/nektarr1.") {
 		t.Fatalf("expected absolute verifyUrl for CLI clickability, got %q", verifyURL)
 	}
+	tok, _ := cliOut["receiptToken"].(string)
+	wantMemURL := "http://127.0.0.1:18420/m/policy/1?cite=1&receipt=" + tok
 	refLinked, _ := cliOut["refLinkedAnswer"].(string)
-	if !strings.Contains(refLinked, "[1]: "+verifyURL+"#cite-1") {
-		t.Fatalf("expected reference-style citation link in refLinkedAnswer, got: %s", refLinked)
+	if !strings.Contains(refLinked, "[1]: "+wantMemURL) {
+		t.Fatalf("expected reference-style Memory Hyperlink in refLinkedAnswer, got: %s", refLinked)
 	}
 	inlineLinked, _ := cliOut["linkedAnswer"].(string)
-	if !strings.Contains(inlineLinked, "]("+verifyURL+"#cite-1)") {
-		t.Fatalf("expected inline Markdown citation link in linkedAnswer, got: %s", inlineLinked)
+	if !strings.Contains(inlineLinked, "]("+wantMemURL+")") {
+		t.Fatalf("expected inline Markdown Memory Hyperlink in linkedAnswer, got: %s", inlineLinked)
 	}
 
 	// 2. SEP-1865 MCP host WITH io.modelcontextprotocol/ui -> mcp-app mode and no CLI displayHint.

@@ -231,8 +231,8 @@ func TestProxyReasoningContentAndAnthropicNoForge(t *testing.T) {
 	if !strings.Contains(msg.ReasoningContent, "Nektar verified memory trace") || !strings.Contains(msg.ReasoningContent, "Upstream model thought step.") {
 		t.Fatalf("expected merged Nektar + upstream reasoning_content, got: %q", msg.ReasoningContent)
 	}
-	if !strings.Contains(msg.Content, "#cite-1)") {
-		t.Fatalf("expected strict verified word hyperlink in OpenAI content, got: %q", msg.Content)
+	if !strings.Contains(msg.Content, "/m/ops/1?cite=1&receipt=nektarr1.") || !strings.Contains(msg.Content, "verify: http://127.0.0.1:18420/v1/verify/nektarr1.") {
+		t.Fatalf("expected strict verified word Memory Hyperlink + verify footer in OpenAI content, got: %q", msg.Content)
 	}
 
 	// 2. Anthropic proxy: MUST NEVER forge an unsigned thinking block!
@@ -260,8 +260,8 @@ func TestProxyReasoningContentAndAnthropicNoForge(t *testing.T) {
 			t.Fatal("CRITICAL: Anthropic proxy forged an unsigned thinking block!")
 		}
 	}
-	if len(anthOut.Content) == 0 || !strings.Contains(anthOut.Content[0].Text, "#cite-1)") {
-		t.Fatalf("expected clean linked answer on Anthropic proxy, got: %+v", anthOut.Content)
+	if len(anthOut.Content) == 0 || !strings.Contains(anthOut.Content[0].Text, "/m/ops/1?cite=1&receipt=nektarr1.") {
+		t.Fatalf("expected clean Memory Hyperlink answer on Anthropic proxy, got: %+v", anthOut.Content)
 	}
 }
 

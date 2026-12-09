@@ -1287,3 +1287,25 @@ export type ThreadNode =
   | { kind: 'fact'; shard: string; seq: number }
   | { kind: 'proof'; key: string; token?: string }
   | null
+
+export type MemoryDeepLinkAction = 'edit' | 'diff' | 'test'
+
+export type MemoryDeepLink = {
+  shard: string
+  seq?: number
+  rev?: string
+  receipt?: string
+  cite?: number
+  quote?: string
+  action?: MemoryDeepLinkAction
+  fromRev?: number
+  toRev?: number
+  nonce: number
+}
+
+export type MemoryBacklink = {
+  shard: string
+  seq: number
+  snippet: string
+  kind: 'wiki' | 'link'
+}

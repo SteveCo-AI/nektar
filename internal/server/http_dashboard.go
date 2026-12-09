@@ -11,11 +11,15 @@ import (
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
+	"github.com/kryptokrates/nektar/internal/memrepo"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-const maxDashboardSSESubscribers = 64
+const (
+	maxDashboardSSESubscribers = 64
+	dashboardStateCacheTTL     = 2 * time.Second
+)
 
 // BuildDashboardState returns the exact typed `State` JSON expected by `ui/App.svelte`.
 func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[string]any {
@@ -41,7 +45,24 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	if cached, ok := a.stateCache.Get(sKey); ok {
 		return cached
 	}
+	sfKey := fmt.Sprintf("%s|%d|%d|%t|%t", sKey.baseURL, sKey.busSeq, sKey.dashGen, sKey.hasWF, sKey.isOperator)
+	val, _, _ := a.stateSF.Do(sfKey, func() (any, error) { //nolint:contextcheck // singleflight shares state snapshot across concurrent callers
+		if cached, ok := a.stateCache.Get(sKey); ok {
+			return cached, nil
+		}
+		sfCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		built := a.buildDashboardStateUncached(sfCtx, baseURL, isOp)
+		a.stateCache.Set(sKey, built, dashboardStateCacheTTL)
+		return built, nil
+	})
+	if out, ok := val.(map[string]any); ok {
+		return out
+	}
+	return a.buildDashboardStateUncached(ctx, baseURL, isOp)
+}
 
+func (a *App) buildDashboardStateUncached(ctx context.Context, baseURL string, isOp bool) map[string]any {
 	cutoff24h := time.Now().Add(-24 * time.Hour).Unix()
 	shards, _ := a.mem.ListUserShards()                //nolint:contextcheck // memory.Service.ListUserShards has no context parameter
 	totalRecs, anchoredRecs, _ := a.mem.DB().CountFragments() //nolint:contextcheck // store.DB has no context parameter
@@ -51,7 +72,7 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 	policies, _ := a.mem.DB().ListOperatorPolicies()   //nolint:contextcheck // store.DB has no context parameter
 	pendingApprs, _ := a.mem.DB().ListPendingApprovals() //nolint:contextcheck // store.DB has no context parameter
 
-	rcpSec := a.buildDashboardReceipts(ctx, rcps, deals, cutoff24h)
+	rcpSec := a.buildDashboardReceipts(ctx, rcps, deals, cutoff24h, anchoredRecs)
 	polSec := a.buildDashboardPolicies(policies)
 	netSec := a.buildDashboardMarketAndNet(ctx, listings)
 	autoSec := a.buildDashboardAutomation(ctx, deals, listings, pendingApprs)
@@ -156,7 +177,6 @@ func (a *App) BuildDashboardState(ctx context.Context, baseURL string) map[strin
 		TotalNotebooks: len(repos),
 		SpentToday:     spentToday,
 	})
-	a.stateCache.Set(sKey, out, 200*time.Millisecond)
 	return out
 }
 
@@ -363,6 +383,7 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 		}
 	}
 	boughtMap := buildBoughtProvenanceMap(a.mem.DB())
+	commitMetaByShard := make(map[string]map[string]memrepo.CommitObject, 8)
 	feedRows := make([]map[string]any, 0, len(frags))
 	for _, f := range frags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
@@ -377,7 +398,18 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 			branches = []string{"main"}
 		}
 		origin, purch := fragmentOriginAndPurchase(f.Shard, "", boughtMap)
-		revs := a.buildFragmentRevisions(ctx, isOperator, f, activeBranch, unsettledKeys, anchorHeight)
+		cMeta, hasCM := commitMetaByShard[f.Shard]
+		if !hasCM {
+			cMeta = a.loadCommitMetaMap(ctx, f.Shard)
+			commitMetaByShard[f.Shard] = cMeta
+		}
+		revs := a.buildFragmentRevisions(ctx, f, fragmentRevisionBuildCtx{
+			isOperator:    isOperator,
+			activeBranch:  activeBranch,
+			unsettledKeys: unsettledKeys,
+			anchorHeight:  anchorHeight,
+			commitMeta:    cMeta,
+		})
 		row := map[string]any{
 			"shard":        f.Shard,
 			"seq":          f.Seq,
@@ -518,6 +550,176 @@ func (a *App) collectDashboardFeedFragments(ctx context.Context, isOp bool, memN
 		}
 	}
 	return out
+}
+
+// handleDashboardFragment hydrates a single Memory fragment (`GET /v1/memory-fragment?shard=<shard>&seq=<seq>`)
+// with full revision/branch/anchor metadata so deep links (`/m/<shard>/<seq>`) work reliably even for older
+// fragments outside the top-60 dashboard feed.
+func (a *App) handleDashboardFragment(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	shard := strings.TrimSpace(r.URL.Query().Get("shard"))
+	if shard == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard query parameter is required"})
+		return
+	}
+	cc, hasCaller := CallerAuthFromContext(ctx)
+	isOp := !hasCaller || cc.IsOperator || (a.cfg.APIToken == "" && a.cfg.OperatorToken == "")
+	if err := memory.ValidateShardName(shard, isOp); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	var seq int64
+	if rawSeq := strings.TrimSpace(r.URL.Query().Get("seq")); rawSeq != "" {
+		parsed, err := strconv.ParseInt(rawSeq, 10, 64)
+		if err != nil || parsed <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid seq parameter"})
+			return
+		}
+		seq = parsed
+	}
+
+	var frag store.FragmentRecord
+	var found bool
+	if seq > 0 {
+		if f, err := a.mem.DB().GetFragment(shard, seq); err == nil {
+			frag = f
+			found = true
+		}
+	} else {
+		if recent, err := a.mem.DB().ListRecentShardFragments(shard, 1); err == nil && len(recent) > 0 {
+			frag = recent[0]
+			found = true
+		}
+	}
+	if !found || frag.Forgotten {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory fragment not found"})
+		return
+	}
+
+	repos, _ := a.mem.ListRepos(ctx)
+	rows := a.formatDashboardFeedRows(ctx, isOp, []store.FragmentRecord{frag}, repos)
+	if len(rows) == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "memory fragment unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":    true,
+		"entry": rows[0],
+	})
+}
+
+// handleDashboardBacklinks returns other Memories whose plaintext explicitly references
+// `[[shard#seq]]`, `[[shard]]`, or `/m/<shard>/<seq>` (strictly honoring operator clearance).
+func (a *App) handleDashboardBacklinks(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	shard := strings.TrimSpace(r.URL.Query().Get("shard"))
+	if shard == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "shard query parameter is required"})
+		return
+	}
+	cc, hasCaller := CallerAuthFromContext(ctx)
+	isOp := !hasCaller || cc.IsOperator || (a.cfg.APIToken == "" && a.cfg.OperatorToken == "")
+	if err := memory.ValidateShardName(shard, isOp); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	var seq int64
+	if rawSeq := strings.TrimSpace(r.URL.Query().Get("seq")); rawSeq != "" {
+		if parsed, err := strconv.ParseInt(rawSeq, 10, 64); err == nil && parsed > 0 {
+			seq = parsed
+		}
+	}
+
+	type backlinkHit struct {
+		Shard   string `json:"shard"`
+		Seq     int64  `json:"seq"`
+		Snippet string `json:"snippet"`
+		Kind    string `json:"kind"` // wiki | link
+	}
+	patterns := buildBacklinkPatterns(shard, seq)
+	recent, _ := a.mem.DB().ListRecentFragments(300)
+	hits := make([]backlinkHit, 0, 8)
+	for _, f := range recent {
+		if f.Forgotten || (f.Shard == shard && (seq == 0 || f.Seq == seq)) {
+			continue
+		}
+		if isInternalSkillShard(f.Shard, "") {
+			continue
+		}
+		txt := a.dashboardFeedText(ctx, isOp, !isOp && f.Level > 0, f)
+		if txt == "" || strings.HasPrefix(txt, "[redacted") || strings.HasPrefix(txt, "[encrypted") {
+			continue
+		}
+		low := strings.ToLower(txt)
+		kind := matchBacklinkKind(low, patterns)
+		if kind == "" {
+			continue
+		}
+		hits = append(hits, backlinkHit{
+			Shard:   f.Shard,
+			Seq:     f.Seq,
+			Snippet: shortStr(strings.TrimSpace(txt), 140),
+			Kind:    kind,
+		})
+		if len(hits) >= 20 {
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"shard":     shard,
+		"seq":       seq,
+		"backlinks": hits,
+	})
+}
+
+type backlinkPattern struct {
+	needle string
+	kind   string
+}
+
+func buildBacklinkPatterns(shard string, seq int64) []backlinkPattern {
+	sLow := strings.ToLower(strings.TrimSpace(shard))
+	out := []backlinkPattern{
+		{needle: "[[" + sLow + "]]", kind: "wiki"},
+		{needle: "[[" + sLow + "|", kind: "wiki"},
+	}
+	if seq > 0 {
+		seqStr := strconv.FormatInt(seq, 10)
+		out = append(out,
+			backlinkPattern{needle: "[[" + sLow + "#" + seqStr + "]]", kind: "wiki"},
+			backlinkPattern{needle: "[[" + sLow + "#" + seqStr + "|", kind: "wiki"},
+			backlinkPattern{needle: "/m/" + sLow + "/" + seqStr, kind: "link"},
+		)
+	}
+	return out
+}
+
+func matchBacklinkKind(lowText string, patterns []backlinkPattern) string {
+	for _, p := range patterns {
+		idx := strings.Index(lowText, p.needle)
+		if idx < 0 {
+			continue
+		}
+		if p.kind == "link" {
+			// Guard against prefix collisions like /m/policy/10 matching /m/policy/1.
+			for offset := idx; offset >= 0; {
+				after := offset + len(p.needle)
+				if after >= len(lowText) || lowText[after] < '0' || lowText[after] > '9' {
+					return p.kind
+				}
+				nextRel := strings.Index(lowText[after:], p.needle)
+				if nextRel < 0 {
+					break
+				}
+				offset = after + nextRel
+			}
+			continue
+		}
+		return p.kind
+	}
+	return ""
 }
 
 func (a *App) handleDashboardSSE(w http.ResponseWriter, r *http.Request) {

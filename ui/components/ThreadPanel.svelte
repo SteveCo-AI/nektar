@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     FeedFragment,
+    MemoryDeepLink,
     Receipt,
     State,
     ThreadNode,
@@ -18,6 +19,8 @@
     s: State
     seals: SealRecord[]
     node: ThreadNode
+    hydratedFact?: FeedFragment | null
+    deepLink?: MemoryDeepLink | null
     canBack: boolean
     marketEnabled: boolean
     externalVerify: { data: VerifyReceiptPayload; token: string; url: string } | null
@@ -26,7 +29,10 @@
     onBack: () => void
     onNavigate: (next: ThreadNode) => void
     onOpenShelf: (shard: string) => void
-    onOpenMemory: (shard: string, seq?: number) => void
+    onOpenMemory: (shard: string, seq?: number, opts?: { receipt?: string; cite?: number }) => void
+    onInspectReceipt: (token: string) => void
+    onTestInPlayground: (shard: string) => void
+    onDismissDeepLink?: () => void
     onProveFact: (f: FeedFragment) => Promise<void>
     onAnchorShard: (shard: string) => Promise<void>
     onForgetFact: (shard: string, seq: number) => void
@@ -38,6 +44,8 @@
     s,
     seals,
     node,
+    hydratedFact = null,
+    deepLink = null,
     canBack,
     marketEnabled,
     externalVerify,
@@ -47,6 +55,9 @@
     onNavigate,
     onOpenShelf,
     onOpenMemory,
+    onInspectReceipt,
+    onTestInPlayground,
+    onDismissDeepLink,
     onProveFact,
     onAnchorShard,
     onForgetFact,
@@ -57,9 +68,15 @@
   let verifyPayload = $state<VerifyReceiptPayload | null>(null)
   let verifyLoading = $state(false)
 
-  const activeFact = $derived(
-    node?.kind === 'fact' ? (s.feed ?? []).find((f) => f.shard === node.shard && f.seq === node.seq) ?? null : null
-  )
+  const activeFact = $derived.by(() => {
+    if (node?.kind !== 'fact') return null
+    const fromFeed = (s.feed ?? []).find((f) => f.shard === node.shard && f.seq === node.seq)
+    if (fromFeed) return fromFeed
+    if (hydratedFact && hydratedFact.shard === node.shard && hydratedFact.seq === node.seq) {
+      return hydratedFact
+    }
+    return null
+  })
   const activeReceipt = $derived(
     node?.kind === 'proof' ? (s.receipts?.list ?? []).find((r) => receiptKey(r) === node.key) ?? null : null
   )
@@ -99,12 +116,17 @@
       {s}
       fact={activeFact}
       links={factLinks}
+      deepLink={deepLink && deepLink.shard === activeFact.shard && (!deepLink.seq || deepLink.seq === activeFact.seq) ? deepLink : null}
       {marketEnabled}
       {proving}
       {anchoring}
       {onAnchorShard}
       {onProveFact}
       onOpenProof={openProofFromTree}
+      {onOpenMemory}
+      {onInspectReceipt}
+      {onTestInPlayground}
+      {onDismissDeepLink}
       {onOpenShelf}
       {onForgetFact}
       {onRefresh}
@@ -123,7 +145,9 @@
           verifyUrl={resolvedVerify.url}
           borderless
           stampAnimate
-          onOpenSource={(shard, seq) => onOpenMemory(shard, seq)}
+          onOpenSource={(shard, seq) =>
+            onOpenMemory(shard, seq, { receipt: resolvedVerify.token || undefined })
+          }
           {onToast}
         />
       {:else if activeReceipt}

@@ -23,6 +23,8 @@
     pulse?: PulseSignal | null
     initialTab?: PlaygroundTab
     initialTabSeq?: number
+    scopedMemory?: string
+    onClearScopedMemory?: () => void
     onTabChange?: (tab: PlaygroundTab) => void
     marketEnabled: boolean
     theme: ResolvedTheme
@@ -41,6 +43,8 @@
     pulse = null,
     initialTab = 'chat',
     initialTabSeq = 0,
+    scopedMemory = '',
+    onClearScopedMemory,
     onTabChange,
     marketEnabled,
     theme,
@@ -289,7 +293,7 @@
           class="verify-quick-btn"
           disabled={verifyingTarget !== ''}
           onclick={() => {
-            activeTab = 'docks'
+            selectTab('docks')
             void runDockVerify('all')
           }}
         >
@@ -306,6 +310,8 @@
         <PlaygroundChatTab
           {s}
           {dockSummary}
+          {scopedMemory}
+          {onClearScopedMemory}
           {marketEnabled}
           {theme}
           {mcpReady}
@@ -313,7 +319,7 @@
           {mcpAppResourceUri}
           {onOpenMemory}
           {onInspectReceipt}
-          onOpenDocksTab={() => (activeTab = 'docks')}
+          onOpenDocksTab={() => selectTab('docks')}
           {onAskMarket}
           {onRefresh}
           {onToast}

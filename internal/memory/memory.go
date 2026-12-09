@@ -231,6 +231,8 @@ type Service struct {
 	vecModelID             string
 	vecHasSkippedPrivate   bool
 	vecLastPrivateRetry    time.Time
+	queryVecMu             sync.Mutex
+	queryVecCache          map[string]cachedQueryVec
 	backfillMu             sync.Mutex
 	backfillState          EmbeddingBackfillStatus
 	backfillWake           chan struct{}

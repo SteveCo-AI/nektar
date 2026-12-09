@@ -1,7 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import type { DockClient, MarketTapeEvent, PlaygroundTab, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
+  import type {
+    DockClient,
+    MarketTapeEvent,
+    MemoryDeepLink,
+    PlaygroundTab,
+    PulseSignal,
+    StageLens,
+    State,
+    UtilitySheet
+  } from './lib/types'
   import { fmtSats } from './lib/format'
+  import { buildLensHref, parseAppRoute } from './lib/router'
   import { fetchAuthMode, operatorFetch, operatorJSON, registerOperatorPrompter, unlockLoopbackBrc100, type AuthModeInfo } from './lib/api'
   import {
     applyTheme,
@@ -45,6 +55,9 @@
   let lens = $state<StageLens>('memories')
   let playgroundTab = $state<PlaygroundTab>('chat')
   let playgroundTabSeq = $state(0)
+  let playgroundMemory = $state('')
+  let memoryDeepLink = $state<MemoryDeepLink | null>(null)
+  let deepLinkNonce = 0
   let sheet = $state<UtilitySheet>('none')
   let notebookFilter = $state('')
   let hashVerifyToken = $state('')
@@ -153,12 +166,76 @@
 
   const actionDeps = { showToast, askConfirm, load }
 
-  function readHashToken() {
-    const raw = decodeURIComponent((window.location.hash || '').replace(/^#/, '').trim())
-    if (raw.startsWith('nektarr1.') || raw.startsWith('nektarx1.')) {
-      hashVerifyToken = raw
-      lens = 'verify'
+  function pushAppUrl(href: string, replace = false) {
+    if (typeof window === 'undefined' || !href) return
+    const cur = window.location.pathname + window.location.search + window.location.hash
+    if (cur === href) return
+    try {
+      if (replace) window.history.replaceState(null, '', href)
+      else window.history.pushState(null, '', href)
+    } catch {}
+  }
+
+  function navigateLens(next: StageLens, replace = false) {
+    sheet = 'none'
+    lens = next
+    if (next !== 'memories') {
+      memoryDeepLink = null
     }
+    pushAppUrl(
+      buildLensHref(next, {
+        playgroundTab: next === 'playground' ? playgroundTab : undefined,
+        verifyToken: next === 'verify' && hashVerifyToken ? hashVerifyToken : undefined
+      }),
+      replace
+    )
+  }
+
+  function syncFromLocation() {
+    if (typeof window === 'undefined') return
+    const route = parseAppRoute(window.location.pathname, window.location.search, window.location.hash)
+    sheet = 'none'
+    if (route.kind === 'memory') {
+      lens = 'memories'
+      memoryDeepLink = {
+        shard: route.shard,
+        seq: route.seq,
+        rev: route.rev,
+        receipt: route.receipt,
+        cite: route.cite,
+        quote: route.quote,
+        action: route.action,
+        fromRev: route.fromRev,
+        toRev: route.toRev,
+        nonce: ++deepLinkNonce
+      }
+      if (!route.seq) notebookFilter = route.shard
+      return
+    }
+    memoryDeepLink = null
+    if (route.kind === 'verify') {
+      lens = 'verify'
+      if (route.token) hashVerifyToken = route.token
+      return
+    }
+    if (route.kind === 'playground') {
+      lens = 'playground'
+      playgroundMemory = route.memory ?? ''
+      if (route.tab) {
+        playgroundTab = route.tab
+        playgroundTabSeq += 1
+      }
+      return
+    }
+    if (route.kind === 'market') {
+      lens = 'market'
+      return
+    }
+    if (route.kind === 'metrics') {
+      lens = 'metrics'
+      return
+    }
+    lens = 'memories'
   }
 
   async function toggleBrc100() {
@@ -336,7 +413,7 @@
 
   onMount(() => {
     registerOperatorPrompter(promptOperator)
-    readHashToken()
+    syncFromLocation()
     const unsubSystemTheme = subscribeSystemTheme(() => {
       if (themePref === 'system') {
         resolvedTheme = applyTheme('system')
@@ -344,7 +421,8 @@
         resolvedTheme = resolveTheme(themePref)
       }
     })
-    window.addEventListener('hashchange', readHashToken)
+    window.addEventListener('hashchange', syncFromLocation)
+    window.addEventListener('popstate', syncFromLocation)
     const onVisibility = () => {
       if (document.visibilityState === 'visible' && !needsAuth) {
         scheduleLoad()
@@ -367,7 +445,8 @@
     })()
     return () => {
       unsubSystemTheme()
-      window.removeEventListener('hashchange', readHashToken)
+      window.removeEventListener('hashchange', syncFromLocation)
+      window.removeEventListener('popstate', syncFromLocation)
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('focus', onFocus)
       es?.close()
@@ -411,10 +490,7 @@
       theme={resolvedTheme}
       onToggleTheme={toggleTheme}
       onToggleBrc100={() => void toggleBrc100()}
-      onSelectLens={(next) => {
-        lens = next
-        sheet = 'none'
-      }}
+      onSelectLens={(next) => navigateLens(next)}
       onToggleSheet={(next) => (sheet = next)}
       onOpenPalette={() => (paletteOpen = true)}
     />
@@ -453,6 +529,8 @@
         {lens}
         {playgroundTab}
         {playgroundTabSeq}
+        {playgroundMemory}
+        {memoryDeepLink}
         {marketEnabled}
         theme={resolvedTheme}
         {notebookFilter}
@@ -463,13 +541,26 @@
         {incomingCapsule}
         {incomingReceiptFile}
         onClearVerifyToken={() => (hashVerifyToken = '')}
+        onClearMemoryDeepLink={() => (memoryDeepLink = null)}
         onClearIncoming={() => {
           incomingFiles = []
           incomingCapsule = null
           incomingReceiptFile = null
         }}
         onNotebookFilterChange={(nb) => (notebookFilter = nb)}
-        onSelectLens={(l) => (lens = l)}
+        onSelectLens={(l) => navigateLens(l)}
+        onNavigateUrl={(href, replace) => pushAppUrl(href, replace)}
+        onPlaygroundTabChange={(tab) => {
+          playgroundTab = tab
+          pushAppUrl(buildLensHref('playground', { playgroundTab: tab }))
+        }}
+        onPlaygroundMemoryChange={(sh) => {
+          playgroundMemory = sh
+          pushAppUrl(
+            sh ? `/playground?tab=chat&memory=${encodeURIComponent(sh)}` : buildLensHref('playground', { playgroundTab }),
+            true
+          )
+        }}
         onOpenAppsSheet={() => (sheet = 'apps')}
         onOpenWalletSheet={() => (sheet = 'wallet')}
         onOpenSettingsSheet={() => (sheet = 'settings')}
@@ -500,6 +591,7 @@
               playgroundTab = 'docks'
               playgroundTabSeq += 1
               lens = 'playground'
+              pushAppUrl(buildLensHref('playground', { playgroundTab: 'docks' }))
             }}
             onToast={showToast}
           />

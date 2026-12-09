@@ -529,6 +529,8 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 		writeJSON(w, http.StatusOK, a.BuildDashboardState(r.Context(), requestBaseURL(r)))
 	})))
 	mux.Handle("GET /v1/feed", a.withAuth(http.HandlerFunc(a.handleDashboardFeed)))
+	mux.Handle("GET /v1/memory-fragment", a.withAuth(http.HandlerFunc(a.handleDashboardFragment)))
+	mux.Handle("GET /v1/memory-backlinks", a.withAuth(http.HandlerFunc(a.handleDashboardBacklinks)))
 	mux.Handle("GET /events", a.withAuth(http.HandlerFunc(a.handleDashboardSSE)))
 
 	serveUI := func(w http.ResponseWriter, r *http.Request) {
@@ -541,13 +543,21 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Path != "/" {
-			http.FileServer(http.FS(uiSub)).ServeHTTP(w, r)
+		p := r.URL.Path
+		if isDashboardSPARoute(p) {
+			serveEmbeddedIndex(w, uiSub)
 			return
 		}
-		serveEmbeddedIndex(w, uiSub)
+		http.FileServer(http.FS(uiSub)).ServeHTTP(w, r)
 	}
 	mux.HandleFunc("GET /assets/", serveUI)
 	mux.HandleFunc("HEAD /assets/", serveUI)
 	mux.HandleFunc("/", serveUI)
+}
+
+func isDashboardSPARoute(p string) bool {
+	if p == "/" || p == "/memories" || p == "/playground" || p == "/market" || p == "/telemetry" || p == "/m" {
+		return true
+	}
+	return strings.HasPrefix(p, "/m/") || strings.HasPrefix(p, "/verify/")
 }

@@ -277,6 +277,59 @@ func (s *Service) evictFragmentVector(shard string, seq int64) {
 	}
 }
 
+const (
+	queryVecCacheMaxEntries = 128
+	queryVecCacheTTL        = 10 * time.Minute
+)
+
+type cachedQueryVec struct {
+	vec       []float32
+	expiresAt time.Time
+}
+
+func (s *Service) embedQueryCached(ctx context.Context, emb vector.Embedder, query string) []float32 {
+	q := strings.TrimSpace(query)
+	if emb == nil || q == "" {
+		return nil
+	}
+	key := emb.ModelID() + "\x00" + q
+	now := time.Now()
+	s.queryVecMu.Lock()
+	if s.queryVecCache != nil {
+		if ent, ok := s.queryVecCache[key]; ok && now.Before(ent.expiresAt) {
+			s.queryVecMu.Unlock()
+			return ent.vec
+		}
+	}
+	s.queryVecMu.Unlock()
+
+	eCtx, cancel := context.WithTimeout(ctx, embedQueryTimeout)
+	defer cancel()
+	vecs, err := vector.EmbedWithKind(eCtx, emb, vector.KindQuery, []string{q})
+	if err != nil || len(vecs) == 0 || len(vecs[0]) == 0 {
+		return nil
+	}
+	vec := vecs[0]
+
+	s.queryVecMu.Lock()
+	if s.queryVecCache == nil {
+		s.queryVecCache = make(map[string]cachedQueryVec, 32)
+	}
+	if len(s.queryVecCache) >= queryVecCacheMaxEntries {
+		for k, v := range s.queryVecCache {
+			if now.After(v.expiresAt) {
+				delete(s.queryVecCache, k)
+			}
+		}
+		if len(s.queryVecCache) >= queryVecCacheMaxEntries {
+			s.queryVecCache = make(map[string]cachedQueryVec, 32)
+		}
+	}
+	s.queryVecCache[key] = cachedQueryVec{vec: vec, expiresAt: now.Add(queryVecCacheTTL)}
+	s.queryVecMu.Unlock()
+	return vec
+}
+
 func (s *Service) searchVectorCandidates(
 	ctx context.Context,
 	shard string,
@@ -289,10 +342,8 @@ func (s *Service) searchVectorCandidates(
 	if emb == nil || idx == nil || idx.Len() == 0 || strings.TrimSpace(query) == "" {
 		return nil, nil
 	}
-	eCtx, cancel := context.WithTimeout(ctx, embedQueryTimeout)
-	defer cancel()
-	vecs, err := vector.EmbedWithKind(eCtx, emb, vector.KindQuery, []string{query})
-	if err != nil || len(vecs) == 0 || len(vecs[0]) == 0 {
+	queryVec := s.embedQueryCached(ctx, emb, query)
+	if len(queryVec) == 0 {
 		return nil, nil
 	}
 	s.vecMu.RLock()
@@ -325,7 +376,7 @@ func (s *Service) searchVectorCandidates(
 			return true
 		}
 	}
-	hits := idx.Search(vecs[0], limit, allowFn)
+	hits := idx.Search(queryVec, limit, allowFn)
 	if len(hits) == 0 {
 		return nil, nil
 	}

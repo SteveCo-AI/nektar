@@ -27,7 +27,7 @@ Never keep treasury funds on an unattended hot agent node.
 
 ---
 
-## 2. Mainnet Pre-Flight Checks (`nektar check-mainnet`)
+## 2. Mainnet Pre-Flight Checks (`nektar doctor --mainnet --strict`)
 
 Verify your PoW header witness quorum, settlement broadcaster, and conservative `SpendGuard` caps before funding a canary node:
 
@@ -46,13 +46,12 @@ export NEKTAR_MAX_SPEND_SATS_PER_DAY=10000
 export NEKTAR_WALLET_PROFILE="standard"
 ```
 
-Verify the gate (including live PoW witness quorum) before starting any daemon:
+Verify the gate (including live PoW witness quorum, secret ACLs, SpendGuard, and ARC broadcaster health) before running live trades:
 
 ```bash
-nektar check-mainnet -live
-# Expected exit 0:
-# live PoW header quorum OK: tip=<height> (...)
-# mainnet gates OK: >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (...) configured
+nektar doctor --mainnet --strict
+# Expected exit 0 (verdict=green):
+#   [PASS] spv_header_sync, arc_broadcaster, spend_guard, workflows, secret_file_acls, zk_prover (off by default)
 ```
 
 ---
@@ -183,7 +182,7 @@ For Phase 3 (Gear 2 on-chain Groth16 `NektarGrothClaimMainnet`), run the `>=3`-c
 ## 6. Go / No-Go Mainnet Checklist
 
 - [ ] `go test -count=1 ./...` all packages green
-- [ ] `nektar check-mainnet -live` exits `0` with `>=2` distinct-origin PoW witnesses at live mainnet tip
+- [ ] `nektar doctor --mainnet --strict` exits `0` with `>=2` distinct-origin PoW witnesses at live mainnet tip
 - [ ] Embedded `workflows.sqlite` durable runtime active (`nektar doctor` shows `workflows` GREEN)
 - [ ] `NEKTAR_OPERATOR_PUBKEY` pinned to off-box cold key (`nektar doctor` shows `operator_custody` GREEN)
 - [ ] SpendGuard caps conservative (`NEKTAR_MAX_FEE_SATS_PER_TX <= 2000`, `NEKTAR_MAX_SPEND_SATS_PER_DAY <= 10000`)

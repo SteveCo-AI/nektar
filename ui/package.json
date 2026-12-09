@@ -15,6 +15,9 @@
   "knip": {
     "entry": [
       "lib/*.test.ts"
+    ],
+    "ignoreBinaries": [
+      "go"
     ]
   },
   "devDependencies": {

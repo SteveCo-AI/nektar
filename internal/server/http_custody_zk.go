@@ -282,7 +282,7 @@ func (a *App) handleWalletBrc100Connect(w http.ResponseWriter, r *http.Request) 
 	}
 
 	ch := a.mem.Chain()
-	var probe nwallet.DesktopProbeResult
+	var probe nwallet.DesktopProbeStatus
 	if ch.Network() != "memory" && ch.Network() != "regtest" {
 		probe = nwallet.ProbeDesktopWallet(r.Context(), endpoint)
 	}

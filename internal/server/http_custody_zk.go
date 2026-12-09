@@ -281,8 +281,11 @@ func (a *App) handleWalletBrc100Connect(w http.ResponseWriter, r *http.Request) 
 		provider = "Metanet Desktop"
 	}
 
-	probe := nwallet.ProbeDesktopWallet(r.Context(), endpoint)
 	ch := a.mem.Chain()
+	var probe nwallet.DesktopProbeResult
+	if ch.Network() != "memory" && ch.Network() != "regtest" {
+		probe = nwallet.ProbeDesktopWallet(r.Context(), endpoint)
+	}
 	nowMs := time.Now().UnixMilli()
 	var sess brc100SessionRecord
 

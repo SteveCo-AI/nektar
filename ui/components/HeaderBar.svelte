@@ -417,15 +417,6 @@
     border-color: var(--line2);
     color: var(--amber);
   }
-  .ico-dot {
-    position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--amber);
-  }
   .kbd-btn {
     height: 28px;
     padding: 0 0.48rem;

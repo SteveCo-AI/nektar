@@ -1398,8 +1398,8 @@
           </div>
         {/if}
 
-        <!-- Origin Scope & Clearance Filter -->
-        <div class="origin-bar" role="group" aria-label="Filter memories by origin and clearance">
+        <!-- Origin Scope & Visibility Filter -->
+        <div class="origin-bar" role="group" aria-label="Filter memories by origin and visibility">
           <button
             type="button"
             class="ob-btn"

@@ -22,18 +22,17 @@
     return idx === -1 ? 99 : idx
   }
 
-  const featured = $derived.by(() => {
+  const allRelevant = $derived.by(() => {
     const relevant = clients.filter((c) => c.docked || c.detected || c.health === 'verified' || c.health === 'skill_only')
-    return relevant
-      .slice()
-      .sort((a, b) => {
-        const aLive = isDockLiveState(a) ? 0 : a.docked ? 1 : 2
-        const bLive = isDockLiveState(b) ? 0 : b.docked ? 1 : 2
-        if (aLive !== bLive) return aLive - bLive
-        return priorityRank(a.id) - priorityRank(b.id)
-      })
-      .slice(0, 6)
+    return relevant.slice().sort((a, b) => {
+      const aLive = isDockLiveState(a) ? 0 : a.docked ? 1 : 2
+      const bLive = isDockLiveState(b) ? 0 : b.docked ? 1 : 2
+      if (aLive !== bLive) return aLive - bLive
+      return priorityRank(a.id) - priorityRank(b.id)
+    })
   })
+  const featured = $derived(allRelevant.slice(0, 4))
+  const overflowCount = $derived(Math.max(0, allRelevant.length - featured.length))
 
   const liveCount = $derived(clients.filter((c) => isDockLiveState(c)).length)
   const dockedCount = $derived(clients.filter((c) => c.docked || c.health === 'verified').length)
@@ -76,7 +75,7 @@
     {#if featured.length === 0}
       <span class="as-empty">Connect Claude Code, Codex, OpenClaw, or Hermes so they share this memory automatically.</span>
     {:else}
-      <div class="as-items" role="list">
+      <div class="as-items">
         {#each featured as c (c.id)}
           {@const isLive = isDockLiveState(c)}
           {@const needsFix = c.health === 'needs_repair' || c.health === 'disabled'}
@@ -84,7 +83,6 @@
             <button
               type="button"
               class="as-item connect"
-              role="listitem"
               disabled={busyId !== ''}
               data-testid={`agent-strip-connect-${c.id}`}
               onclick={() => void quickConnect(c)}
@@ -100,7 +98,6 @@
               class="as-item"
               class:is-live={isLive && !needsFix}
               class:is-warn={needsFix}
-              role="listitem"
               data-testid={`agent-strip-item-${c.id}`}
               onclick={onOpenPlaygroundDocks}
               title={`Inspect ${c.label} connection & live MCP traffic`}
@@ -111,13 +108,18 @@
             </button>
           {/if}
         {/each}
+        {#if overflowCount > 0}
+          <button type="button" class="as-more" onclick={onOpenAppsSheet} title="View all connected AI agents">
+            +{overflowCount} more
+          </button>
+        {/if}
       </div>
     {/if}
   </div>
 
   <div class="as-right">
     {#if dockedCount > 0}
-      <button type="button" class="as-link" onclick={onOpenPlaygroundDocks}>
+      <button type="button" class="as-link as-verify" onclick={onOpenPlaygroundDocks}>
         {liveCount > 0 ? `${liveCount} live` : `${dockedCount} ready`} · Verify →
       </button>
     {/if}
@@ -249,6 +251,22 @@
   .as-link:hover {
     color: var(--ink);
   }
+  .as-more {
+    background: transparent;
+    border: 1px dashed var(--line2);
+    border-radius: 7px;
+    padding: 0.24rem 0.55rem;
+    color: var(--mut);
+    font-size: 12.5px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .as-more:hover {
+    color: var(--ink);
+    border-color: var(--amber);
+  }
   .as-link.primary {
     color: var(--amber);
     font-weight: 600;
@@ -258,7 +276,8 @@
       padding: 0.5rem 1rem;
       gap: 0.6rem;
     }
-    .as-label {
+    .as-label,
+    .as-verify {
       display: none;
     }
   }

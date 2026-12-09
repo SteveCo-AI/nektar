@@ -853,9 +853,9 @@
     >
       <div class="cedar-title">
         <strong>Advanced: Compliance, Keys &amp; Cryptography</strong>
-        <span class="xs mut">Jurisdiction packs, Cedar DSL, signing epochs, MuSig2 quorums &amp; experimental ZK</span>
+        <span class="xs mut">Optional compliance rules, signing keys &amp; experimental ZK</span>
       </div>
-      <span class="xs mut">{showAdvanced ? 'Hide ▾' : 'Show ▸'}</span>
+      <span class="xs mut adv-caret">{showAdvanced ? 'Hide ▾' : 'Show ▸'}</span>
     </button>
 
     {#if showAdvanced}
@@ -1114,6 +1114,10 @@
     cursor: pointer;
     text-align: left;
   }
+  .adv-caret {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
   .adv-stack {
     display: flex;
     flex-direction: column;
@@ -1351,14 +1355,6 @@
   .cedar-foot {
     padding-top: 0.15rem;
   }
-  .zk-sec {
-    gap: 0.65rem;
-  }
-  .zk-details {
-    display: flex;
-    flex-direction: column;
-    gap: 0.65rem;
-  }
   .jur-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1414,12 +1410,6 @@
     gap: 0.4rem;
     flex-wrap: wrap;
     color: var(--mut);
-  }
-  .zk-toggle-row {
-    display: flex;
-    flex-direction: column;
-    gap: 0.25rem;
-    padding: 0.2rem 0.1rem 0;
   }
   .ok {
     color: var(--ok);
@@ -1488,10 +1478,6 @@
     flex-wrap: wrap;
     gap: 0.32rem;
     min-width: 0;
-  }
-  .hl-reason {
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
   .audit-row {
     align-items: flex-start;

@@ -36,7 +36,7 @@ func (a *App) handleGetZKProof(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rec, err := a.mem.DB().GetZKProof(commitHex)
-	if err != nil {
+	if err != nil || rec == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "ZK proof not found"})
 		return
 	}

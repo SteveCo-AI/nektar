@@ -1,11 +1,24 @@
 package server
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
+
+func TestHandleGetZKProofMissingReturns404WithoutPanic(t *testing.T) {
+	app, _ := newTestAuthApp(t, Config{})
+	req := httptest.NewRequest(http.MethodGet, "/v1/zkproof/abababababababababababababababababababababababababababababababab", nil)
+	req.RemoteAddr = "127.0.0.1:41234"
+	rec := httptest.NewRecorder()
+	app.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown ZK proof commit, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
 
 func TestReadOrCreateTokenFileHardensSecretACL(t *testing.T) {
 	dir := t.TempDir()

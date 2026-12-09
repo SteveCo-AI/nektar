@@ -89,6 +89,9 @@ func (e *Engine) ZKEngine() *zk.Engine {
 
 // shouldUseZKForQuote determines whether the seller should attach a Gear 1 BlindCapsuleSale ZK proof to this quote.
 func (e *Engine) shouldUseZKForQuote(want bstack.WantAd) bool {
+	if !e.ZKEngine().Enabled() {
+		return false
+	}
 	if want.RequireZK || want.ZKOnChain {
 		return true
 	}
@@ -214,6 +217,9 @@ func (e *Engine) PrepareBlindSaleWithFragment(
 	}
 	if e.mem == nil || e.mem.DB() == nil {
 		return nil, errors.New("market: memory store unavailable")
+	}
+	if !e.ZKEngine().Enabled() {
+		return nil, zk.ErrZKExperimentalDisabled
 	}
 	batch, err := e.loadAndAuthorizeBlindSaleBatch(ctx, target, listing)
 	if err != nil {
@@ -699,6 +705,9 @@ func verifyDeliveryZKBindings(chosen bstack.OfferAd, saleOffer *contracts.KeyedS
 }
 
 func (e *Engine) shouldUseGear2OnChain(want bstack.WantAd, priceSats uint64) bool {
+	if !e.ZKEngine().Enabled() {
+		return false
+	}
 	if want.ZKOnChain {
 		return true
 	}
@@ -724,6 +733,9 @@ func (e *Engine) settleGear2VerdictForSale(
 	leafMeta poseidon2.LeafMeta,
 	contentKey [32]byte,
 ) (*transaction.Transaction, string, []byte, error) {
+	if !e.ZKEngine().Enabled() {
+		return nil, "", nil, zk.ErrZKExperimentalDisabled
+	}
 	if e.mem == nil || e.mem.Chain() == nil {
 		return nil, "", nil, errors.New("market: chain port unavailable for Gear 2 settlement")
 	}

@@ -185,4 +185,46 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await expect(hookOut).toContainText('valid JSON')
     await expect(hookOut).toContainText('"continue":true')
   })
+
+  test('Settings: labels Gear 1 PLONK & Gear 2 Groth16 ZK as Experimental and disabled by default with live opt-in toggle', async ({
+    page
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto('/')
+
+    // Open Settings sheet
+    await page.getByRole('button', { name: 'Settings' }).click()
+    const optInBox = page.getByTestId('zk-experimental-optin')
+    await expect(optInBox).toBeVisible()
+    await expect(optInBox).toContainText('Experimental · Off')
+
+    const checkbox = optInBox.locator('input[type="checkbox"]')
+    await expect(checkbox).not.toBeChecked()
+    await expect(page.getByTestId('zk-gear1-card')).toHaveCount(0)
+    await expect(page.getByTestId('zk-gear2-card')).toHaveCount(0)
+
+    // Opt in via live toggle -> reveals Gear 1 & Gear 2 (Experimental) cards
+    const enableResp = page.waitForResponse(
+      (res) => res.url().includes('/v1/zk/policy') && res.request().method() === 'POST'
+    )
+    await checkbox.check()
+    expect((await enableResp).status()).toBe(200)
+
+    await expect(optInBox).toContainText('Experimental · On')
+    await expect(page.getByTestId('zk-gear1-card')).toBeVisible()
+    await expect(page.getByTestId('zk-gear1-card')).toContainText('(Experimental)')
+    await expect(page.getByTestId('zk-gear2-card')).toBeVisible()
+    await expect(page.getByTestId('zk-gear2-card')).toContainText('(Experimental)')
+
+    // Opt back out -> collapses experimental ZK cards cleanly
+    const disableResp = page.waitForResponse(
+      (res) => res.url().includes('/v1/zk/policy') && res.request().method() === 'POST'
+    )
+    await checkbox.uncheck()
+    expect((await disableResp).status()).toBe(200)
+
+    await expect(optInBox).toContainText('Experimental · Off')
+    await expect(page.getByTestId('zk-gear1-card')).toHaveCount(0)
+    await expect(page.getByTestId('zk-gear2-card')).toHaveCount(0)
+  })
 })

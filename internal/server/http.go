@@ -59,6 +59,7 @@ type Config struct {
 	ExposeWalletWire   bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
 	LoopbackBRC100Auth bool // allow direct bare-metal loopback browser sessions via local BRC-100 wallet (never set for remote/container/explicit-token deployments)
 	MarketDisabled     bool // opt-out flag to disable market/hub/box features (enabled by default)
+	EnableZK           bool // opt-in flag to enable experimental Gear 1 (PLONK) & Gear 2 (Groth16) ZK proving (disabled by default)
 	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
@@ -377,6 +378,7 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 		})
 	}
 	app.loadOAuthState()
+	app.syncInitialZKEnabled()
 	app.attachMemoryEventBridge(mem)
 	app.handler = app.buildMux()
 	return app, nil

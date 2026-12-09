@@ -53,7 +53,11 @@
     !zkAtt ? 'amber' : !zkAtt.policyAllowed ? 'bad' : zkAtt.mainnetEligible ? 'ok' : 'amber'
   )
   const zkTierLabel = $derived(
-    !zkAtt ? '' : zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 · BN254 Groth16' : 'Gear 1 · BN254 PLONK'
+    !zkAtt
+      ? ''
+      : zkAtt.zkTier === 'gear2_groth16'
+        ? 'Gear 2 · BN254 Groth16 (Experimental)'
+        : 'Gear 1 · BN254 PLONK (Experimental)'
   )
 
   const okHeadline = $derived(
@@ -194,7 +198,7 @@
         {sources.length} {sources.length === 1 ? 'memory' : 'memories'}
         {#if (data.citationsMined ?? 0) > 0}· Sealed{/if}
         {#if zkAtt}
-          · <span class={zkTone}>{zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 Groth16' : 'Gear 1 PLONK'}</span>
+          · <span class={zkTone}>{zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 Groth16 (Exp)' : 'Gear 1 PLONK (Exp)'}</span>
         {/if}
       {:else if isBox && data.receipt?.paidSats}
         {data.receipt.paidSats} sats
@@ -298,7 +302,7 @@
     <section class="zk-block {zkTone}" aria-label="Zero-Knowledge Proof attestation" data-testid="receipt-zk-attestation">
       <div class="zk-top">
         <span class="zk-left">
-          <span class="zk-kicker">ZK PROOF</span>
+          <span class="zk-kicker">EXPERIMENTAL ZK PROOF</span>
           <span class="mut2" aria-hidden="true">·</span>
           <span class="zk-tier mono">{zkTierLabel}</span>
         </span>

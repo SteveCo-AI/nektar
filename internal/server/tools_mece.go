@@ -62,12 +62,12 @@ type MCPGroundedAnswerInput struct {
 	AutoAnchor           bool       `json:"autoAnchor,omitempty" jsonschema:"Anchor receipt and cited memories on BSV"`
 	AllowUnanchoredDraft bool       `json:"allowUnanchoredDraft,omitempty" jsonschema:"Allow local unanchored fragments"`
 	RequireSettledSPV    bool       `json:"requireSettledSPV,omitempty" jsonschema:"Require mined BSV SPV proofs for every citation"`
-	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"Attach BN254 PLONK ZK attestation hiding cited plaintext"`
+	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"[Experimental, disabled by default] Attach Gear 1 BN254 PLONK ZK attestation hiding cited plaintext (requires --enable-zk)"`
 	IncludeBundle        bool       `json:"includeBundle,omitempty" jsonschema:"Include standalone .receipt.json AuditBundle in response"`
 }
 
 type MCPVerifyInput struct {
-	Action          string   `json:"action,omitempty" jsonschema:"receipt (default) | prove | spv | compact | consistency | fields | zk"`
+	Action          string   `json:"action,omitempty" jsonschema:"receipt (default) | prove | spv | compact | consistency | fields | zk (experimental)"`
 	Token           string   `json:"token,omitempty" jsonschema:"nektarr1.* Memory Receipt or nektarx1.* Box Receipt token"`
 	Query           string   `json:"query,omitempty" jsonschema:"Query or claim text to prove into a standalone .receipt.json bundle (action=prove)"`
 	Memory          string   `json:"memory,omitempty" jsonschema:"Memory name filter for prove/spv/compact/consistency/fields/zk"`
@@ -76,8 +76,8 @@ type MCPVerifyInput struct {
 	FromN           int64    `json:"fromN,omitempty" jsonschema:"Start anchor batch for consistency proof"`
 	ToN             int64    `json:"toN,omitempty" jsonschema:"End anchor batch for consistency proof"`
 	Fields          []string `json:"fields,omitempty" jsonschema:"Selective-disclosure MPE fields for action=fields"`
-	ZKMode          string   `json:"zkMode,omitempty" jsonschema:"membership_clearance (default) | status"`
-	Level           uint8    `json:"level,omitempty" jsonschema:"Required clearance level for zk membership proof"`
+	ZKMode          string   `json:"zkMode,omitempty" jsonschema:"[Experimental] membership_clearance (default, requires --enable-zk) | status"`
+	Level           uint8    `json:"level,omitempty" jsonschema:"[Experimental] Required clearance level for Gear 1 PLONK membership proof"`
 }
 
 type MCPMemoryInput struct {

@@ -15,6 +15,8 @@ export interface Brc100WalletState {
 
 interface Gear1PlonkStatus {
   scheme: 'BN254 PLONK' | string
+  experimental?: boolean
+  enabled?: boolean
   srsMode: 'dev' | 'universal-production' | string
   srsSha256: string
   circuits: string[]
@@ -24,6 +26,8 @@ interface Gear1PlonkStatus {
 
 interface Gear2Groth16Status {
   scheme: 'BN254 Groth16 (5-input)' | string
+  experimental?: boolean
+  enabled?: boolean
   vkMode: 'dev' | 'ceremony-production' | string
   ceremonyContributors: number
   requiredContributors: number
@@ -34,6 +38,8 @@ interface Gear2Groth16Status {
 
 export interface ZkReadinessState {
   network: 'testnet' | 'main' | string
+  experimental?: boolean
+  enabled?: boolean
   externalAuditCompleted: boolean
   requireAuditedProductionZk: boolean
   gear1Plonk: Gear1PlonkStatus
@@ -42,6 +48,7 @@ export interface ZkReadinessState {
 
 export interface ZkAttestationResult {
   zkTier: 'gear1_plonk' | 'gear2_groth16' | string
+  experimental?: boolean
   zkScheme: string
   zkCircuitId: string
   zkProofCommit: string

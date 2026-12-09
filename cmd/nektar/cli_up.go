@@ -62,6 +62,7 @@ type backgroundDaemonOpts struct {
 	DataDir       string
 	WithHub       bool
 	EnableMarket  bool
+	EnableZK      bool
 	Quiet         bool
 }
 
@@ -90,6 +91,9 @@ func buildServeArgs(opts backgroundDaemonOpts) []string {
 	}
 	if opts.EnableMarket {
 		args = append(args, "--enable-market")
+	}
+	if opts.EnableZK {
+		args = append(args, "--enable-zk")
 	}
 	return args
 }
@@ -245,6 +249,7 @@ func parseUpFlags(args []string) (upFlags, error) {
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421")
 	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile (enabled by default)")
+	enableZK := fs.Bool("enable-zk", envZKEnabled(), "Enable experimental Gear 1 (PLONK) & Gear 2 (Groth16) ZK proving (disabled by default)")
 	handleFlag := fs.String("handle", "", "Optional LightBSV handle to claim (e.g. alice -> alice@nektar.run)")
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
@@ -272,6 +277,7 @@ func parseUpFlags(args []string) (upFlags, error) {
 			DataDir:       *dataDir,
 			WithHub:       *withHub,
 			EnableMarket:  *enableMarket || *withHub,
+			EnableZK:      *enableZK,
 			Quiet:         *asJSON,
 		},
 		handle:     strings.TrimSpace(*handleFlag),

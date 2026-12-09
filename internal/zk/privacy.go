@@ -47,6 +47,9 @@ type MembershipClearanceExpectedPublic struct {
 // credential >= RequiredLevel, unexpired at NowUnix, and knows an anchored leaf in ZKRoot,
 // returning the ProofEnvelope and single-use anti-replay NullifierHex.
 func (e *Engine) ProveMembershipClearance(ctx context.Context, req MembershipClearanceProveRequest) (*ProofEnvelope, string, error) {
+	if !e.Enabled() {
+		return nil, "", ErrZKExperimentalDisabled
+	}
 	if req.InclusionProof == nil || req.Credential == nil || req.HolderSecret == nil {
 		return nil, "", errors.New("zk: ProveMembershipClearance missing required proof/credential/secret")
 	}
@@ -195,6 +198,9 @@ type PrivateDerivationExpectedPublic struct {
 // ProvePrivateDerivation proves in BN254 PLONK that ClaimedConclusionAtom follows in <= 8 Mangle/Policy-DAG steps
 // from committed rules in OntologyZKRoot and private anchored facts in ZKRoot without revealing the private facts.
 func (e *Engine) ProvePrivateDerivation(ctx context.Context, w *circuits.PrivateDerivationCircuit) (*ProofEnvelope, error) {
+	if !e.Enabled() {
+		return nil, ErrZKExperimentalDisabled
+	}
 	if w == nil {
 		return nil, errors.New("zk: nil PrivateDerivationCircuit witness")
 	}

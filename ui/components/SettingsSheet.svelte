@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { slide } from 'svelte/transition'
   import type {
     HubCatalogEntry,
     PiiScrubMode,
@@ -10,6 +11,7 @@
   import { generateCedarDsl, type CedarPolicyConfig } from '../lib/cedar'
   import { operatorFetch, switchNetworkProfile } from '../lib/api'
   import { fmtBytes, shortHash, shortHost } from '../lib/format'
+  import { accordionSlide } from '../lib/motion'
   import type { ResolvedTheme, ThemePreference } from '../lib/theme'
 
   interface Props {
@@ -60,6 +62,7 @@
   const brc100 = $derived(s.treasury.brc100)
   const zk = $derived(s.zk)
   const isMain = $derived(s.network === 'main' || s.network === 'mainnet')
+  const zkEnabled = $derived(Boolean(zk?.enabled))
   const zkStrictChecked = $derived(isMain || Boolean(zk?.requireAuditedProductionZk))
 
   $effect(() => {
@@ -159,6 +162,33 @@
   async function copyCedarDsl() {
     await navigator.clipboard.writeText(liveCedarDsl).catch(() => {})
     onToast('Cedar DSL copied')
+  }
+
+  async function toggleZkEnabled(next: boolean) {
+    if (zkBusy) return
+    zkBusy = true
+    try {
+      const r = await operatorFetch(
+        'POST',
+        '/v1/zk/policy',
+        { experimentalZkEnabled: next },
+        next ? 'Enable experimental ZK' : 'Disable experimental ZK'
+      )
+      if (r && r.ok) {
+        onToast(
+          next
+            ? isMain
+              ? 'Experimental ZK enabled (Mainnet audit gate remains enforced)'
+              : 'Experimental ZK enabled (Gear 1 PLONK & Gear 2 Groth16)'
+            : 'Experimental ZK disabled · using standard BSV Merkle SPV'
+        )
+        await onRefresh()
+      } else {
+        onToast('Could not update experimental ZK setting', true)
+      }
+    } finally {
+      zkBusy = false
+    }
   }
 
   async function toggleZkStrict(next: boolean) {
@@ -442,10 +472,21 @@
     <div class="row-hd">
       <div class="cedar-title">
         <strong>Custody &amp; Zero-Knowledge Readiness</strong>
-        <span class="xs mut">Signing boundary &amp; honest circuit audit posture</span>
+        <span class="xs mut">Signing boundary &amp; experimental ZK circuit posture</span>
       </div>
-      <span class="xs mono" class:amber={!zk?.externalAuditCompleted} class:ok={Boolean(zk?.externalAuditCompleted)}>
-        {zk?.externalAuditCompleted ? 'Audited' : 'Unaudited · Mainnet ZK blocked'}
+      <span
+        class="xs mono"
+        class:mut={!zkEnabled}
+        class:amber={zkEnabled && !zk?.externalAuditCompleted}
+        class:ok={zkEnabled && Boolean(zk?.externalAuditCompleted)}
+      >
+        {#if !zkEnabled}
+          Experimental · Disabled
+        {:else if zk?.externalAuditCompleted}
+          Experimental · Audited
+        {:else}
+          Experimental · Unaudited
+        {/if}
       </span>
     </div>
 
@@ -477,62 +518,90 @@
       </div>
     </div>
 
-    {#if zk?.gear1Plonk}
-      <div class="cedar-group" data-testid="zk-gear1-card">
-        <div class="row-hd">
-          <span class="grp-lbl">Gear 1 · {zk.gear1Plonk.scheme}</span>
-          <span class="xs mono" class:amber={zk.gear1Plonk.auditStatus !== 'audited'} class:ok={zk.gear1Plonk.auditStatus === 'audited'}>
-            {zk.gear1Plonk.srsMode === 'dev' ? 'Dev SRS · Unaudited' : 'Universal SRS · Audited'}
-          </span>
-        </div>
-        <div class="zk-meta xs mono num">
-          <span>KZG SRS <code class="ink2">{shortHash(zk.gear1Plonk.srsSha256, 10, 6)}</code></span>
-          <span class="mut2">·</span>
-          <span class="amber">{zk.gear1Plonk.mainnetAllowed ? 'Mainnet enabled' : 'Testnet allowed · Mainnet blocked'}</span>
-        </div>
-        <p class="xs mut">
-          Circuits: {zk.gear1Plonk.circuits.join(' · ')}
-        </p>
+    <div class="cedar-group" data-testid="zk-experimental-optin">
+      <div class="row-hd">
+        <label class="chk">
+          <input
+            type="checkbox"
+            checked={zkEnabled}
+            disabled={zkBusy}
+            onchange={(e) => void toggleZkEnabled(e.currentTarget.checked)}
+          />
+          <span class="sm">Enable experimental ZK (Gear 1 PLONK &amp; Gear 2 Groth16)</span>
+        </label>
+        <span class="exp-pill mono xs" class:on={zkEnabled}>
+          {zkEnabled ? 'Experimental · On' : 'Experimental · Off'}
+        </span>
       </div>
-    {/if}
-
-    {#if zk?.gear2Groth16}
-      <div class="cedar-group" data-testid="zk-gear2-card">
-        <div class="row-hd">
-          <span class="grp-lbl">Gear 2 · {zk.gear2Groth16.scheme}</span>
-          <span class="xs mono num" class:amber={zk.gear2Groth16.auditStatus !== 'audited'} class:ok={zk.gear2Groth16.auditStatus === 'audited'}>
-            {zk.gear2Groth16.ceremonyContributors} / {zk.gear2Groth16.requiredContributors} contributors · {zk.gear2Groth16.vkMode === 'dev' ? 'Dev VK' : 'Ceremony VK'}
-          </span>
-        </div>
-        <div class="zk-meta xs mono">
-          <span>Covenant <code class="ink2">{zk.gear2Groth16.covenantName}</code></span>
-          <span class="mut2">·</span>
-          <span class="amber">{zk.gear2Groth16.mainnetAllowed ? 'Mainnet enabled' : 'Unaudited · Mainnet blocked'}</span>
-        </div>
-        <p class="xs mut">
-          Requires ≥ {zk.gear2Groth16.requiredContributors} independent Phase-2 MPC ceremony contributors and an external cryptographic audit before Mainnet covenant settlement.
-        </p>
-      </div>
-    {/if}
-
-    <div class="zk-toggle-row">
-      <label class="chk">
-        <input
-          type="checkbox"
-          checked={zkStrictChecked}
-          disabled={isMain || zkBusy}
-          onchange={(e) => void toggleZkStrict(e.currentTarget.checked)}
-        />
-        <span class="sm">Block unaudited dev ZK proofs</span>
-      </label>
-      <span class="xs mut">
-        {isMain
-          ? 'Permanently enforced on Mainnet (fail-closed).'
-          : zkStrictChecked
-            ? 'Active: Gear 1 Dev SRS and Gear 2 Dev VK receipts fail verification.'
-            : 'Testnet dev proofs verify with an explicit unaudited warning.'}
-      </span>
+      <p class="xs mut">
+        {#if zkEnabled}
+          Opted in on this node. Gear 1 (BN254 PLONK) and Gear 2 (BN254 Groth16) are experimental and unaudited — Mainnet production proving stays blocked until external audit and Phase-2 ceremony completion.
+        {:else}
+          Disabled by default. Standard BSV Merkle SPV receipts, offline <code class="mono">.receipt.json</code> verification, and Capsule Market trades run without ZK circuit overhead. Opt in here or pass <code class="mono">--enable-zk</code> / <code class="mono">NEKTAR_ENABLE_ZK=1</code>.
+        {/if}
+      </p>
     </div>
+
+    {#if zkEnabled}
+      <div class="zk-details" transition:slide={accordionSlide(190)}>
+        {#if zk?.gear1Plonk}
+          <div class="cedar-group" data-testid="zk-gear1-card">
+            <div class="row-hd">
+              <span class="grp-lbl">Gear 1 · {zk.gear1Plonk.scheme} (Experimental)</span>
+              <span class="xs mono" class:amber={zk.gear1Plonk.auditStatus !== 'audited'} class:ok={zk.gear1Plonk.auditStatus === 'audited'}>
+                {zk.gear1Plonk.srsMode === 'dev' ? 'Dev SRS · Unaudited' : 'Universal SRS · Audited'}
+              </span>
+            </div>
+            <div class="zk-meta xs mono num">
+              <span>KZG SRS <code class="ink2">{shortHash(zk.gear1Plonk.srsSha256, 10, 6)}</code></span>
+              <span class="mut2">·</span>
+              <span class="amber">{zk.gear1Plonk.mainnetAllowed ? 'Mainnet enabled' : 'Testnet allowed · Mainnet blocked'}</span>
+            </div>
+            <p class="xs mut">
+              Circuits: {zk.gear1Plonk.circuits.join(' · ')}
+            </p>
+          </div>
+        {/if}
+
+        {#if zk?.gear2Groth16}
+          <div class="cedar-group" data-testid="zk-gear2-card">
+            <div class="row-hd">
+              <span class="grp-lbl">Gear 2 · {zk.gear2Groth16.scheme} (Experimental)</span>
+              <span class="xs mono num" class:amber={zk.gear2Groth16.auditStatus !== 'audited'} class:ok={zk.gear2Groth16.auditStatus === 'audited'}>
+                {zk.gear2Groth16.ceremonyContributors} / {zk.gear2Groth16.requiredContributors} contributors · {zk.gear2Groth16.vkMode === 'dev' ? 'Dev VK' : 'Ceremony VK'}
+              </span>
+            </div>
+            <div class="zk-meta xs mono">
+              <span>Covenant <code class="ink2">{zk.gear2Groth16.covenantName}</code></span>
+              <span class="mut2">·</span>
+              <span class="amber">{zk.gear2Groth16.mainnetAllowed ? 'Mainnet enabled' : 'Unaudited · Mainnet blocked'}</span>
+            </div>
+            <p class="xs mut">
+              Requires ≥ {zk.gear2Groth16.requiredContributors} independent Phase-2 MPC ceremony contributors and an external cryptographic audit before Mainnet covenant settlement.
+            </p>
+          </div>
+        {/if}
+
+        <div class="zk-toggle-row">
+          <label class="chk">
+            <input
+              type="checkbox"
+              checked={zkStrictChecked}
+              disabled={isMain || zkBusy}
+              onchange={(e) => void toggleZkStrict(e.currentTarget.checked)}
+            />
+            <span class="sm">Block unaudited dev ZK proofs</span>
+          </label>
+          <span class="xs mut">
+            {isMain
+              ? 'Permanently enforced on Mainnet (fail-closed).'
+              : zkStrictChecked
+                ? 'Active: Gear 1 Dev SRS and Gear 2 Dev VK receipts fail verification.'
+                : 'Testnet dev proofs verify with an explicit unaudited experimental warning.'}
+          </span>
+        </div>
+      </div>
+    {/if}
   </section>
 
   <div class="sec">
@@ -879,6 +948,25 @@
   }
   .zk-sec {
     gap: 0.65rem;
+  }
+  .zk-details {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+  .exp-pill {
+    padding: 0.12rem 0.45rem;
+    border-radius: 999px;
+    border: 1px solid var(--line2);
+    background: var(--surf);
+    color: var(--mut);
+    font-weight: 600;
+    letter-spacing: 0.02em;
+  }
+  .exp-pill.on {
+    border-color: var(--amber-line);
+    background: var(--amber-soft);
+    color: var(--amber);
   }
   .zk-meta {
     display: flex;

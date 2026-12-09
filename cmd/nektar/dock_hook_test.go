@@ -182,3 +182,45 @@ func TestMarketEnabledByDefault(t *testing.T) {
 		t.Fatalf("expected memory profile when market explicitly disabled, got %q", got)
 	}
 }
+
+func TestExperimentalZKDisabledByDefault(t *testing.T) {
+	t.Setenv("NEKTAR_ENABLE_ZK", "")
+
+	if envZKEnabled() {
+		t.Fatal("expected envZKEnabled() to default to false")
+	}
+	serveOpts, err := parseServeFlags(nil)
+	if err != nil {
+		t.Fatalf("parseServeFlags: %v", err)
+	}
+	if serveOpts.enableZK {
+		t.Fatal("expected `nektar serve` to disable experimental ZK by default")
+	}
+	upCfg, err := parseUpFlags(nil)
+	if err != nil {
+		t.Fatalf("parseUpFlags: %v", err)
+	}
+	if upCfg.opts.EnableZK {
+		t.Fatal("expected `nektar up` to disable experimental ZK by default")
+	}
+	eng, err := buildZKEngineFromEnv(t.TempDir(), "testnet")
+	if err != nil {
+		t.Fatalf("buildZKEngineFromEnv: %v", err)
+	}
+	if eng.Enabled() || !eng.Status().Experimental {
+		t.Fatalf("expected default ZK engine disabled & marked experimental, got %+v", eng.Status())
+	}
+
+	// Explicit opt-in via NEKTAR_ENABLE_ZK=1 or --enable-zk enables experimental ZK.
+	t.Setenv("NEKTAR_ENABLE_ZK", "1")
+	if !envZKEnabled() {
+		t.Fatal("expected NEKTAR_ENABLE_ZK=1 to enable experimental ZK")
+	}
+	engOn, err := buildZKEngineFromEnv(t.TempDir(), "testnet")
+	if err != nil {
+		t.Fatalf("buildZKEngineFromEnv(enabled): %v", err)
+	}
+	if !engOn.Enabled() {
+		t.Fatal("expected ZK engine enabled when NEKTAR_ENABLE_ZK=1")
+	}
+}

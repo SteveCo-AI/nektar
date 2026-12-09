@@ -196,6 +196,11 @@ func envMarketEnabled() bool {
 	return true
 }
 
+func envZKEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_ENABLE_ZK")))
+	return v == "1" || v == "true" || v == "yes"
+}
+
 func resolveDefaultToolProfile(enableMarket bool) string {
 	if p := strings.TrimSpace(os.Getenv("NEKTAR_TOOL_PROFILE")); p != "" {
 		return p
@@ -562,6 +567,14 @@ func wireRuntimeMarketAndZK(db *store.DB, mem *memory.Service, mkt *market.Engin
 	zkEng, zkErr := buildZKEngineFromEnv(dir, net)
 	if zkErr != nil {
 		return fmt.Errorf("init ZK engine: %w", zkErr)
+	}
+	if !zkEng.Enabled() && db != nil {
+		var saved struct {
+			ExperimentalZKEnabled bool `json:"experimentalZkEnabled"`
+		}
+		if ok, _ := db.GetJSON("zk_policy_v1", &saved); ok && saved.ExperimentalZKEnabled {
+			zkEng.SetEnabled(true)
+		}
 	}
 	mem.SetZKEngine(zkEng)
 	mkt.SetZKEngine(zkEng)

@@ -21,7 +21,11 @@ func cmdMCP(args []string) error {
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	direct := fs.Bool("direct", false, "Force in-process stdio MCP instead of bridging to a running daemon")
 	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable market/box/network MCP tools (10-tool agent profile, enabled by default)")
+	enableZK := fs.Bool("enable-zk", envZKEnabled(), "Enable experimental Gear 1 (PLONK) & Gear 2 (Groth16) ZK proving (disabled by default)")
 	_ = fs.Parse(args)
+	if *enableZK {
+		_ = os.Setenv("NEKTAR_ENABLE_ZK", "1")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -56,6 +60,7 @@ func cmdMCP(args []string) error {
 				Network:      effNet,
 				DataDir:      effDir,
 				EnableMarket: *enableMarket,
+				EnableZK:     *enableZK,
 				Quiet:        true,
 			}); err == nil && info != nil {
 				return server.RunStdioBridgeForNetwork(ctx, info.URL, info.AuthToken, pinNet, os.Stdin, os.Stdout)

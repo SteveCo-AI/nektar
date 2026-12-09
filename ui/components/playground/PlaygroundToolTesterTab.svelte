@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { fade, slide } from 'svelte/transition'
   import type { DockHookRunResult } from '../../lib/types'
   import { mcpJsonRpc, postJSON } from '../../lib/api'
+  import { accordionSlide, crispFade } from '../../lib/motion'
   import { buildMcpToolPresets } from '../../lib/playground'
 
   interface Props {
@@ -25,6 +27,16 @@
   let hookPrompt = $state('What is our refund policy?')
   let hookBusy = $state(false)
   let hookResult = $state<DockHookRunResult | null>(null)
+  let copiedJson = $state(false)
+
+  function copyToolResponse() {
+    void navigator.clipboard.writeText(toolResponseText).catch(() => {})
+    copiedJson = true
+    onToast('JSON-RPC response copied')
+    setTimeout(() => {
+      copiedJson = false
+    }, 1500)
+  }
 
   function applyPreset(tool: string, args: Record<string, unknown>) {
     selectedTool = tool
@@ -93,13 +105,18 @@
 <div class="harness-grid">
   <!-- Left: Direct MCP JSON-RPC Tool Caller -->
   <section class="h-card" aria-label="Direct MCP JSON-RPC Tool Caller">
+    {#if toolBusy}
+      <div class="run-bar" aria-hidden="true"></div>
+    {/if}
     <header class="hc-head">
       <div>
         <strong>MCP JSON-RPC Tool Caller</strong>
         <span class="mut xs mono">POST /mcp · tools/call</span>
       </div>
-      {#if toolOk !== null}
-        <span class="mono xs" class:ok={toolOk} class:err={!toolOk}>
+      {#if toolBusy}
+        <span class="shimmer-lbl mono xs">Calling /mcp…</span>
+      {:else if toolOk !== null}
+        <span class="mono xs status-pill" class:ok={toolOk} class:err={!toolOk} in:fade={crispFade(150)}>
           {toolOk ? `OK · ${toolDurationMs}ms` : `ERR · ${toolDurationMs}ms`}
         </span>
       {/if}
@@ -148,31 +165,38 @@
           <button
             type="button"
             class="btn-ghost"
-            onclick={() => {
-              void navigator.clipboard.writeText(toolResponseText).catch(() => {})
-              onToast('JSON-RPC response copied')
-            }}
+            class:copied={copiedJson}
+            onclick={copyToolResponse}
           >
-            Copy JSON
+            {copiedJson ? 'Copied ✓' : 'Copy JSON'}
           </button>
         {/if}
       </div>
 
       {#if toolResponseText}
-        <pre class="out-box mono xs" data-testid="tool-tester-output">{toolResponseText}</pre>
+        <pre
+          class="out-box mono xs"
+          data-testid="tool-tester-output"
+          transition:slide={accordionSlide(190)}
+        >{toolResponseText}</pre>
       {/if}
     </div>
   </section>
 
   <!-- Right: Native Lifecycle Hook Dry-Run -->
   <section class="h-card" aria-label="Native Lifecycle Hook Dry-Run">
+    {#if hookBusy}
+      <div class="run-bar" aria-hidden="true"></div>
+    {/if}
     <header class="hc-head">
       <div>
         <strong>Native Lifecycle Hook Dry-Run</strong>
         <span class="mut xs mono">Read-only · 1.5s timeout · 0 sats</span>
       </div>
-      {#if hookResult}
-        <span class="mono xs" class:ok={hookResult.ok} class:err={!hookResult.ok}>
+      {#if hookBusy}
+        <span class="shimmer-lbl mono xs">Running hook…</span>
+      {:else if hookResult}
+        <span class="mono xs status-pill" class:ok={hookResult.ok} class:err={!hookResult.ok} in:fade={crispFade(150)}>
           {hookResult.ok ? `PASS · ${hookResult.durationMs}ms` : `FAIL · exit ${hookResult.exitCode}`}
         </span>
       {/if}
@@ -215,7 +239,11 @@
       </div>
 
       {#if hookResult}
-        <div class="hook-summary xs mono" data-testid="hook-tester-output">
+        <div
+          class="hook-summary xs mono"
+          data-testid="hook-tester-output"
+          transition:slide={accordionSlide(190)}
+        >
           <div>
             <strong>{hookResult.detail}</strong>
             {#if hookResult.validJson} · valid JSON{/if}
@@ -242,10 +270,42 @@
     align-items: start;
   }
   .h-card {
+    position: relative;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: var(--radius);
     overflow: hidden;
+  }
+  .run-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    overflow: hidden;
+    background: var(--amber-soft);
+    z-index: 2;
+    pointer-events: none;
+  }
+  .run-bar::after {
+    content: '';
+    display: block;
+    width: 38%;
+    height: 100%;
+    background: linear-gradient(90deg, transparent, var(--amber), transparent);
+    animation: nektar-bar-sweep 1.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+  .shimmer-lbl {
+    display: inline-block;
+    background: linear-gradient(90deg, var(--mut) 0%, var(--ink) 48%, var(--mut) 92%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: nektar-shimmer 2s linear infinite;
+  }
+  .status-pill {
+    font-weight: 600;
   }
   .hc-head {
     display: flex;
@@ -285,6 +345,14 @@
     color: var(--ink2);
     cursor: pointer;
     font-family: var(--mono);
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .preset-btn:hover {
+    border-color: var(--line2);
+    color: var(--ink);
+  }
+  .preset-btn:active {
+    transform: scale(0.96);
   }
   .preset-btn.on {
     border-color: var(--amber);
@@ -315,6 +383,12 @@
     font-size: 12.5px;
     width: 100%;
     box-sizing: border-box;
+    transition: border-color 140ms var(--ease);
+  }
+  .inp:focus,
+  .code-in:focus {
+    outline: none;
+    border-color: var(--amber);
   }
   .code-in {
     resize: vertical;
@@ -334,6 +408,13 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+    transition: filter 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-pri:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn-pri:active:not(:disabled) {
+    transform: scale(0.97);
   }
   .btn-pri:disabled {
     opacity: 0.5;
@@ -347,6 +428,18 @@
     font-size: 12px;
     color: var(--ink2);
     cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-ghost:hover {
+    border-color: var(--ink2);
+    color: var(--ink);
+  }
+  .btn-ghost:active {
+    transform: scale(0.97);
+  }
+  .btn-ghost.copied {
+    border-color: var(--ok-line);
+    color: var(--ok);
   }
   .out-box {
     margin: 0;

@@ -116,12 +116,21 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
   .ok-dot.bad { background: var(--bad-soft); color: var(--bad); }
 
   .stage { position: relative; }
+  @keyframes pop-in {
+    from { opacity: 0; transform: translateY(4px) scale(0.96); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes answer-in {
+    from { opacity: 0; transform: translateY(3px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
   .answer {
     margin: 0;
     font-size: 17px;
     line-height: 1.65;
     color: var(--ink);
     word-break: break-word;
+    animation: answer-in 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
   .v-phrase {
     display: inline;
@@ -139,7 +148,7 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     text-decoration-color: var(--v-underline);
     text-underline-offset: 5px;
     text-decoration-thickness: 2px;
-    transition: background-color 140ms ease, text-decoration-color 140ms ease;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), text-decoration-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .v-phrase:hover,
   .v-phrase:focus-visible,
@@ -162,6 +171,12 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     flex-direction: column;
     gap: 6px;
     pointer-events: none;
+    transform-origin: top center;
+    animation: pop-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .answer, .mem-popover { animation: none !important; }
+    .v-phrase { transition: none !important; }
   }
   .mp-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .mp-kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; color: var(--mut); }
@@ -459,7 +474,13 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
           if (src) {
             sendRequest('tools/call', {
               name: 'memory',
-              arguments: { action: 'open', shard: src.shard, seq: src.seq }
+              arguments: {
+                action: 'open',
+                shard: src.shard,
+                seq: src.seq,
+                receipt: receiptToken || '',
+                cite: src.index || seg.sourceIndex || 0
+              }
             });
           }
         });

@@ -41,7 +41,7 @@
     theme?: ResolvedTheme
     focused?: boolean
     onFocus?: () => void
-    onOpenMemory: (shard: string, seq?: number) => void
+    onOpenMemory: (shard: string, seq?: number, opts?: { receipt?: string; cite?: number }) => void
     onInspectReceipt: (token: string) => void
     onRememberFact: (text: string, retestQuestion: string) => Promise<void>
     onAskMarket: (question: string) => Promise<void>
@@ -177,7 +177,15 @@
         const args = parsed.arguments
 
         if (name === 'memory' && typeof args.shard === 'string') {
-          onOpenMemory(args.shard, typeof args.seq === 'number' ? args.seq : undefined)
+          const recTok =
+            typeof args.receipt === 'string' && args.receipt.trim()
+              ? args.receipt.trim()
+              : turn.receiptToken
+          const citeNum = typeof args.cite === 'number' && args.cite > 0 ? args.cite : undefined
+          onOpenMemory(args.shard, typeof args.seq === 'number' ? args.seq : undefined, {
+            receipt: recTok,
+            cite: citeNum
+          })
           postToGuest({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } })
           return
         }
@@ -239,9 +247,15 @@
   {#if loadError}
     <div class="mcp-err xs mono">MCP App error ({resourceUri}): {loadError}</div>
   {:else if appHtml}
+    {#if !guestReady}
+      <div class="mcp-loading mcp-skeleton xs mono" aria-hidden="true">
+        <span class="shimmer-txt">Mounting {resourceUri}…</span>
+      </div>
+    {/if}
     <iframe
       bind:this={iframeEl}
       class="mcp-app-frame"
+      class:ready={guestReady}
       data-testid="mcp-app-frame"
       data-ready={guestReady ? 'true' : 'false'}
       data-mcp-uri={resourceUri}
@@ -251,15 +265,18 @@
       style={`height: ${frameHeight}px;`}
     ></iframe>
   {:else}
-    <div class="mcp-loading xs mono mut">Loading {resourceUri}…</div>
+    <div class="mcp-loading mcp-skeleton xs mono">
+      <span class="shimmer-txt">Loading {resourceUri}…</span>
+    </div>
   {/if}
 </div>
 
 <style>
   .mcp-host-wrap {
+    position: relative;
     border-radius: 12px;
     border: 1px solid transparent;
-    transition: border-color 140ms var(--ease);
+    transition: border-color 160ms var(--ease), box-shadow 180ms var(--ease);
   }
   .mcp-host-wrap.focused {
     border-color: var(--line2);
@@ -272,7 +289,16 @@
     background: var(--bg-deep);
     color-scheme: inherit;
     overflow: hidden;
-    transition: height 110ms ease-out;
+    opacity: 0.01;
+    transform: translateY(3px);
+    transition:
+      height 180ms var(--ease),
+      opacity 180ms var(--ease),
+      transform 200ms var(--ease);
+  }
+  .mcp-app-frame.ready {
+    opacity: 1;
+    transform: translateY(0);
   }
   .mcp-loading,
   .mcp-err {
@@ -280,6 +306,19 @@
     border: 1px solid var(--line);
     border-radius: 11px;
     padding: 0.9rem 1rem;
+  }
+  .mcp-skeleton {
+    position: relative;
+    overflow: hidden;
+  }
+  .shimmer-txt {
+    display: inline-block;
+    background: linear-gradient(90deg, var(--mut) 0%, var(--ink) 45%, var(--mut) 90%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: nektar-shimmer 2.1s linear infinite;
   }
   .mcp-err {
     color: var(--bad);

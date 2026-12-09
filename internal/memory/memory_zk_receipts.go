@@ -84,6 +84,9 @@ func (s *Service) ProveMembershipClearance(
 	if s == nil || s.db == nil {
 		return nil, "", errors.New("memory: store unavailable")
 	}
+	if !s.ZKEngine().Enabled() {
+		return nil, "", zk.ErrZKExperimentalDisabled
+	}
 	f, err := s.db.GetFragment(shard, seq)
 	if err != nil {
 		return nil, "", fmt.Errorf("memory: load fragment %s#%d: %w", shard, seq, err)
@@ -371,6 +374,9 @@ func (s *Service) attachPrivateZKAttestation(
 	rcp *reasoning.Receipt,
 	refs []reasoning.FragmentRef,
 ) error {
+	if !s.ZKEngine().Enabled() {
+		return zk.ErrZKExperimentalDisabled
+	}
 	cites, err := s.resolveAllAnchoredZKCitations(refs)
 	if err != nil {
 		return err

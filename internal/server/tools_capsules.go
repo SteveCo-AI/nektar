@@ -40,8 +40,8 @@ type BuyCapsuleInput struct {
 	Repo             string   `json:"repo,omitempty" jsonschema:"Legacy alias for memory"`
 	PostBounty       *bool    `json:"postBounty,omitempty" jsonschema:"Auto-post a bounded 0%-CPU StandingOrder bounty if 0 offers match immediately (default true)"`
 	BountyTTLSeconds int64    `json:"bountyTtlSeconds,omitempty" jsonschema:"StandingOrder bounty lifetime in seconds (default 86400)"`
-	RequireZK        bool     `json:"requireZk,omitempty" jsonschema:"Require seller BN254 PLONK BlindSale ZK proof before payment"`
-	ZKOnChain        bool     `json:"zkOnChain,omitempty" jsonschema:"Require Gear 2 on-chain Groth16 BuyGated settlement"`
+	RequireZK        bool     `json:"requireZk,omitempty" jsonschema:"[Experimental, disabled by default] Require Gear 1 BN254 PLONK BlindSale ZK proof before payment (requires --enable-zk)"`
+	ZKOnChain        bool     `json:"zkOnChain,omitempty" jsonschema:"[Experimental, disabled by default] Require Gear 2 on-chain BN254 Groth16 BuyGated settlement (requires --enable-zk)"`
 	ZKMinUnits       uint32   `json:"zkMinUnits,omitempty" jsonschema:"Optional minimum ZK-proven unit count"`
 }
 

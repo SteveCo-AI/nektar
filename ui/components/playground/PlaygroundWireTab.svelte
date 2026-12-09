@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { flip } from 'svelte/animate'
+  import { fly } from 'svelte/transition'
   import type { DockClient, State } from '../../lib/types'
   import { firstLine, prettyMemoryName } from '../../lib/format'
+  import { motionDuration, panelFly } from '../../lib/motion'
   import { formatSeenAgoMs, isDockLiveState } from '../../lib/playground'
 
   interface Props {
@@ -73,6 +76,7 @@
           type="button"
           class="live-pill mono xs"
           class:active={clientFilter === app.label}
+          in:fly={panelFly({ y: 4, duration: 160 })}
           onclick={() => (clientFilter = clientFilter === app.label ? 'all' : app.label)}
         >
           <span class="ok-dot" aria-hidden="true"></span>
@@ -113,7 +117,11 @@
       </div>
 
       {#each filteredEvents as ev (ev.id)}
-        <div class="wr-row">
+        <div
+          class="wr-row"
+          in:fly={panelFly({ y: -8, duration: 190 })}
+          animate:flip={{ duration: motionDuration(180) }}
+        >
           <span class="mono xs mut">{formatSeenAgoMs(ev.at) || 'now'}</span>
           <span class="wr-agent">{ev.agent || 'MCP Agent'}</span>
           <span class="mono xs wr-act" class:ok={ev.action === 'ground'} class:amber={ev.action === 'remember'}>
@@ -164,6 +172,7 @@
     border-radius: 50%;
     background: var(--ok);
     flex-shrink: 0;
+    animation: nektar-sonar 2.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .wr-controls {
     display: flex;
@@ -178,6 +187,10 @@
     padding: 0.28rem 0.55rem;
     color: var(--ink);
     font-size: 12px;
+    transition: border-color 140ms var(--ease);
+  }
+  .wr-select:focus {
+    border-color: var(--amber);
   }
   .seg {
     display: inline-flex;
@@ -194,6 +207,13 @@
     font-size: 11.5px;
     color: var(--mut);
     cursor: pointer;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .seg button:hover {
+    color: var(--ink);
+  }
+  .seg button:active {
+    transform: scale(0.97);
   }
   .seg button.on {
     background: var(--surf2);
@@ -218,9 +238,17 @@
     padding: 0.2rem 0.6rem;
     color: var(--ink);
     cursor: pointer;
+    transition: border-color 150ms var(--ease), background-color 150ms var(--ease), transform 110ms var(--ease);
+  }
+  .live-pill:hover {
+    border-color: var(--line2);
+  }
+  .live-pill:active {
+    transform: scale(0.97);
   }
   .live-pill.active {
     border-color: var(--ok);
+    background: var(--ok-soft);
   }
   .ok-dot {
     width: 6px;
@@ -257,6 +285,13 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+    transition: filter 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-pri:hover {
+    filter: brightness(1.06);
+  }
+  .btn-pri:active {
+    transform: scale(0.97);
   }
   .btn-ghost {
     background: none;
@@ -266,6 +301,14 @@
     font-size: 12.5px;
     color: var(--ink2);
     cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-ghost:hover {
+    border-color: var(--ink2);
+    color: var(--ink);
+  }
+  .btn-ghost:active {
+    transform: scale(0.97);
   }
   .wr-list {
     display: flex;
@@ -279,6 +322,13 @@
     align-items: center;
     padding: 0.52rem 0.95rem;
     border-bottom: 1px solid var(--line);
+  }
+  .wr-row {
+    transition: background-color 140ms var(--ease);
+    animation: nektar-row-flash 850ms var(--ease) 1;
+  }
+  .wr-row:hover {
+    background-color: var(--row-hover);
   }
   .wr-row:last-child {
     border-bottom: 0;

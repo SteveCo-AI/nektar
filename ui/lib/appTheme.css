@@ -242,6 +242,46 @@ input[type='number']::-webkit-inner-spin-button {
   margin: 0;
 }
 
+/* Established AI Playground motion keyframes (Vercel AI Elements / Linear / ChatGPT style) */
+@keyframes nektar-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes nektar-sonar {
+  0% {
+    box-shadow: 0 0 0 0 var(--ok-line);
+  }
+  70% {
+    box-shadow: 0 0 0 7px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes nektar-bar-sweep {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes nektar-row-flash {
+  0% {
+    background-color: var(--amber-soft-hi);
+  }
+  100% {
+    background-color: transparent;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

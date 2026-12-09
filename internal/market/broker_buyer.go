@@ -18,6 +18,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/eventbus"
 	"github.com/kryptokrates/nektar/internal/nmu"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/zk"
 )
 
 // ExecuteBuyerDealDirect executes the complete P2P BuyerDeal state machine over Nektar's single
@@ -630,7 +631,10 @@ func (b *Broker) Want(ctx context.Context, req WantRequest) (*store.DealRecord, 
 	}
 	wantID := fmt.Sprintf("want-%s-%s", shortPub(b.PubHex()), randSuffix)
 	reqZK := req.RequireZK || req.ZKOnChain
-	if !reqZK && b.engine != nil && b.engine.Policy() != nil && b.engine.Policy().AutonomyConfig().RequireZK {
+	if reqZK && (b.engine == nil || !b.engine.ZKEngine().Enabled()) {
+		return nil, zk.ErrZKExperimentalDisabled
+	}
+	if !reqZK && b.engine != nil && b.engine.ZKEngine().Enabled() && b.engine.Policy() != nil && b.engine.Policy().AutonomyConfig().RequireZK {
 		reqZK = true
 	}
 	var zkNonceHex string

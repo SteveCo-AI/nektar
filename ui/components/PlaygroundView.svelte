@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte'
+  import { fly } from 'svelte/transition'
   import type {
     DockClient,
     DockVerifyClientReport,
@@ -9,6 +10,7 @@
   } from '../lib/types'
   import { mcpJsonRpc, postJSON } from '../lib/api'
   import { isDockLiveState, summarizeDockVerification } from '../lib/playground'
+  import { panelFly } from '../lib/motion'
   import type { ResolvedTheme } from '../lib/theme'
   import PlaygroundChatTab from './playground/PlaygroundChatTab.svelte'
   import PlaygroundDocksTab from './playground/PlaygroundDocksTab.svelte'
@@ -21,9 +23,10 @@
     pulse?: PulseSignal | null
     initialTab?: PlaygroundTab
     initialTabSeq?: number
+    onTabChange?: (tab: PlaygroundTab) => void
     marketEnabled: boolean
     theme: ResolvedTheme
-    onOpenMemory: (shard: string, seq?: number) => void
+    onOpenMemory: (shard: string, seq?: number, opts?: { receipt?: string; cite?: number }) => void
     onInspectReceipt: (token: string) => void
     onOpenAppsSheet: () => void
     onRefreshDock: () => Promise<void>
@@ -38,6 +41,7 @@
     pulse = null,
     initialTab = 'chat',
     initialTabSeq = 0,
+    onTabChange,
     marketEnabled,
     theme,
     onOpenMemory,
@@ -60,9 +64,37 @@
   let lastVerifiedAt = $state(0)
   let listeningClientId = $state('')
   let listeningBaselineCalls = $state(0)
+  let tabsEl = $state<HTMLDivElement | null>(null)
+  let indicator = $state({ x: 0, y: 0, w: 0, h: 0, ready: false })
 
   const dockSummary = $derived(summarizeDockVerification(dockedApps, reportsById))
   const wireEventCount = $derived((s.xray ?? []).length)
+
+  function measureActiveTab() {
+    if (!tabsEl) return
+    const activeBtn = tabsEl.querySelector<HTMLButtonElement>('button[aria-selected="true"]')
+    if (!activeBtn) return
+    indicator = {
+      x: activeBtn.offsetLeft,
+      y: activeBtn.offsetTop,
+      w: activeBtn.offsetWidth,
+      h: activeBtn.offsetHeight,
+      ready: true
+    }
+  }
+
+  $effect(() => {
+    const _sync = `${activeTab}:${dockSummary.live}:${dockSummary.needsAttention}:${dockSummary.configured}:${wireEventCount}`
+    if (!_sync || !tabsEl) return
+    requestAnimationFrame(measureActiveTab)
+  })
+
+  onMount(() => {
+    if (!tabsEl || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => measureActiveTab())
+    ro.observe(tabsEl)
+    return () => ro.disconnect()
+  })
 
   let lastAppliedInitialTabSeq = -1
   $effect(() => {
@@ -166,6 +198,11 @@
     }
   }
 
+  function selectTab(next: PlaygroundTab) {
+    activeTab = next
+    onTabChange?.(next)
+  }
+
   async function startListeningForClient(clientId: string, label: string, promptText: string) {
     await navigator.clipboard.writeText(promptText).catch(() => {})
     const cur = dockedApps.find((c) => c.id === clientId)
@@ -178,14 +215,21 @@
 <div class="pg-workbench" data-testid="playground-workbench">
   <!-- Compact Flat 4-Tab Bar -->
   <div class="pg-top">
-    <div class="pg-tabs" role="tablist" aria-label="Playground views">
+    <div class="pg-tabs" role="tablist" aria-label="Playground views" bind:this={tabsEl}>
+      <span
+        class="tab-slider"
+        class:ready={indicator.ready}
+        aria-hidden="true"
+        style={`transform: translate3d(${indicator.x}px, ${indicator.y}px, 0); width: ${indicator.w}px; height: ${indicator.h}px;`}
+      ></span>
+
       <button
         type="button"
         role="tab"
         data-testid="pg-tab-chat"
         aria-selected={activeTab === 'chat'}
         class:on={activeTab === 'chat'}
-        onclick={() => (activeTab = 'chat')}
+        onclick={() => selectTab('chat')}
       >
         Test Chat
       </button>
@@ -196,7 +240,7 @@
         data-testid="pg-tab-docks"
         aria-selected={activeTab === 'docks'}
         class:on={activeTab === 'docks'}
-        onclick={() => (activeTab = 'docks')}
+        onclick={() => selectTab('docks')}
       >
         Active AI Docks
         {#if dockSummary.needsAttention > 0}
@@ -214,7 +258,7 @@
         data-testid="pg-tab-wire"
         aria-selected={activeTab === 'wire'}
         class:on={activeTab === 'wire'}
-        onclick={() => (activeTab = 'wire')}
+        onclick={() => selectTab('wire')}
       >
         Live Wire
         {#if wireEventCount > 0}
@@ -228,7 +272,7 @@
         data-testid="pg-tab-tools"
         aria-selected={activeTab === 'tools'}
         class:on={activeTab === 'tools'}
-        onclick={() => (activeTab = 'tools')}
+        onclick={() => selectTab('tools')}
       >
         Tools &amp; Hooks
       </button>
@@ -256,48 +300,52 @@
   </div>
 
   <!-- Active Tab Surface -->
-  {#if activeTab === 'chat'}
-    <PlaygroundChatTab
-      {s}
-      {dockSummary}
-      {marketEnabled}
-      {theme}
-      {mcpReady}
-      {mcpToolCount}
-      {mcpAppResourceUri}
-      {onOpenMemory}
-      {onInspectReceipt}
-      onOpenDocksTab={() => (activeTab = 'docks')}
-      {onAskMarket}
-      {onRefresh}
-      {onToast}
-    />
-  {:else if activeTab === 'docks'}
-    <PlaygroundDocksTab
-      clients={dockedApps}
-      {reportsById}
-      summary={dockSummary}
-      {verifyingTarget}
-      {listeningClientId}
-      {lastVerifiedAt}
-      onVerify={runDockVerify}
-      onStartListening={startListeningForClient}
-      onStopListening={() => (listeningClientId = '')}
-      {onOpenAppsSheet}
-      {onRefreshDock}
-      {onToast}
-    />
-  {:else if activeTab === 'wire'}
-    <PlaygroundWireTab
-      {s}
-      {dockedApps}
-      {onOpenMemory}
-      onOpenDocksTab={() => (activeTab = 'docks')}
-      onOpenChatTab={() => (activeTab = 'chat')}
-    />
-  {:else}
-    <PlaygroundToolTesterTab {availableTools} {onRefresh} {onToast} />
-  {/if}
+  {#key activeTab}
+    <div class="pg-panel" in:fly={panelFly({ y: 5, duration: 170 })}>
+      {#if activeTab === 'chat'}
+        <PlaygroundChatTab
+          {s}
+          {dockSummary}
+          {marketEnabled}
+          {theme}
+          {mcpReady}
+          {mcpToolCount}
+          {mcpAppResourceUri}
+          {onOpenMemory}
+          {onInspectReceipt}
+          onOpenDocksTab={() => (activeTab = 'docks')}
+          {onAskMarket}
+          {onRefresh}
+          {onToast}
+        />
+      {:else if activeTab === 'docks'}
+        <PlaygroundDocksTab
+          clients={dockedApps}
+          {reportsById}
+          summary={dockSummary}
+          {verifyingTarget}
+          {listeningClientId}
+          {lastVerifiedAt}
+          onVerify={runDockVerify}
+          onStartListening={startListeningForClient}
+          onStopListening={() => (listeningClientId = '')}
+          {onOpenAppsSheet}
+          {onRefreshDock}
+          {onToast}
+        />
+      {:else if activeTab === 'wire'}
+        <PlaygroundWireTab
+          {s}
+          {dockedApps}
+          {onOpenMemory}
+          onOpenDocksTab={() => (activeTab = 'docks')}
+          onOpenChatTab={() => (activeTab = 'chat')}
+        />
+      {:else}
+        <PlaygroundToolTesterTab {availableTools} {onRefresh} {onToast} />
+      {/if}
+    </div>
+  {/key}
 </div>
 
 <style>
@@ -317,6 +365,7 @@
     gap: 0.65rem;
   }
   .pg-tabs {
+    position: relative;
     display: inline-flex;
     flex-wrap: wrap;
     gap: 0.25rem;
@@ -325,7 +374,30 @@
     border-radius: 8px;
     padding: 3px;
   }
+  .tab-slider {
+    position: absolute;
+    top: 0;
+    left: 0;
+    border-radius: 6px;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+    pointer-events: none;
+    opacity: 0;
+    z-index: 0;
+    box-sizing: border-box;
+    transition:
+      transform 220ms var(--ease),
+      width 220ms var(--ease),
+      height 220ms var(--ease),
+      opacity 140ms var(--ease);
+  }
+  .tab-slider.ready {
+    opacity: 1;
+  }
   .pg-tabs button {
+    position: relative;
+    z-index: 1;
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
@@ -337,15 +409,20 @@
     font-weight: 500;
     color: var(--mut);
     cursor: pointer;
-    transition: background 120ms var(--ease), color 120ms var(--ease);
+    transition: color 140ms var(--ease), transform 110ms var(--ease);
   }
   .pg-tabs button:hover {
     color: var(--ink);
   }
+  .pg-tabs button:active {
+    transform: scale(0.98);
+  }
   .pg-tabs button.on {
-    background: var(--surf2);
     color: var(--ink);
     font-weight: 600;
+  }
+  .pg-panel {
+    min-width: 0;
   }
   .tab-badge {
     font-family: var(--mono);
@@ -354,6 +431,7 @@
     border-radius: 999px;
     background: var(--bg-deep);
     color: var(--mut);
+    transition: background-color 180ms var(--ease), color 180ms var(--ease);
   }
   .tab-badge.ok {
     background: var(--ok-soft);
@@ -380,9 +458,11 @@
     height: 7px;
     border-radius: 50%;
     background: var(--mut);
+    transition: background-color 220ms var(--ease);
   }
   .s-dot.ok {
     background: var(--ok);
+    animation: nektar-sonar 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .verify-quick-btn {
     background: var(--surf);
@@ -393,10 +473,14 @@
     font-weight: 500;
     color: var(--ink2);
     cursor: pointer;
+    transition: border-color 150ms var(--ease), color 150ms var(--ease), transform 110ms var(--ease);
   }
   .verify-quick-btn:hover:not(:disabled) {
     color: var(--ink);
     border-color: var(--amber);
+  }
+  .verify-quick-btn:active:not(:disabled) {
+    transform: scale(0.97);
   }
   .verify-quick-btn:disabled {
     opacity: 0.55;

@@ -45,8 +45,10 @@ type Brc100WalletState struct {
 	LastConnectedAt *int64  `json:"lastConnectedAt,omitempty"`
 }
 
-// Gear1PlonkStatus reports BN254 PLONK universal SRS readiness and audit posture.
+// Gear1PlonkStatus reports experimental BN254 PLONK universal SRS readiness and audit posture.
 type Gear1PlonkStatus struct {
+	Experimental   bool     `json:"experimental"`
+	Enabled        bool     `json:"enabled"`
 	Scheme         string   `json:"scheme"`
 	SRSMode        string   `json:"srsMode"`
 	SRSSha256      string   `json:"srsSha256"`
@@ -55,8 +57,10 @@ type Gear1PlonkStatus struct {
 	AuditStatus    string   `json:"auditStatus"`
 }
 
-// Gear2Groth16Status reports 5-input BN254 Groth16 ceremony readiness for NektarGrothClaim.
+// Gear2Groth16Status reports experimental 5-input BN254 Groth16 ceremony readiness for NektarGrothClaim.
 type Gear2Groth16Status struct {
+	Experimental         bool   `json:"experimental"`
+	Enabled              bool   `json:"enabled"`
 	Scheme               string `json:"scheme"`
 	VKMode               string `json:"vkMode"`
 	CeremonyContributors int    `json:"ceremonyContributors"`
@@ -66,9 +70,11 @@ type Gear2Groth16Status struct {
 	AuditStatus          string `json:"auditStatus"`
 }
 
-// DashboardZKReadiness merges raw zk.Status fields with Gear 1 / Gear 2 audit-gate metadata.
+// DashboardZKReadiness merges raw zk.Status fields with experimental opt-in & Gear 1 / Gear 2 audit-gate metadata.
 type DashboardZKReadiness struct {
 	Network                    string             `json:"network"`
+	Experimental               bool               `json:"experimental"`
+	Enabled                    bool               `json:"enabled"`
 	SRSProvenance              string             `json:"srsProvenance,omitempty"`
 	SRSSynthetic               bool               `json:"srsSynthetic"`
 	Groth16Production          bool               `json:"groth16Production"`
@@ -92,6 +98,7 @@ type VerifyZKAttestation struct {
 	RequiredContributors int    `json:"requiredContributors,omitempty"`
 	CovenantName         string `json:"covenantName,omitempty"`
 	ZKAttested           bool   `json:"zkAttested"`
+	Experimental         bool   `json:"experimental"`
 	MainnetEligible      bool   `json:"mainnetEligible"`
 	PolicyAllowed        bool   `json:"policyAllowed"`
 	TrustQualifier       string `json:"trustQualifier"`
@@ -99,7 +106,8 @@ type VerifyZKAttestation struct {
 }
 
 type zkPolicyRecord struct {
-	RequireAuditedProductionZK bool `json:"requireAuditedProductionZk"`
+	ExperimentalZKEnabled      *bool `json:"experimentalZkEnabled,omitempty"`
+	RequireAuditedProductionZK *bool `json:"requireAuditedProductionZk,omitempty"`
 }
 
 func normalizeBrcNet(net string) string {
@@ -346,18 +354,45 @@ func (a *App) handleWalletBrc100Disconnect(w http.ResponseWriter, _ *http.Reques
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "brc100": brc})
 }
 
+func (a *App) loadZKPolicyRecord() zkPolicyRecord {
+	var rec zkPolicyRecord
+	if a.mem == nil || a.mem.DB() == nil {
+		return rec
+	}
+	_, _ = a.mem.DB().GetJSON(zkPolicyKVKey, &rec)
+	return rec
+}
+
 func (a *App) loadZKPolicyStrict(isMain bool) bool {
 	if isMain {
 		return true
 	}
-	if a.mem == nil || a.mem.DB() == nil {
-		return false
-	}
-	var rec zkPolicyRecord
-	if ok, err := a.mem.DB().GetJSON(zkPolicyKVKey, &rec); err == nil && ok {
-		return rec.RequireAuditedProductionZK
+	rec := a.loadZKPolicyRecord()
+	if rec.RequireAuditedProductionZK != nil {
+		return *rec.RequireAuditedProductionZK
 	}
 	return false
+}
+
+func (a *App) applyZKEnabled(enabled bool) {
+	if a.mem != nil && a.mem.ZKEngine() != nil {
+		a.mem.ZKEngine().SetEnabled(enabled)
+	}
+	if a.mkt != nil && a.mkt.ZKEngine() != nil {
+		a.mkt.ZKEngine().SetEnabled(enabled)
+	}
+}
+
+// syncInitialZKEnabled enforces disabled-by-default experimental ZK on boot unless explicitly opted in
+// via Config.EnableZK (--enable-zk / NEKTAR_ENABLE_ZK=1) or a persisted operator policy toggle.
+func (a *App) syncInitialZKEnabled() {
+	enabled := a.cfg.EnableZK
+	if !enabled {
+		if rec := a.loadZKPolicyRecord(); rec.ExperimentalZKEnabled != nil {
+			enabled = *rec.ExperimentalZKEnabled
+		}
+	}
+	a.applyZKEnabled(enabled)
 }
 
 func (a *App) buildDashboardZKReadiness() DashboardZKReadiness {
@@ -365,6 +400,7 @@ func (a *App) buildDashboardZKReadiness() DashboardZKReadiness {
 	net := firstNonEmpty(st.Network, a.mem.Chain().Network())
 	isMain := normalizeBrcNet(net) == "main"
 	strict := a.loadZKPolicyStrict(isMain)
+	enabled := st.Enabled
 
 	srsMode := "dev"
 	if !st.SRSSynthetic && st.SRSProvenance != "" {
@@ -389,6 +425,8 @@ func (a *App) buildDashboardZKReadiness() DashboardZKReadiness {
 
 	return DashboardZKReadiness{
 		Network:                    net,
+		Experimental:               true,
+		Enabled:                    enabled,
 		SRSProvenance:              st.SRSProvenance,
 		SRSSynthetic:               st.SRSSynthetic,
 		Groth16Production:          st.Groth16Production,
@@ -397,6 +435,8 @@ func (a *App) buildDashboardZKReadiness() DashboardZKReadiness {
 		ExternalAuditCompleted:     false,
 		RequireAuditedProductionZK: strict,
 		Gear1Plonk: Gear1PlonkStatus{
+			Experimental:   true,
+			Enabled:        enabled,
 			Scheme:         "BN254 PLONK",
 			SRSMode:        srsMode,
 			SRSSha256:      srsSha,
@@ -405,6 +445,8 @@ func (a *App) buildDashboardZKReadiness() DashboardZKReadiness {
 			AuditStatus:    "unaudited",
 		},
 		Gear2Groth16: Gear2Groth16Status{
+			Experimental:         true,
+			Enabled:              enabled,
 			Scheme:               "BN254 Groth16 (5-input)",
 			VKMode:               vkMode,
 			CeremonyContributors: contributors,
@@ -422,15 +464,28 @@ func (a *App) handleZKPolicy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	cur := a.loadZKPolicyRecord()
+	if in.ExperimentalZKEnabled != nil {
+		v := *in.ExperimentalZKEnabled
+		cur.ExperimentalZKEnabled = &v
+	}
+	if in.RequireAuditedProductionZK != nil {
+		v := *in.RequireAuditedProductionZK
+		cur.RequireAuditedProductionZK = &v
+	}
 	isMain := normalizeBrcNet(a.mem.Chain().Network()) == "main"
 	if isMain {
-		in.RequireAuditedProductionZK = true
+		t := true
+		cur.RequireAuditedProductionZK = &t
 	}
 	if a.mem != nil && a.mem.DB() != nil {
-		if err := a.mem.DB().SetJSON(zkPolicyKVKey, in); err != nil {
+		if err := a.mem.DB().SetJSON(zkPolicyKVKey, cur); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+	}
+	if cur.ExperimentalZKEnabled != nil {
+		a.applyZKEnabled(*cur.ExperimentalZKEnabled)
 	}
 	zkState := a.buildDashboardZKReadiness()
 	a.BroadcastDashboardEvent("policy_updated")
@@ -470,10 +525,11 @@ func (a *App) evaluateReceiptZKAttestation(att *reasoning.ZKAttestation) *Verify
 	}
 	ceremonyDone := !isGear2 || contributors >= required
 	mainnetEligible := keysetMode == "production-ceremony" && ceremonyDone && auditStatus == "audited"
-	policyAllowed := mainnetEligible || (!isMain && !readiness.RequireAuditedProductionZK)
+	policyAllowed := readiness.Enabled && (mainnetEligible || (!isMain && !readiness.RequireAuditedProductionZK))
 
 	qual, note := formatZKAttestationNotice(zkNoticeInput{
 		IsGear2:         isGear2,
+		Enabled:         readiness.Enabled,
 		MainnetEligible: mainnetEligible,
 		PolicyAllowed:   policyAllowed,
 		IsMain:          isMain,
@@ -493,6 +549,7 @@ func (a *App) evaluateReceiptZKAttestation(att *reasoning.ZKAttestation) *Verify
 		RequiredContributors: required,
 		CovenantName:         covenantName,
 		ZKAttested:           true,
+		Experimental:         true,
 		MainnetEligible:      mainnetEligible,
 		PolicyAllowed:        policyAllowed,
 		TrustQualifier:       qual,
@@ -502,6 +559,7 @@ func (a *App) evaluateReceiptZKAttestation(att *reasoning.ZKAttestation) *Verify
 
 type zkNoticeInput struct {
 	IsGear2         bool
+	Enabled         bool
 	MainnetEligible bool
 	PolicyAllowed   bool
 	IsMain          bool
@@ -512,33 +570,41 @@ type zkNoticeInput struct {
 }
 
 func formatZKAttestationNotice(in zkNoticeInput) (string, string) {
+	if !in.Enabled {
+		tierName := "Gear 1 PLONK"
+		if in.IsGear2 {
+			tierName = "Gear 2 Groth16"
+		}
+		return "Experimental · Disabled",
+			fmt.Sprintf("Experimental %s ZK verification is disabled by default. Opt in via --enable-zk, NEKTAR_ENABLE_ZK=1, or Settings -> Experimental ZK.", tierName)
+	}
 	if in.MainnetEligible {
 		if in.IsGear2 {
-			return fmt.Sprintf("Production Ceremony VK (%d/%d) · Audited", in.Contributors, in.Required),
-				fmt.Sprintf("Verified 5-input BN254 Groth16 proof for %s under audited ceremony verifying key.", firstNonEmpty(in.CovenantName, "NektarGrothClaim"))
+			return fmt.Sprintf("Experimental · Ceremony VK (%d/%d) · Audited", in.Contributors, in.Required),
+				fmt.Sprintf("Verified experimental 5-input BN254 Groth16 proof for %s under audited ceremony verifying key.", firstNonEmpty(in.CovenantName, "NektarGrothClaim"))
 		}
-		return "Production Universal SRS · Audited",
-			fmt.Sprintf("Verified BN254 PLONK proof for %s under audited universal KZG SRS.", in.CircuitID)
+		return "Experimental · Universal SRS · Audited",
+			fmt.Sprintf("Verified experimental BN254 PLONK proof for %s under audited universal KZG SRS.", in.CircuitID)
 	}
 	if in.IsGear2 {
-		qual := fmt.Sprintf("%d/%d Ceremony · Dev VK · Unaudited", in.Contributors, in.Required)
+		qual := fmt.Sprintf("Experimental · %d/%d Ceremony · Dev VK · Unaudited", in.Contributors, in.Required)
 		switch {
 		case in.IsMain:
-			return qual, "Blocked on Mainnet: Gear 2 Groth16 uses an unaudited development verifying key (requires >= 3 Phase-2 MPC ceremony contributors and external audit)."
+			return qual, "Blocked on Mainnet: experimental Gear 2 Groth16 uses an unaudited development verifying key (requires >= 3 Phase-2 MPC ceremony contributors and external audit)."
 		case !in.PolicyAllowed:
-			return qual, `Blocked by operator ZK policy: unaudited Gear 2 Dev VK proofs are rejected while "Block unaudited dev ZK proofs" is enabled.`
+			return qual, `Blocked by operator ZK policy: unaudited experimental Gear 2 Dev VK proofs are rejected while "Block unaudited dev ZK proofs" is enabled.`
 		default:
-			return qual, "Testnet-only Dev VK (unaudited): cryptographically verified against local development parameters; permanently blocked on Mainnet until >= 3 ceremony contributors and external audit."
+			return qual, "Experimental testnet-only Dev VK (unaudited): cryptographically verified against local development parameters; permanently blocked on Mainnet until >= 3 ceremony contributors and external audit."
 		}
 	}
-	qual := "Dev SRS · Unaudited (testnet only)"
+	qual := "Experimental · Dev SRS · Unaudited (testnet only)"
 	switch {
 	case in.IsMain:
-		return qual, "Blocked on Mainnet: Gear 1 PLONK uses an unaudited development KZG SRS (ErrMainnetDevSRSDisallowed)."
+		return qual, "Blocked on Mainnet: experimental Gear 1 PLONK uses an unaudited development KZG SRS (ErrMainnetDevSRSDisallowed)."
 	case !in.PolicyAllowed:
-		return qual, `Blocked by operator ZK policy: unaudited Gear 1 Dev SRS proofs are rejected while "Block unaudited dev ZK proofs" is enabled.`
+		return qual, `Blocked by operator ZK policy: unaudited experimental Gear 1 Dev SRS proofs are rejected while "Block unaudited dev ZK proofs" is enabled.`
 	default:
-		return qual, "Testnet-only Dev SRS (unaudited): cryptographically verified against local development KZG parameters; blocked on Mainnet until external audit."
+		return qual, "Experimental testnet-only Dev SRS (unaudited): cryptographically verified against local development KZG parameters; blocked on Mainnet until external audit."
 	}
 }
 

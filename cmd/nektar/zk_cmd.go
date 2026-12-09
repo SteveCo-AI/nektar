@@ -20,10 +20,12 @@ import (
 
 // buildZKEngineFromEnv constructs the shared pure-Go gnark BN254 ZK engine backed by dataDir/zk,
 // honoring optional ceremony-finalized Gear 2 Groth16 keys and pinned universal SRS env variables.
+// Experimental Gear 1 (PLONK) & Gear 2 (Groth16) proving is disabled by default unless NEKTAR_ENABLE_ZK=1 or --enable-zk is set.
 func buildZKEngineFromEnv(dataDir, network string) (*zk.Engine, error) {
 	cfg := zk.EngineConfig{
-		DataDir: dataDir,
-		Network: network,
+		DataDir:  dataDir,
+		Network:  network,
+		Disabled: !envZKEnabled(),
 		SRS: zk.SRSConfig{
 			DataDir:        dataDir,
 			Network:        network,
@@ -81,16 +83,19 @@ func cmdZK(args []string) error {
 }
 
 func printZKUsage() {
-	fmt.Println(`nektar zk — Pure-Go gnark BN254 + Poseidon2 Zero-Knowledge CLI
+	fmt.Println(`nektar zk — Pure-Go gnark BN254 + Poseidon2 Zero-Knowledge CLI [Experimental — disabled by default]
+
+Gear 1 (BN254 PLONK) and Gear 2 (BN254 Groth16) ZK proving are experimental and disabled by default.
+Opt in via --enable-zk, NEKTAR_ENABLE_ZK=1, or Dashboard Settings -> Experimental ZK.
 
 Subcommands:
-  nektar zk status      Show ZK engine network, universal SRS provenance, and Gear 2 Groth16 readiness
-  nektar zk init        Pre-warm universal BN254 KZG SRS and cache Gear 1 PLONK circuits under <data-dir>/zk/
-  nektar zk import-ptau Import audited iden3/Hermez BN254 .ptau into canonical KZG SRS (and optionally init Gear 2 ceremony)
-  nektar zk prove       Generate a BN254 PLONK membership+clearance proof (-shard, -seq, -level, -query)
+  nektar zk status      Show experimental ZK status (enabled/disabled), universal SRS provenance & Gear 2 Groth16 readiness
+  nektar zk init        [Experimental] Pre-warm universal BN254 KZG SRS & cache Gear 1 PLONK circuits (requires --enable-zk)
+  nektar zk import-ptau [Experimental] Import audited iden3/Hermez BN254 .ptau into canonical KZG SRS
+  nektar zk prove       [Experimental] Generate a Gear 1 BN254 PLONK membership+clearance proof (requires --enable-zk)
   nektar zk verify      Verify a stored ZK proof artifact locally by commit hash (-commit <64hex>)
-  nektar zk export-vk   Export Rúnar SP1-format Gear 2 BN254 Groth16 vk.json (-out, -ceremony-dir)
-  nektar zk ceremony    Run Gear 2 BN254 Groth16 Phase-2 MPC ceremony (init | contribute | verify | finalize)`)
+  nektar zk export-vk   [Experimental] Export Rúnar SP1-format Gear 2 BN254 Groth16 vk.json (-out, -ceremony-dir)
+  nektar zk ceremony    [Experimental] Run Gear 2 BN254 Groth16 Phase-2 MPC ceremony (init | contribute | verify | finalize)`)
 }
 
 func cmdZKStatus(args []string) error {
@@ -121,12 +126,17 @@ func cmdZKStatus(args []string) error {
 	if *asJSON {
 		return printJSON(st)
 	}
-	fmt.Printf("nektar zk status (%s)\n", st.Network)
+	fmt.Printf("nektar zk status (%s) [Experimental]\n", st.Network)
+	if st.Enabled {
+		fmt.Printf("  enabled           : true (experimental opt-in active)\n")
+	} else {
+		fmt.Printf("  enabled           : false (experimental — disabled by default; pass --enable-zk or NEKTAR_ENABLE_ZK=1)\n")
+	}
 	fmt.Printf("  cacheDir          : %s\n", st.CacheDir)
 	if st.SRSProvenance != "" {
 		fmt.Printf("  srsProvenance     : %s (synthetic=%v)\n", st.SRSProvenance, st.SRSSynthetic)
 	} else {
-		fmt.Printf("  srsProvenance     : not yet warmed (run `nektar zk init`)\n")
+		fmt.Printf("  srsProvenance     : not yet warmed (run `nektar zk init --enable-zk`)\n")
 	}
 	fmt.Printf("  groth16Production : %v\n", st.Groth16Production)
 	fmt.Printf("  compiledCircuits  : %v\n", st.CompiledCircuits)
@@ -138,7 +148,12 @@ func cmdZKInit(args []string) error {
 	circuitsCSV := fs.String("circuits", "compact,volumetric,membership,derivation", "Comma-separated circuits to warm (compact|volumetric|membership|derivation)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
+	enableZK := fs.Bool("enable-zk", envZKEnabled(), "Opt in to experimental Gear 1/Gear 2 ZK circuit warming")
 	_ = fs.Parse(args)
+	if !*enableZK {
+		return zk.ErrZKExperimentalDisabled
+	}
+	_ = os.Setenv("NEKTAR_ENABLE_ZK", "1")
 
 	net := strings.TrimSpace(*netName)
 	if net == "" {
@@ -299,7 +314,12 @@ func cmdZKProve(args []string) error {
 	level := fs.Uint("level", 1, "Minimum required clearance level (1..255)")
 	queryID := fs.String("query", "", "Optional unique verifier query ID")
 	dataDir := fs.String("data-dir", "", "Data directory override")
+	enableZK := fs.Bool("enable-zk", envZKEnabled(), "Opt in to experimental Gear 1 PLONK proving")
 	_ = fs.Parse(args)
+	if !*enableZK {
+		return zk.ErrZKExperimentalDisabled
+	}
+	_ = os.Setenv("NEKTAR_ENABLE_ZK", "1")
 
 	if *seq <= 0 {
 		return errors.New("zk prove: -seq <n> (> 0) is required")

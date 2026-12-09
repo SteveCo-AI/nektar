@@ -85,20 +85,25 @@
     const isEscrow = offer.settlementMode === 'escrow'
     if (!zkStatus) {
       return isEscrow
-        ? { label: 'Escrow/ZK audit unverified', tone: 'amber' }
-        : { label: 'SPV hash-reveal · ZK status unavailable', tone: 'mut' }
+        ? { label: 'Experimental ZK · status unavailable', tone: 'amber' }
+        : { label: 'SPV hash-reveal', tone: 'mut' }
+    }
+    if (!zkStatus.enabled) {
+      return isEscrow
+        ? { label: 'Experimental ZK · disabled', tone: 'amber' }
+        : { label: 'SPV hash-reveal', tone: 'mut' }
     }
     const g2 = zkStatus.gear2Groth16
     const g1 = zkStatus.gear1Plonk
     if (zkStatus.externalAuditCompleted && g2.auditStatus === 'audited') {
-      return { label: `ZK audited (${g2.vkMode})`, tone: 'ok' }
+      return { label: `Experimental ZK audited (${g2.vkMode})`, tone: 'ok' }
     }
     if (isEscrow) {
       const modeTag = g2.vkMode === 'dev' ? 'dev keys' : 'pre-audit'
-      return { label: `Escrow/ZK ${g2.auditStatus || 'unaudited'} (${modeTag})`, tone: 'amber' }
+      return { label: `Experimental ZK ${g2.auditStatus || 'unaudited'} (${modeTag})`, tone: 'amber' }
     }
     return {
-      label: `SPV hash-reveal · ZK ${g1.auditStatus || 'unaudited'}`,
+      label: `SPV hash-reveal · Experimental ZK ${g1.auditStatus || 'unaudited'}`,
       tone: 'mut'
     }
   })

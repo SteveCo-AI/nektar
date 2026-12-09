@@ -35,6 +35,7 @@ type serveOptions struct {
 	addr         string
 	withHub      bool
 	enableMarket bool
+	enableZK     bool
 	hubListen    string
 	netName      string
 	dataDir      string
@@ -48,6 +49,7 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	addr := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420 main | 127.0.0.1:18430 testnet)")
 	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Also start co-process bare-origin LightBSV Overlay Host")
 	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile (enabled by default)")
+	enableZK := fs.Bool("enable-zk", envZKEnabled(), "Enable experimental Gear 1 (PLONK) & Gear 2 (Groth16) ZK proving (disabled by default)")
 	hubListen := fs.String("hub-listen", "", "Bare-origin listen address for co-process LightBSV Overlay Host")
 	getNet := registerNetworkFlags(fs, "")
 	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
@@ -111,11 +113,15 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	if *ephemeral {
 		_ = os.Setenv("NEKTAR_EPHEMERAL", "1")
 	}
+	if *enableZK {
+		_ = os.Setenv("NEKTAR_ENABLE_ZK", "1")
+	}
 	marketOn := *enableMarket || *withHub
 	return serveOptions{
 		addr:         resolvedAddr,
 		withHub:      *withHub,
 		enableMarket: marketOn,
+		enableZK:     *enableZK,
 		hubListen:    resolvedHubListen,
 		netName:      netOverride,
 		dataDir:      *dataDir,
@@ -467,6 +473,7 @@ func runServeServer(ctx context.Context, st serveRunState) error {
 			os.Getenv("NEKTAR_ALLOWED_AGENT_PUBKEYS"),
 		),
 		MarketDisabled: !st.opts.enableMarket,
+		EnableZK:       st.opts.enableZK,
 	})
 	if err != nil {
 		return err

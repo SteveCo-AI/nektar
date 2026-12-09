@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fade, fly } from 'svelte/transition'
   import type {
     PlaygroundToolTrace,
     PlaygroundTurn,
@@ -7,6 +8,7 @@
   import { downloadReceiptBundle, mcpJsonRpc, postJSON, proveReceiptBundle } from '../../lib/api'
   import { firstLine, prettyMemoryName } from '../../lib/format'
   import { isInternalToolRecord } from '../../lib/graph'
+  import { crispFade, panelFly, prefersReducedMotion } from '../../lib/motion'
   import {
     buildCliMarkdownPreview,
     buildStarterPrompts,
@@ -24,7 +26,7 @@
     mcpReady: boolean
     mcpToolCount: number
     mcpAppResourceUri: string
-    onOpenMemory: (shard: string, seq?: number) => void
+    onOpenMemory: (shard: string, seq?: number, opts?: { receipt?: string; cite?: number }) => void
     onInspectReceipt: (token: string) => void
     onOpenDocksTab: () => void
     onAskMarket: (question: string) => Promise<void>
@@ -54,6 +56,7 @@
   let scope = $state<'all' | 'mine' | 'bought'>('all')
   let questionInput = $state('')
   let asking = $state(false)
+  let pendingQuestion = $state('')
   let seeding = $state(false)
   let proving = $state(false)
   let turns = $state<PlaygroundTurn[]>([])
@@ -118,7 +121,9 @@
     const q = (overrideQ ?? questionInput).trim()
     if (!q || asking) return
     asking = true
+    pendingQuestion = q
     if (!overrideQ) questionInput = ''
+    scrollBottom()
 
     const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
     const clientLabel = mode === 'local' ? 'Local /mcp Simulator' : 'Live LLM Simulator'
@@ -292,12 +297,17 @@
       scrollBottom()
     } finally {
       asking = false
+      pendingQuestion = ''
     }
   }
 
   function scrollBottom() {
     requestAnimationFrame(() => {
-      if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight
+      if (!chatScrollEl) return
+      chatScrollEl.scrollTo({
+        top: chatScrollEl.scrollHeight,
+        behavior: prefersReducedMotion() ? 'auto' : 'smooth'
+      })
     })
   }
 
@@ -429,7 +439,7 @@
 
     <!-- Conversation Stream -->
     <div class="chat-stream" bind:this={chatScrollEl}>
-      {#if turns.length === 0}
+      {#if turns.length === 0 && !pendingQuestion}
         <div class="chat-empty">
           <div class="ce-head">
             <h2>Verify recall, citations &amp; honest refusals</h2>
@@ -439,8 +449,14 @@
             </p>
           </div>
           <div class="starter-grid">
-            {#each starterPrompts as sp (sp.prompt)}
-              <button type="button" class="starter-card" disabled={asking} onclick={() => void submitQuestion(undefined, sp.prompt)}>
+            {#each starterPrompts as sp, idx (sp.prompt)}
+              <button
+                type="button"
+                class="starter-card"
+                disabled={asking}
+                in:fly={panelFly({ y: 7, duration: 190, delay: Math.min(idx * 35, 140) })}
+                onclick={() => void submitQuestion(undefined, sp.prompt)}
+              >
                 <div class="sc-top">
                   <span class="sc-lbl">{sp.label}</span>
                   {#if sp.tag === 'bought'}
@@ -459,7 +475,7 @@
           {#each turns as turn (turn.id)}
             {@const isFocused = inspectedTurn?.id === turn.id}
             {@const rView = getRenderView(turn.id)}
-            <div class="turn-pair" data-testid="playground-turn">
+            <div class="turn-pair" data-testid="playground-turn" in:fly={panelFly({ y: 10, duration: 220 })}>
               <div class="user-msg">
                 <div class="um-bubble">
                   <p>{turn.question}</p>
@@ -493,26 +509,40 @@
               </div>
 
               {#if rView === 'app'}
-                <McpAppFrame
-                  resourceUri={turn.mcpApp?.resourceUri || mcpAppResourceUri}
-                  {turn}
-                  {marketEnabled}
-                  {theme}
-                  focused={isFocused}
-                  onFocus={() => (activeTurnId = turn.id)}
-                  {onOpenMemory}
-                  {onInspectReceipt}
-                  onRememberFact={rememberFromMcpApp}
-                  {onAskMarket}
-                  onCopyReceipt={(tok) => void copyText(`receipt: ${tok}`, 'Receipt')}
-                  onProtocolEvent={appendProtocolTrace}
-                />
+                <div in:fade={crispFade(140)}>
+                  <McpAppFrame
+                    resourceUri={turn.mcpApp?.resourceUri || mcpAppResourceUri}
+                    {turn}
+                    {marketEnabled}
+                    {theme}
+                    focused={isFocused}
+                    onFocus={() => (activeTurnId = turn.id)}
+                    {onOpenMemory}
+                    {onInspectReceipt}
+                    onRememberFact={rememberFromMcpApp}
+                    {onAskMarket}
+                    onCopyReceipt={(tok) => void copyText(`receipt: ${tok}`, 'Receipt')}
+                    onProtocolEvent={appendProtocolTrace}
+                  />
+                </div>
               {:else if rView === 'cli'}
-                <div class="cli-preview" data-testid="cli-markdown-preview" onclick={() => (activeTurnId = turn.id)} role="presentation">
+                <div
+                  class="cli-preview"
+                  data-testid="cli-markdown-preview"
+                  in:fade={crispFade(140)}
+                  onclick={() => (activeTurnId = turn.id)}
+                  role="presentation"
+                >
                   <pre class="mono">{buildCliMarkdownPreview(turn)}</pre>
                 </div>
               {:else}
-                <div class="cli-preview" data-testid="raw-json-preview" onclick={() => (activeTurnId = turn.id)} role="presentation">
+                <div
+                  class="cli-preview"
+                  data-testid="raw-json-preview"
+                  in:fade={crispFade(140)}
+                  onclick={() => (activeTurnId = turn.id)}
+                  role="presentation"
+                >
                   <pre class="mono">{JSON.stringify(
                     {
                       grounded: turn.grounded,
@@ -531,6 +561,27 @@
               {/if}
             </div>
           {/each}
+
+          {#if asking && pendingQuestion}
+            <div class="turn-pair pending-turn" aria-live="polite" in:fly={panelFly({ y: 8, duration: 190 })}>
+              <div class="user-msg">
+                <div class="um-bubble">
+                  <p>{pendingQuestion}</p>
+                  <span class="um-meta xs mut mono">
+                    {mode === 'local' ? 'POST /mcp' : 'Live LLM'} · scope: {scope}
+                  </span>
+                </div>
+              </div>
+              <div class="thinking-card">
+                <span class="think-dot" aria-hidden="true"></span>
+                <span class="shimmer-txt sm">
+                  {mode === 'local'
+                    ? 'Recalling memories, checking citations & minting receipt…'
+                    : 'Running live LLM over recalled memories & verifying claims…'}
+                </span>
+              </div>
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -587,8 +638,8 @@
     {:else}
       {#if inspectedTurn.toolTrace && inspectedTurn.toolTrace.length > 0}
         <div class="trace-steps">
-          {#each inspectedTurn.toolTrace as step, idx (idx)}
-            <div class="ts-row">
+          {#each inspectedTurn.toolTrace as step, idx (`${inspectedTurn.id}-${idx}-${step.tool}`)}
+            <div class="ts-row" in:fly={panelFly({ y: 5, duration: 170, delay: Math.min(idx * 30, 150) })}>
               <span class="ts-tool mono">{step.tool}</span>
               <span class="ts-ms mono num mut">{step.ms}ms</span>
               <span class="ts-det xs mut">{step.detail}</span>
@@ -598,8 +649,13 @@
       {/if}
 
       <div class="recalled-list">
-        {#each inspectedTurn.recalledFragments ?? [] as frag (`${frag.shard}#${frag.seq}`)}
-          <button type="button" class="rec-item" onclick={() => onOpenMemory(frag.shard, frag.seq)}>
+        {#each inspectedTurn.recalledFragments ?? [] as frag, idx (`${inspectedTurn.id}-${frag.shard}#${frag.seq}`)}
+          <button
+            type="button"
+            class="rec-item"
+            in:fly={panelFly({ y: 6, duration: 180, delay: Math.min(idx * 32, 160) })}
+            onclick={() => onOpenMemory(frag.shard, frag.seq)}
+          >
             <div class="ri-top">
               <strong class="ri-name">{prettyMemoryName(frag.shard)}</strong>
               <span class="mono xs mut">#{frag.seq}{frag.rev ? ` · v${frag.rev}` : ''}</span>
@@ -759,6 +815,13 @@
     color: var(--mut);
     cursor: pointer;
     white-space: nowrap;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .seg button:hover {
+    color: var(--ink);
+  }
+  .seg button:active {
+    transform: scale(0.97);
   }
   .seg-sm button {
     padding: 0.14rem 0.45rem;
@@ -810,9 +873,44 @@
     display: flex;
     flex-direction: column;
     gap: 0.28rem;
+    transition:
+      border-color 160ms var(--ease),
+      background-color 160ms var(--ease),
+      transform 150ms var(--ease);
   }
   .starter-card:hover:not(:disabled) {
     border-color: var(--amber);
+    transform: translateY(-1px);
+  }
+  .starter-card:active:not(:disabled) {
+    transform: scale(0.985);
+  }
+  .thinking-card {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.55rem;
+    align-self: flex-start;
+    padding: 0.58rem 0.85rem;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 10px 10px 10px 2px;
+  }
+  .think-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+    animation: nektar-sonar 1.4s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+  .shimmer-txt {
+    display: inline-block;
+    background: linear-gradient(90deg, var(--mut) 0%, var(--ink) 46%, var(--mut) 92%);
+    background-size: 200% 100%;
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    animation: nektar-shimmer 2.1s linear infinite;
   }
   .sc-top {
     display: flex;
@@ -895,6 +993,7 @@
     padding: 0.55rem 0.78rem;
     color: var(--ink);
     font-size: 13.5px;
+    transition: border-color 140ms var(--ease);
   }
   .chat-in:focus {
     outline: none;
@@ -910,6 +1009,13 @@
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+    transition: filter 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-pri:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn-pri:active:not(:disabled) {
+    transform: scale(0.97);
   }
   .btn-pri:disabled {
     opacity: 0.5;
@@ -1011,9 +1117,14 @@
     display: flex;
     flex-direction: column;
     gap: 0.22rem;
+    transition: border-color 140ms var(--ease), transform 140ms var(--ease);
   }
   .rec-item:hover {
     border-color: var(--line2);
+    transform: translateY(-1px);
+  }
+  .rec-item:active {
+    transform: scale(0.985);
   }
   .ri-top {
     display: flex;

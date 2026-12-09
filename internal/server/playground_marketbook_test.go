@@ -272,7 +272,7 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 		t.Fatalf("unexpected patched listing: %+v err=%v", updated, err)
 	}
 
-	// 8. BRC-100 session endpoints & ZK audit readiness gate.
+	// 8. BRC-100 session endpoints & experimental ZK disabled-by-default readiness gate.
 	code, raw = httpDo(http.MethodPost, "/v1/wallet/brc100/disconnect", map[string]any{}, "")
 	if code != http.StatusOK {
 		t.Fatalf("POST /v1/wallet/brc100/disconnect status=%d body=%s", code, string(raw))
@@ -281,6 +281,19 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("POST /v1/wallet/brc100/connect status=%d body=%s", code, string(raw))
 	}
+	// Default: experimental Gear 1 & Gear 2 ZK MUST be disabled by default and proveZK must fail closed!
+	if app.mem.ZKEngine().Enabled() {
+		t.Fatal("expected experimental ZK engine to be disabled by default on NewApp")
+	}
+	code, raw = httpDo(http.MethodPost, "/v1/tools/proveZK", map[string]any{"mode": "membership_clearance", "shard": "default", "seq": 1}, "")
+	if code == http.StatusOK || !strings.Contains(string(raw), "disabled by default") {
+		t.Fatalf("expected proveZK to fail closed while experimental ZK is disabled, got status=%d body=%s", code, string(raw))
+	}
+	// Doctor ZK check stays green when experimental ZK is disabled by default.
+	if chk, _, ok := app.Toolbox().doctorZKCheck(); !ok || chk.Status != "green" || !strings.Contains(chk.Detail, "disabled by default") {
+		t.Fatalf("unexpected doctorZKCheck while disabled: %+v ok=%v", chk, ok)
+	}
+	// Updating strict audit policy alone MUST NOT enable experimental ZK.
 	code, raw = httpDo(http.MethodPost, "/v1/zk/policy", map[string]any{"requireAuditedProductionZk": true}, "")
 	if code != http.StatusOK {
 		t.Fatalf("POST /v1/zk/policy status=%d body=%s", code, string(raw))
@@ -292,8 +305,19 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 	if err := json.Unmarshal(raw, &zkPolResp); err != nil {
 		t.Fatalf("decode zk policy response: %v", err)
 	}
-	if !zkPolResp.OK || !zkPolResp.ZK.RequireAuditedProductionZK || zkPolResp.ZK.Gear1Plonk.Scheme == "" || zkPolResp.ZK.Gear2Groth16.CovenantName != "NektarGrothClaim" {
+	if !zkPolResp.OK || !zkPolResp.ZK.Experimental || zkPolResp.ZK.Enabled || !zkPolResp.ZK.RequireAuditedProductionZK || zkPolResp.ZK.Gear1Plonk.Scheme == "" || zkPolResp.ZK.Gear2Groth16.CovenantName != "NektarGrothClaim" {
 		t.Fatalf("unexpected zk readiness response: %+v", zkPolResp)
+	}
+	// Explicit opt-in via POST /v1/zk/policy enables experimental ZK live without restart!
+	code, raw = httpDo(http.MethodPost, "/v1/zk/policy", map[string]any{"experimentalZkEnabled": true}, "")
+	if code != http.StatusOK {
+		t.Fatalf("POST /v1/zk/policy enable status=%d body=%s", code, string(raw))
+	}
+	if err := json.Unmarshal(raw, &zkPolResp); err != nil {
+		t.Fatalf("decode zk enable response: %v", err)
+	}
+	if !zkPolResp.OK || !zkPolResp.ZK.Enabled || !zkPolResp.ZK.Gear1Plonk.Enabled || !zkPolResp.ZK.Gear2Groth16.Enabled || !app.mem.ZKEngine().Enabled() {
+		t.Fatalf("expected live experimental ZK opt-in to enable engine & readiness, got %+v", zkPolResp)
 	}
 }
 

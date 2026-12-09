@@ -110,6 +110,9 @@ func buildBlindSaleCommonInputs(req BlindSaleProveRequest) (blindSaleCommonInput
 
 // ProveBlindSale seals plaintext under ContentKey (Compact <=4,092 B or Volumetric >4,092 B) and generates a Gear 1 BN254 PLONK proof.
 func (e *Engine) ProveBlindSale(ctx context.Context, req BlindSaleProveRequest) (*BlindSaleProveResult, error) {
+	if !e.Enabled() {
+		return nil, ErrZKExperimentalDisabled
+	}
 	if req.InclusionProof == nil {
 		return nil, errors.New("zk: ProveBlindSale requires non-nil InclusionProof")
 	}

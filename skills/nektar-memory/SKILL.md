@@ -22,7 +22,7 @@ Shared lock-free across Claude Code, Claude Desktop, Codex CLI, Hermes Agent, Cu
 
 ## 2. Factual Memory & Grounding Loop
 
-1. **Recall first:** Call `recall {query, memory?, branch?, atCommit?, lineageSeq?, proveZk?}` before answering factual questions that may live in memory. Omit `memory` to search all readable memories; pass `atCommit: "anchor/0"` for time-travel recall.
+1. **Recall first:** Call `recall {query, memory?, branch?, atCommit?, lineageSeq?, proveZk?}` before answering factual questions that may live in memory. Omit `memory` to search all readable memories; pass `atCommit: "anchor/0"` for time-travel recall. *(Gear 1 PLONK and Gear 2 Groth16 ZK proving is **experimental and disabled by default**; opt in via `--enable-zk` or `NEKTAR_ENABLE_ZK=1`.)*
 2. **Ground every factual claim:** Route factual answers through `groundedAnswer` citing verified fragments (`cites: [{shard, seq}]`), verbatim `quotes`, or Mangle Datalog entailment. Unsupported claims are stripped automatically.
    - **SEP-1865 MCP App hosts (`renderMode: "mcp-app"`):** the host renders the interactive `ui://nektar/grounded-answer` card with hover popovers.
    - **CLI / Markdown-only AI hosts (`renderMode: "cli-markdown"`, e.g. Claude Code, Codex CLI, Gemini CLI, OpenCode, Hermes):** output `refLinkedAnswer` (reference-style `[exact words][1]` + link definitions at the bottom) or `linkedAnswer` verbatim so terminal TUIs render verified phrases as underlined clickable links without inline URL clutter. Never emit raw ANSI escapes or link unverified phrasing.

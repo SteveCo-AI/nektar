@@ -392,8 +392,15 @@ func (tb *Toolbox) doctorZKCheck() (DoctorCheck, string, bool) {
 		return DoctorCheck{}, "", false
 	}
 	zst := zkEng.Status()
+	if !zst.Enabled {
+		return DoctorCheck{
+			Name:   "zk_prover",
+			Status: "green",
+			Detail: "disabled by default (experimental Gear 1 PLONK & Gear 2 Groth16; pass --enable-zk or NEKTAR_ENABLE_ZK=1 to opt in)",
+		}, "", true
+	}
 	st := "green"
-	detail := fmt.Sprintf("network=%s compiled=%d groth16Prod=%v", zst.Network, len(zst.CompiledCircuits), zst.Groth16Production)
+	detail := fmt.Sprintf("experimental=true enabled=true network=%s compiled=%d groth16Prod=%v", zst.Network, len(zst.CompiledCircuits), zst.Groth16Production)
 	if zst.SRSProvenance != "" {
 		prov := zst.SRSProvenance
 		if len(prov) > 12 {
@@ -406,7 +413,7 @@ func (tb *Toolbox) doctorZKCheck() (DoctorCheck, string, bool) {
 	var step string
 	if tb.mem.Chain().Network() == "main" && zst.SRSSynthetic {
 		st = "red"
-		step = "Configure a verified universal BN254 KZG SRS via NEKTAR_ZK_SRS_PATH or `nektar zk init` before mainnet ZK proving."
+		step = "Configure a verified universal BN254 KZG SRS via NEKTAR_ZK_SRS_PATH or `nektar zk init --enable-zk` before mainnet experimental ZK proving."
 	}
 	return DoctorCheck{Name: "zk_prover", Status: st, Detail: detail}, step, true
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
+	"github.com/kryptokrates/nektar/internal/zk"
 	"github.com/kryptokrates/nektar/internal/zk/clearance"
 )
 
@@ -1041,16 +1042,22 @@ func (tb *Toolbox) resolveProveZKClearance(in ProveZKInput, shard string, reqLev
 	return hs, issued, true, nil
 }
 
-// ExecProveZK generates a BN254 PLONK AnchoredMembershipAndClearance proof against an anchored batch ZKRoot,
+// ExecProveZK generates an experimental Gear 1 BN254 PLONK AnchoredMembershipAndClearance proof against an anchored batch ZKRoot,
 // or reports live ZK engine readiness when mode == "status".
 func (tb *Toolbox) ExecProveZK(ctx context.Context, in ProveZKInput) (map[string]any, error) {
 	if strings.EqualFold(strings.TrimSpace(in.Mode), "status") {
+		st := tb.mem.ZKEngine().Status()
 		return map[string]any{
-			"ok":        true,
-			"mode":      "status",
-			"zk":        tb.mem.ZKEngine().Status(),
-			"truthNote": reasoning.TruthNote,
+			"ok":           true,
+			"mode":         "status",
+			"experimental": true,
+			"enabled":      st.Enabled,
+			"zk":           st,
+			"truthNote":    reasoning.TruthNote,
 		}, nil
+	}
+	if !tb.mem.ZKEngine().Enabled() {
+		return nil, zk.ErrZKExperimentalDisabled
 	}
 	shard := strings.TrimSpace(in.Shard)
 	if shard == "" {

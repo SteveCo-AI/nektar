@@ -1,6 +1,9 @@
 <script lang="ts">
+  import { flip } from 'svelte/animate'
+  import { slide } from 'svelte/transition'
   import type { DockClient, DockVerifyClientReport, DockVerifyLayer } from '../../lib/types'
   import { operatorFetch } from '../../lib/api'
+  import { accordionSlide, motionDuration } from '../../lib/motion'
   import {
     defaultPromptForClient,
     filterDockClients,
@@ -118,7 +121,10 @@
   }
 </script>
 
-<section class="docks-card" aria-label="Active AI Docks Verification Matrix">
+<section class="docks-card" class:verifying-all={verifyingTarget === 'all'} aria-label="Active AI Docks Verification Matrix">
+  {#if verifyingTarget === 'all'}
+    <div class="verify-bar" aria-hidden="true"></div>
+  {/if}
   <header class="dk-bar">
     <div class="dk-filters" role="tablist" aria-label="Filter AI docks">
       <button type="button" class:on={filter === 'detected'} onclick={() => (filter = 'detected')}>
@@ -155,7 +161,7 @@
 
   {#if listeningClientId}
     {@const listeningClient = clients.find((x) => x.id === listeningClientId)}
-    <div class="listen-banner" data-testid="dock-listen-banner">
+    <div class="listen-banner" data-testid="dock-listen-banner" transition:slide={accordionSlide(190)}>
       <div class="lb-left">
         <span class="pulse-dot" aria-hidden="true"></span>
         <span>
@@ -186,9 +192,20 @@
       {@const live = isDockLiveState(c, rep)}
       {@const expanded = expandedId === c.id}
       {@const isListening = listeningClientId === c.id}
+      {@const isVerifyingRow = verifyingTarget === c.id}
       {@const promptText = rep?.verifyPrompt ?? defaultPromptForClient(c.label)}
 
-      <div class="dk-row" class:warn class:listening={isListening} data-testid={`dock-row-${c.id}`}>
+      <div
+        class="dk-row"
+        class:warn
+        class:listening={isListening}
+        class:verifying-row={isVerifyingRow}
+        data-testid={`dock-row-${c.id}`}
+        animate:flip={{ duration: motionDuration(200) }}
+      >
+        {#if isVerifyingRow}
+          <div class="verify-bar" aria-hidden="true"></div>
+        {/if}
         <div class="dk-main">
           <button
             type="button"
@@ -196,7 +213,7 @@
             aria-expanded={expanded}
             onclick={() => (expandedId = expanded ? '' : c.id)}
           >
-            <span class="exp-caret mut">{expanded ? '▾' : '▸'}</span>
+            <span class="exp-caret mut" class:open={expanded}>▸</span>
             <span class="c-dot" class:ok={live && !warn} class:warn class:cfg={c.docked && !live && !warn}></span>
             <span class="app-meta">
               <strong class="app-name">{c.label}</strong>
@@ -218,7 +235,7 @@
               disabled={verifyingTarget !== ''}
               onclick={() => void onVerify(c.id)}
             >
-              {verifyingTarget === c.id ? '…' : 'Verify'}
+              {isVerifyingRow ? 'Verifying…' : 'Verify'}
             </button>
 
             {#if warn && c.oneClick}
@@ -254,7 +271,7 @@
         </div>
 
         {#if expanded}
-          <div class="dk-detail">
+          <div class="dk-detail" transition:slide={accordionSlide(190)}>
             <div class="dd-grid xs">
               <div>
                 <span class="mut">Config path:</span>
@@ -331,10 +348,30 @@
 
 <style>
   .docks-card {
+    position: relative;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: var(--radius);
     overflow: hidden;
+  }
+  .verify-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    overflow: hidden;
+    background: var(--amber-soft);
+    z-index: 2;
+    pointer-events: none;
+  }
+  .verify-bar::after {
+    content: '';
+    display: block;
+    width: 38%;
+    height: 100%;
+    background: linear-gradient(90deg, transparent, var(--amber), transparent);
+    animation: nektar-bar-sweep 1.25s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .dk-bar {
     display: flex;
@@ -359,6 +396,13 @@
     font-size: 12px;
     color: var(--mut);
     cursor: pointer;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .dk-filters button:hover {
+    color: var(--ink);
+  }
+  .dk-filters button:active {
+    transform: scale(0.97);
   }
   .dk-filters button.on {
     background: var(--surf);
@@ -381,6 +425,13 @@
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
+    transition: filter 140ms var(--ease), transform 110ms var(--ease);
+  }
+  .btn-pri:hover:not(:disabled) {
+    filter: brightness(1.06);
+  }
+  .btn-pri:active:not(:disabled) {
+    transform: scale(0.97);
   }
   .btn-pri:disabled {
     opacity: 0.55;
@@ -394,10 +445,14 @@
     font-size: 12px;
     color: var(--ink2);
     cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), transform 110ms var(--ease);
   }
   .btn-ghost:hover {
     color: var(--ink);
     border-color: var(--ink2);
+  }
+  .btn-ghost:active {
+    transform: scale(0.97);
   }
   .listen-banner {
     display: flex;
@@ -419,8 +474,8 @@
     height: 8px;
     border-radius: 50%;
     background: var(--ok);
-    box-shadow: 0 0 0 4px var(--ok-soft);
     flex-shrink: 0;
+    animation: nektar-sonar 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .dk-table-wrap {
     display: flex;
@@ -438,10 +493,15 @@
     text-align: right;
   }
   .dk-row {
+    position: relative;
     border-bottom: 1px solid var(--line);
+    transition: background-color 220ms var(--ease);
   }
   .dk-row:last-child {
     border-bottom: 0;
+  }
+  .dk-row:hover {
+    background: var(--row-hover);
   }
   .dk-row.warn {
     background: var(--amber-soft);
@@ -468,9 +528,16 @@
     min-width: 0;
   }
   .exp-caret {
+    display: inline-block;
     font-size: 11px;
     width: 11px;
     flex-shrink: 0;
+    transform-origin: center;
+    transition: transform 170ms var(--ease), color 140ms var(--ease);
+  }
+  .exp-caret.open {
+    transform: rotate(90deg);
+    color: var(--ink);
   }
   .c-dot {
     width: 7px;
@@ -479,10 +546,12 @@
     background: var(--mut);
     opacity: 0.45;
     flex-shrink: 0;
+    transition: background-color 200ms var(--ease), opacity 200ms var(--ease);
   }
   .c-dot.ok {
     background: var(--ok);
     opacity: 1;
+    animation: nektar-sonar 3s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .c-dot.cfg {
     background: var(--ink2);
@@ -506,6 +575,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    transition: color 180ms var(--ease);
   }
   .cell.err {
     color: var(--bad);
@@ -530,9 +600,13 @@
     color: var(--ink);
     cursor: pointer;
     white-space: nowrap;
+    transition: border-color 140ms var(--ease), background-color 140ms var(--ease), transform 110ms var(--ease);
   }
   .btn-sm:hover:not(:disabled) {
     border-color: var(--ink2);
+  }
+  .btn-sm:active:not(:disabled) {
+    transform: scale(0.96);
   }
   .btn-sm:disabled {
     opacity: 0.5;

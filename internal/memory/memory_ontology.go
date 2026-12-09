@@ -32,6 +32,7 @@ type DomainOntologyInfo struct {
 	Name          string `json:"name"`
 	Namespace     string `json:"namespace,omitempty"`
 	Description   string `json:"description,omitempty"`
+	Level         int    `json:"level,omitempty"`
 	ClassCount    int    `json:"classCount"`
 	RelationCount int    `json:"relationCount"`
 	EntityCount   int    `json:"entityCount"`
@@ -112,6 +113,7 @@ func (s *Service) CommitDomainOntology(ctx context.Context, repoName string, raw
 		return nil, nil, err
 	}
 
+	ontLevel := compiled.Ontology.Level
 	res, err := s.Remember(ctx, RememberInput{
 		Shard:         repo,
 		Path:          "ontology.yaml",
@@ -120,7 +122,8 @@ func (s *Service) CommitDomainOntology(ctx context.Context, repoName string, raw
 		CommitMessage: fmt.Sprintf("ontology: commit %s (%s)", compiled.Ontology.Name, shortHex8(compiled.ID)),
 		Source:        "ontology",
 		Class:         "ontology:tbox",
-		Public:        true,
+		Level:         ontLevel,
+		Public:        ontLevel == 0,
 		AutoAnchor:    autoAnchor,
 	})
 	if err != nil {
@@ -133,6 +136,7 @@ func (s *Service) CommitDomainOntology(ctx context.Context, repoName string, raw
 		Name:          compiled.Ontology.Name,
 		Namespace:     compiled.Ontology.Namespace,
 		Description:   compiled.Ontology.Description,
+		Level:         ontLevel,
 		ClassCount:    len(compiled.Ontology.Classes),
 		RelationCount: len(compiled.Ontology.Relations),
 		EntityCount:   len(compiled.Ontology.Entities),
@@ -198,9 +202,15 @@ func (s *Service) readOntologyFromRepo(ctx context.Context, repo string) (*jevgr
 	var raw []byte
 	for _, e := range tr.Entries {
 		if e.Path == "ontology.yaml" || e.Path == "ontology.yml" || e.Path == "ontology.json" {
-			if b, ok := blobs[e.BlobHash]; ok && !b.Encrypted && !b.Forgotten {
-				raw = memrepo.ResolveBlobBytes(b, s.objects)
-				break
+			if b, ok := blobs[e.BlobHash]; ok && !b.Forgotten {
+				if !b.Encrypted {
+					raw = memrepo.ResolveBlobBytes(b, s.objects)
+				} else if pt, opened := s.openBlobPlaintext(ctx, b, openPlaintextOpts{principal: ownerPrincipal()}); opened {
+					raw = pt
+				}
+				if len(raw) > 0 {
+					break
+				}
 			}
 		}
 	}
@@ -221,6 +231,7 @@ func (s *Service) readOntologyFromRepo(ctx context.Context, repo string) (*jevgr
 		Name:          compiled.Ontology.Name,
 		Namespace:     compiled.Ontology.Namespace,
 		Description:   compiled.Ontology.Description,
+		Level:         compiled.Ontology.Level,
 		ClassCount:    len(compiled.Ontology.Classes),
 		RelationCount: len(compiled.Ontology.Relations),
 		EntityCount:   len(compiled.Ontology.Entities),
@@ -267,6 +278,19 @@ func (s *Service) LoadDomainOntology(ctx context.Context, nameOrID string) (*jev
 		return compiled, info, nil
 	}
 	return nil, nil, fmt.Errorf("memory: ontology %q not found", nameOrID)
+}
+
+// LoadDomainOntologyAuthorized resolves a committed domain ontology and enforces caller clearance >= ontology.Level.
+func (s *Service) LoadDomainOntologyAuthorized(ctx context.Context, nameOrID string, principal policy.Principal) (*jevgraph.CompiledOntology, *DomainOntologyInfo, error) {
+	compiled, info, err := s.LoadDomainOntology(ctx, nameOrID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !isOperatorPrincipal(principal) && int64(compiled.Ontology.Level) > principal.Level {
+		s.logAccessEvent(ctx, "read_ontology", info.Repo, info.Seq, principal, false)
+		return nil, nil, fmt.Errorf("memory: insufficient clearance (level %d < %d) for ontology %q", principal.Level, compiled.Ontology.Level, info.Name)
+	}
+	return compiled, info, nil
 }
 
 func matchOntologyInRegistry(reg map[string]DomainOntologyInfo, key, lower string) string {
@@ -409,6 +433,21 @@ func (s *Service) ListDomainOntologies(ctx context.Context) ([]DomainOntologyInf
 		repoOf: func(info DomainOntologyInfo) string { return info.Repo },
 	})
 	return out, nil
+}
+
+// ListDomainOntologiesAuthorized lists committed domain ontologies visible at caller principal.Level.
+func (s *Service) ListDomainOntologiesAuthorized(ctx context.Context, principal policy.Principal) ([]DomainOntologyInfo, error) {
+	all, err := s.ListDomainOntologies(ctx)
+	if err != nil || isOperatorPrincipal(principal) {
+		return all, err
+	}
+	filtered := make([]DomainOntologyInfo, 0, len(all))
+	for _, info := range all {
+		if int64(info.Level) <= principal.Level {
+			filtered = append(filtered, info)
+		}
+	}
+	return filtered, nil
 }
 
 // CommitBridgeManifest persists a verified BridgeManifest into a first-class Bridge Shard Memory Repo.
@@ -888,6 +927,16 @@ func appendUniqueCommittedRules(
 	ref reasoning.FragmentRef,
 	rules []string,
 ) []reasoning.CommittedRule {
+	return appendUniqueCommittedRulesAtLevel(out, seenHash, ref, rules, 0)
+}
+
+func appendUniqueCommittedRulesAtLevel(
+	out []reasoning.CommittedRule,
+	seenHash map[string]bool,
+	ref reasoning.FragmentRef,
+	rules []string,
+	level int,
+) []reasoning.CommittedRule {
 	for _, rt := range rules {
 		trimmed := strings.TrimSpace(rt)
 		if trimmed == "" {
@@ -903,6 +952,7 @@ func appendUniqueCommittedRules(
 			RuleText: trimmed,
 			Ref:      &rc,
 			RuleHash: rh,
+			Level:    level,
 		})
 	}
 	return out
@@ -950,7 +1000,7 @@ func (s *Service) domainOntologyCommittedRules(ctx context.Context, ontIDs map[s
 		if err != nil || compiled == nil || info == nil || info.Seq <= 0 {
 			continue
 		}
-		out = appendUniqueCommittedRules(out, seenHash, reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, compiled.MangleRules)
+		out = appendUniqueCommittedRulesAtLevel(out, seenHash, reasoning.FragmentRef{Shard: info.Repo, Seq: info.Seq}, compiled.MangleRules, compiled.Ontology.Level)
 	}
 	return out
 }

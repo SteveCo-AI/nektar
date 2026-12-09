@@ -25,6 +25,7 @@ type CommittedRule struct {
 	RuleText string       `json:"ruleText"`
 	Ref      *FragmentRef `json:"ref,omitempty"`
 	RuleHash string       `json:"ruleHash"`
+	Level    int          `json:"level,omitempty"`
 }
 
 // DerivationNode is either a base committed ABox fact leaf (FactRef != nil)

@@ -122,6 +122,7 @@ type Ontology struct {
 	Name        string                    `yaml:"name" json:"name"`
 	Namespace   string                    `yaml:"namespace" json:"namespace"`
 	Description string                    `yaml:"description,omitempty" json:"description,omitempty"`
+	Level       int                       `yaml:"level,omitempty" json:"level,omitempty"`
 	Classes     []ClassDef                `yaml:"classes" json:"classes"`
 	Relations   []RelationDef             `yaml:"relations" json:"relations"`
 	Axioms      []reasoning.OntologyAxiom `yaml:"axioms,omitempty" json:"axioms,omitempty"`
@@ -244,6 +245,9 @@ func validateOntologyHeader(ont *Ontology) error {
 	}
 	if ont.Namespace == "" {
 		ont.Namespace = "nektar:ont:" + strings.ToLower(ont.Name) + ":v1"
+	}
+	if ont.Level < 0 || ont.Level > 100 {
+		return fmt.Errorf("%w: level %d out of [0,100]", ErrOntologyInvalid, ont.Level)
 	}
 	if len(ont.Classes) == 0 {
 		return fmt.Errorf("%w: at least one class is required", ErrOntologyInvalid)
@@ -463,6 +467,7 @@ func ComputeOntologyID(ont *Ontology) (string, error) {
 		Name        string                    `json:"name"`
 		Namespace   string                    `json:"namespace"`
 		Description string                    `json:"description,omitempty"`
+		Level       int                       `json:"level,omitempty"`
 		Classes     []ClassDef                `json:"classes"`
 		Relations   []RelationDef             `json:"relations"`
 		Axioms      []reasoning.OntologyAxiom `json:"axioms,omitempty"`
@@ -471,6 +476,7 @@ func ComputeOntologyID(ont *Ontology) (string, error) {
 		Name:        ont.Name,
 		Namespace:   ont.Namespace,
 		Description: ont.Description,
+		Level:       ont.Level,
 		Classes:     classes,
 		Relations:   rels,
 		Axioms:      axioms,

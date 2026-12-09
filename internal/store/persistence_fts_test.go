@@ -17,6 +17,8 @@ func TestFTS5SearchAndForgetSync(t *testing.T) {
 		Shard: "ops", HDP: "hdp-chronicle", Leaf: "leaf-1",
 		Data:       []byte("BSV Chronicle activation occurred at block 943816."),
 		Provenance: []byte("prov-1"),
+		Public:     true,
+		Level:      0,
 		CreatedAt:  time.Now().Unix(),
 	})
 	if err != nil {
@@ -26,6 +28,20 @@ func TestFTS5SearchAndForgetSync(t *testing.T) {
 		Shard: "ops", HDP: "hdp-restate", Leaf: "leaf-2",
 		Data:       []byte("Restate Go SDK orchestrates durable knowledge trades."),
 		Provenance: []byte("prov-2"),
+		Public:     true,
+		Level:      0,
+		CreatedAt:  time.Now().Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Classified (Level > 0) or non-public fragments must never enter cleartext fragments_fts.
+	_, _, err = db.AppendFragment(FragmentRecord{
+		Shard: "ops", HDP: "hdp-classified", Leaf: "leaf-3",
+		Data:       []byte("Chronicle activation classified override token."),
+		Provenance: []byte("prov-3"),
+		Public:     true,
+		Level:      10,
 		CreatedAt:  time.Now().Unix(),
 	})
 	if err != nil {

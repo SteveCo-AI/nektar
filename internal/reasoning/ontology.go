@@ -32,25 +32,33 @@ const (
 	AxiomMangleRule         AxiomKind = "mangleRule"         // Custom stratified Mangle clause in RuleText
 )
 
-// OntologyAxiom is an immutable, CBOR-hashed TBox rule committed into the __ontology__ shard (Paper §8).
+// OntologyAxiom is an immutable, CBOR-hashed TBox rule committed into the __ontology__ shard (Paper §§7-8).
 type OntologyAxiom struct {
 	ID       string    `json:"id"`
 	Kind     AxiomKind `json:"kind"`
 	Subject  string    `json:"subject,omitempty"`
 	Object   string    `json:"object,omitempty"`
 	RuleText string    `json:"ruleText,omitempty"`
+	Level    int       `json:"level,omitempty"`
 	Hash     string    `json:"hash,omitempty"`
 }
 
 // ComputeAxiomHash computes the canonical RFC 8949 CBOR commitment hash for ax.
 func ComputeAxiomHash(ax OntologyAxiom) (string, error) {
-	h, err := core.HashCBOR(core.TagOntologyV1, cbor.Map{
+	if ax.Level < 0 || ax.Level > 100 {
+		return "", fmt.Errorf("ontology: axiom level %d out of [0, 100]", ax.Level)
+	}
+	m := cbor.Map{
 		{Key: uint64(0), Val: strings.TrimSpace(ax.ID)},
 		{Key: uint64(1), Val: string(ax.Kind)},
 		{Key: uint64(2), Val: strings.TrimSpace(ax.Subject)},
 		{Key: uint64(3), Val: strings.TrimSpace(ax.Object)},
 		{Key: uint64(4), Val: strings.TrimSpace(ax.RuleText)},
-	})
+	}
+	if ax.Level > 0 {
+		m = append(m, cbor.Pair{Key: uint64(5), Val: uint64(ax.Level)})
+	}
+	h, err := core.HashCBOR(core.TagOntologyV1, m)
 	if err != nil {
 		return "", err
 	}

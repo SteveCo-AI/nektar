@@ -575,7 +575,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	if in.AutoAnchor && !in.RequireSettledSPV {
 		s.autoAnchorCitedShards(ctx, in.Claims)
 	}
-	committedRules = s.mergeCitedDomainRules(ctx, in.Claims, committedRules)
+	committedRules = filterRulesForPrincipal(s.mergeCitedDomainRules(ctx, in.Claims, committedRules), principal)
 
 	gf := &groundingFetcher{
 		svc:       s,
@@ -795,7 +795,39 @@ type verifiedFactInfo struct {
 	hdp  string
 }
 
+func filterRulesForPrincipal(rules []reasoning.CommittedRule, principal policy.Principal) []reasoning.CommittedRule {
+	if len(rules) == 0 || isOperatorPrincipal(principal) {
+		return rules
+	}
+	filtered := make([]reasoning.CommittedRule, 0, len(rules))
+	for _, cr := range rules {
+		if int64(cr.Level) <= principal.Level {
+			filtered = append(filtered, cr)
+		}
+	}
+	return filtered
+}
+
+func verifierOpenOpts(s *Service, principal policy.Principal) openPlaintextOpts {
+	if isOperatorPrincipal(principal) {
+		callerPub := ""
+		if s.port != nil {
+			callerPub = s.port.IdentityPubHex()
+		}
+		return openPlaintextOpts{principal: principal, callerPub: callerPub}
+	}
+	return openPlaintextOpts{principal: principal, disallowBorg: true}
+}
+
 func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.ReceiptRecord, *reasoning.Receipt, *ReceiptVerification) {
+	return s.loadAndCheckReceiptEnvelopeForPrincipal(context.Background(), tokenOrHash, ownerPrincipal())
+}
+
+func (s *Service) loadAndCheckReceiptEnvelopeForPrincipal(
+	ctx context.Context,
+	tokenOrHash string,
+	principal policy.Principal,
+) (*store.ReceiptRecord, *reasoning.Receipt, *ReceiptVerification) {
 	h, err := reasoning.ParseReceiptToken(tokenOrHash)
 	if err != nil {
 		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: err.Error(), TruthNote: reasoning.TruthNote}
@@ -811,16 +843,29 @@ func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.Receip
 			TruthNote:    reasoning.TruthNote,
 		}
 	}
+	rcptLevel := 0
+	if rec.ShardSeq > 0 {
+		if rf, fErr := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); fErr == nil {
+			rcptLevel = rf.Level
+		}
+	}
+	if !isOperatorPrincipal(principal) && int64(rcptLevel) > principal.Level {
+		s.logAccessEvent(ctx, "verify", ReceiptsShard, rec.ShardSeq, principal, false)
+		return nil, nil, &ReceiptVerification{
+			OK:           false,
+			Verdict:      "red",
+			Reason:       "insufficient clearance to verify classified receipt",
+			ReceiptHash:  h,
+			ReceiptToken: tok,
+			TruthNote:    reasoning.TruthNote,
+		}
+	}
 	rawBody := rec.BodyJSON
 	if len(rawBody) > 8 && string(rawBody[:8]) == "NKTRENC1" {
 		if s.port == nil {
 			return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "encrypted receipt requires active wallet custody", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
 		}
-		rcptLevel := 0
-		if rf, fErr := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); fErr == nil {
-			rcptLevel = rf.Level
-		}
-		pt, dErr := s.port.DecryptAtRest(context.Background(), fmt.Sprintf("nektar-rcpt-v1:lvl=%d:%s", rcptLevel, h), rawBody[8:])
+		pt, dErr := s.port.DecryptAtRest(ctx, fmt.Sprintf("nektar-rcpt-v1:lvl=%d:%s", rcptLevel, h), rawBody[8:])
 		if dErr != nil {
 			return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "failed to unseal private receipt body", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
 		}
@@ -948,7 +993,32 @@ func extractRuleHashesFromFragment(rr reasoning.FragmentRef, rf store.FragmentRe
 	return hset, ""
 }
 
-func (s *Service) verifyReceiptOntologyRules(ctx context.Context, rcp *reasoning.Receipt, out *ReceiptVerification) (map[reasoning.FragmentRef]map[string]bool, bool) {
+func (s *Service) extractRuleHashesFromFragmentAuthorized(
+	ctx context.Context,
+	rr reasoning.FragmentRef,
+	rf store.FragmentRecord,
+	openOpts openPlaintextOpts,
+) (map[string]bool, string) {
+	if !isOperatorPrincipal(openOpts.principal) && int64(rf.Level) > openOpts.principal.Level {
+		s.logAccessEvent(ctx, "verify_ontology", rr.Shard, rr.Seq, openOpts.principal, false)
+		return nil, fmt.Sprintf("insufficient clearance for committed ontology rule %s#%d", rr.Shard, rr.Seq)
+	}
+	if len(rf.Data) == 0 && len(rf.Ciphertext) > 0 {
+		pt, ok := s.openFragmentPlaintext(ctx, rf, openOpts)
+		if !ok {
+			return nil, fmt.Sprintf("cannot unseal ontology rule fragment %s#%d", rr.Shard, rr.Seq)
+		}
+		rf.Data = pt
+	}
+	return extractRuleHashesFromFragment(rr, rf)
+}
+
+func (s *Service) verifyReceiptOntologyRules(
+	ctx context.Context,
+	rcp *reasoning.Receipt,
+	principal policy.Principal,
+	out *ReceiptVerification,
+) (map[reasoning.FragmentRef]map[string]bool, bool) {
 	ruleHashesByRef := make(map[reasoning.FragmentRef]map[string]bool)
 	if len(rcp.RuleRefs) == 0 && len(rcp.Derivations) == 0 {
 		return ruleHashesByRef, true
@@ -964,6 +1034,7 @@ func (s *Service) verifyReceiptOntologyRules(ctx context.Context, rcp *reasoning
 	for i := range rcp.Derivations {
 		collectDerivationRuleRefs(&rcp.Derivations[i], seenRR, &allRuleRefs)
 	}
+	openOpts := verifierOpenOpts(s, principal)
 	allRulesMined := len(allRuleRefs) > 0
 	for _, rr := range allRuleRefs {
 		rf, rErr := s.db.GetFragment(rr.Shard, rr.Seq)
@@ -973,7 +1044,7 @@ func (s *Service) verifyReceiptOntologyRules(ctx context.Context, rcp *reasoning
 			out.Reason = fmt.Sprintf("committed ontology rule %s#%d missing or tampered", rr.Shard, rr.Seq)
 			return nil, false
 		}
-		hset, failReason := extractRuleHashesFromFragment(rr, rf)
+		hset, failReason := s.extractRuleHashesFromFragmentAuthorized(ctx, rr, rf, openOpts)
 		if failReason != "" {
 			out.Verdict = "red"
 			out.OK = false
@@ -1079,17 +1150,21 @@ func (s *Service) recordCitationRefValidity(
 	}
 }
 
-func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reasoning.Receipt, maxBlockHeight int64, out *ReceiptVerification) map[reasoning.FragmentRef]verifiedFactInfo {
+func (s *Service) verifyReceiptCitationsAtHeight(
+	ctx context.Context,
+	rcp *reasoning.Receipt,
+	maxBlockHeight int64,
+	principal policy.Principal,
+	out *ReceiptVerification,
+) map[reasoning.FragmentRef]verifiedFactInfo {
 	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	supCache := make(map[string]map[int64]int64)
 	heightCache := make(map[string]map[int64]int64)
 	factPlaintextByRef := make(map[reasoning.FragmentRef]verifiedFactInfo)
 	settledByRef := make(map[reasoning.FragmentRef]bool)
 	plaintexts := make(map[reasoning.FragmentRef]string)
-	openOpts := openPlaintextOpts{
-		principal: ownerPrincipal(),
-		callerPub: s.port.IdentityPubHex(),
-	}
+	openOpts := verifierOpenOpts(s, principal)
+	isOp := isOperatorPrincipal(principal)
 
 	for _, ref := range rcp.FragmentRefs {
 		out.CitationsChecked++
@@ -1110,6 +1185,11 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 			}
 		}
 		if !verifyStoredFragmentLeaf(f) {
+			out.CitationsInvalid++
+			continue
+		}
+		if !isOp && !s.authorizeRecallRecord("", principal, "read", f) {
+			s.logAccessEvent(ctx, "verify_citation", f.Shard, f.Seq, principal, false)
 			out.CitationsInvalid++
 			continue
 		}
@@ -1201,9 +1281,10 @@ func (s *Service) verifyDerivationFactAtom(
 	return fmt.Errorf("atom %s not found in fragment %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
 }
 
-func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef) []string {
+func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef, principal policy.Principal) []string {
 	seenShards := make(map[string]bool)
-	openOpts := openPlaintextOpts{principal: ownerPrincipal(), callerPub: s.port.IdentityPubHex()}
+	openOpts := verifierOpenOpts(s, principal)
+	isOp := isOperatorPrincipal(principal)
 	var facts []string
 	for _, ref := range refs {
 		if ref.Shard == "" || seenShards[ref.Shard] {
@@ -1217,6 +1298,9 @@ func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []re
 		}
 		for _, r := range recs {
 			if r.Forgotten || sup[r.Seq] > 0 || !verifyStoredFragmentLeaf(r) {
+				continue
+			}
+			if !isOp && !s.authorizeRecallRecord("", principal, "read", r) {
 				continue
 			}
 			pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
@@ -1238,12 +1322,12 @@ func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []re
 	return facts
 }
 
-func (s *Service) collectReceiptRuleTexts(ctx context.Context, rcp *reasoning.Receipt) []string {
+func (s *Service) collectReceiptRuleTexts(ctx context.Context, rcp *reasoning.Receipt, principal policy.Principal) []string {
 	s.mu.RLock()
 	base := make([]reasoning.CommittedRule, len(s.committedRules))
 	copy(base, s.committedRules)
 	s.mu.RUnlock()
-	base = s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, base)
+	base = filterRulesForPrincipal(s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, base), principal)
 	seen := make(map[string]bool, len(base)+len(rcp.Derivations))
 	var out []string
 	for _, cr := range base {
@@ -1276,6 +1360,7 @@ func (s *Service) verifyReceiptDerivations(
 	rcp *reasoning.Receipt,
 	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
 	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
+	principal policy.Principal,
 	out *ReceiptVerification,
 ) bool {
 	factVer := func(ref reasoning.FragmentRef, expectedHDP string, atom string) error {
@@ -1295,8 +1380,8 @@ func (s *Service) verifyReceiptDerivations(
 	negLoaded := false
 	negVer := func(positiveAtom string) error {
 		if !negLoaded {
-			negFacts = s.collectActiveABoxFactsForShards(ctx, rcp.FragmentRefs)
-			negRules = s.collectReceiptRuleTexts(ctx, rcp)
+			negFacts = s.collectActiveABoxFactsForShards(ctx, rcp.FragmentRefs, principal)
+			negRules = s.collectReceiptRuleTexts(ctx, rcp, principal)
 			negLoaded = true
 		}
 		return reasoning.CheckNotEntailed(negFacts, negRules, positiveAtom)
@@ -1317,6 +1402,7 @@ func (s *Service) verifyReceiptClaimsAndAnswer(
 	ctx context.Context,
 	rcp *reasoning.Receipt,
 	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
+	principal policy.Principal,
 	out *ReceiptVerification,
 ) bool {
 	if len(rcp.GroundedClaims) == 0 || rcp.ZKAttestation != nil {
@@ -1339,7 +1425,7 @@ func (s *Service) verifyReceiptClaimsAndAnswer(
 	rules := make([]reasoning.CommittedRule, len(s.committedRules))
 	copy(rules, s.committedRules)
 	s.mu.RUnlock()
-	rules = s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, rules)
+	rules = filterRulesForPrincipal(s.mergeCitedDomainRules(ctx, rcp.GroundedClaims, rules), principal)
 	rep, err := reasoning.GroundWithProofs(rcp.GroundedClaims, func(ref reasoning.FragmentRef) (bool, string, string) {
 		info, ok := factPlaintextByRef[ref]
 		if !ok {
@@ -1365,7 +1451,21 @@ func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*Recei
 // VerifyReceiptAtHeight validates a nektarr1.* token or 64-hex hash against consensus state up to
 // maxBlockHeight (when maxBlockHeight > 0, revisions anchored strictly above maxBlockHeight do not invalidate historical validity).
 func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string, maxBlockHeight int64) (*ReceiptVerification, error) {
-	rec, rcp, out := s.loadAndCheckReceiptEnvelope(tokenOrHash)
+	return s.VerifyReceiptAuthorized(ctx, tokenOrHash, maxBlockHeight, ownerPrincipal())
+}
+
+// VerifyReceiptAuthorized validates a nektarr1.* token or 64-hex hash while strictly enforcing
+// the caller's clearance level and Cedar read policy on the receipt, ontology rules, citations, and ABox negation facts.
+func (s *Service) VerifyReceiptAuthorized(
+	ctx context.Context,
+	tokenOrHash string,
+	maxBlockHeight int64,
+	principal policy.Principal,
+) (*ReceiptVerification, error) {
+	if principal.ID == "" {
+		principal = policy.Principal{Type: "Agent", ID: "verifier", Level: 0}
+	}
+	rec, rcp, out := s.loadAndCheckReceiptEnvelopeForPrincipal(ctx, tokenOrHash, principal)
 	if rec == nil || rcp == nil {
 		return out, nil
 	}
@@ -1378,7 +1478,7 @@ func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string,
 	if !s.verifyReceiptPolicyCommitment(ctx, rcp, out) {
 		return out, nil
 	}
-	ruleHashesByRef, ok := s.verifyReceiptOntologyRules(ctx, rcp, out)
+	ruleHashesByRef, ok := s.verifyReceiptOntologyRules(ctx, rcp, principal, out)
 	if !ok {
 		return out, nil
 	}
@@ -1388,11 +1488,11 @@ func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string,
 	if !s.verifyReceiptBoxExecutions(rcp, out) {
 		return out, nil
 	}
-	factPlaintextByRef := s.verifyReceiptCitationsAtHeight(ctx, rcp, maxBlockHeight, out)
-	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, out) {
+	factPlaintextByRef := s.verifyReceiptCitationsAtHeight(ctx, rcp, maxBlockHeight, principal, out)
+	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, principal, out) {
 		return out, nil
 	}
-	if !s.verifyReceiptClaimsAndAnswer(ctx, rcp, factPlaintextByRef, out) {
+	if !s.verifyReceiptClaimsAndAnswer(ctx, rcp, factPlaintextByRef, principal, out) {
 		return out, nil
 	}
 

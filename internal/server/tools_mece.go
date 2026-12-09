@@ -435,7 +435,7 @@ func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, 
 }
 
 func (tb *Toolbox) proveExistingReceiptToken(ctx context.Context, token string, allowUnanchored bool) (*memory.AuditBundle, error) {
-	ver, err := tb.mem.VerifyReceipt(ctx, token)
+	ver, err := tb.ExecVerifyReceipt(ctx, token)
 	if err != nil {
 		return nil, fmt.Errorf("prove: verify receipt token: %w", err)
 	}

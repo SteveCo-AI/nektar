@@ -120,6 +120,9 @@ func appendRememberTriples(in *RememberInput) error {
 			return fmt.Errorf("memory: triple %d mangle encoding: %w", i, aErr)
 		}
 		atomLines = append(atomLines, atoms...)
+		if fin.Level > in.Level {
+			in.Level = fin.Level
+		}
 		if in.Modality == nil && fin.Modality != nil {
 			cp := *fin.Modality
 			in.Modality = &cp

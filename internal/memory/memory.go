@@ -502,15 +502,30 @@ func extractStoredAxiomRules(data []byte) []string {
 func (s *Service) hydrateOntologyShard(ctx context.Context, initRules []string) error {
 	seenRuleHash := make(map[string]bool)
 	if ontFrags, err := s.db.ListFragments(OntologyShard); err == nil {
+		callerPub := ""
+		if s.port != nil {
+			callerPub = s.port.IdentityPubHex()
+		}
+		openOpts := openPlaintextOpts{principal: ownerPrincipal(), callerPub: callerPub}
 		for _, f := range ontFrags {
-			if f.Forgotten || len(f.Data) == 0 {
+			if f.Forgotten {
 				continue
 			}
-			s.committedRules = appendUniqueCommittedRules(
+			raw := f.Data
+			if len(raw) == 0 && len(f.Ciphertext) > 0 {
+				if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
+					raw = pt
+				}
+			}
+			if len(raw) == 0 {
+				continue
+			}
+			s.committedRules = appendUniqueCommittedRulesAtLevel(
 				s.committedRules,
 				seenRuleHash,
 				reasoning.FragmentRef{Shard: OntologyShard, Seq: f.Seq},
-				extractStoredAxiomRules(f.Data),
+				extractStoredAxiomRules(raw),
+				f.Level,
 			)
 		}
 	}
@@ -868,12 +883,13 @@ func (s *Service) CommitOntologyAxioms(ctx context.Context, axioms []reasoning.O
 		if len(item.rules) > 0 {
 			primaryRule = item.rules[0]
 		}
-		stored, _, err := s.CommitSystemAuditRecord(ctx, OntologyShard, "ontology-axiom", map[string]any{
+		stored, _, err := s.CommitSystemAuditRecordAtLevel(ctx, OntologyShard, "ontology-axiom", ax.Level, map[string]any{
 			"id":            ax.ID,
 			"kind":          string(ax.Kind),
 			"subject":       ax.Subject,
 			"object":        ax.Object,
 			"ruleText":      ax.RuleText,
+			"level":         ax.Level,
 			"compiledRule":  primaryRule,
 			"compiledRules": item.rules,
 			"axiomHash":     ax.Hash,
@@ -889,6 +905,7 @@ func (s *Service) CommitOntologyAxioms(ctx context.Context, axioms []reasoning.O
 				RuleText: rt,
 				Ref:      &rc,
 				RuleHash: reasoning.ComputeRuleHash(rt),
+				Level:    ax.Level,
 			})
 		}
 	}

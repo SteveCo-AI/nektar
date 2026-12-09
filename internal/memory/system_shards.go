@@ -245,11 +245,27 @@ func (s *Service) CommitSystemAuditRecord(
 	payload any,
 	autoAnchor bool,
 ) (*store.FragmentRecord, *store.BatchAnchor, error) {
+	return s.CommitSystemAuditRecordAtLevel(ctx, shard, class, 0, payload, autoAnchor)
+}
+
+// CommitSystemAuditRecordAtLevel commits a signed canonical JSON law/receipt record at clearance
+// level (0 = public law; >0 = CLKA-sealed classified law) into a reserved Memory-as-Law shard.
+func (s *Service) CommitSystemAuditRecordAtLevel(
+	ctx context.Context,
+	shard string,
+	class string,
+	level int,
+	payload any,
+	autoAnchor bool,
+) (*store.FragmentRecord, *store.BatchAnchor, error) {
 	if s == nil || s.db == nil {
 		return nil, nil, errors.New("memory: nil service or store")
 	}
 	if !IsSystemShard(shard) {
 		return nil, nil, fmt.Errorf("memory: %q is not a reserved Memory-as-Law shard", shard)
+	}
+	if level < 0 || level > 100 {
+		return nil, nil, fmt.Errorf("memory: system audit level %d out of [0, 100]", level)
 	}
 	if class == "" {
 		class = "audit"
@@ -286,32 +302,43 @@ func (s *Service) CommitSystemAuditRecord(
 		shard:       shard,
 		hdpHex:      hdpHex,
 		prov:        prov,
-		level:       0,
+		level:       level,
 		class:       class,
 		dataHashHex: core.ToHex(core.SHA256(data)),
 	})
 	if mErr != nil || mpe == nil {
 		return nil, nil, fmt.Errorf("memory: build %s MPE: %w", shard, mErr)
 	}
-	leaf := core.ComputeLeaf(core.Fragment{
-		Data:       data,
-		Provenance: prov,
-		HDP:        hdp,
-		MPERoot:    mpe.Root,
-	})
 	rec := store.FragmentRecord{
 		Shard:      shard,
 		HDP:        hdpHex,
-		Leaf:       core.ToHex(leaf),
 		MPERoot:    mpe.RootHex,
 		Data:       data,
 		Provenance: provBytes,
+		Level:      level,
 		Class:      class,
-		Public:     true,
+		Public:     level == 0,
 		BatchN:     -1,
 		LeafIndex:  -1,
 		CreatedAt:  now,
 	}
+	if level > 0 {
+		if err := s.sealRememberFragment(ctx, RememberInput{
+			Shard: shard,
+			Level: level,
+			Class: class,
+		}, hdp, data, true, &rec); err != nil {
+			return nil, nil, err
+		}
+	}
+	leaf := core.ComputeLeaf(core.Fragment{
+		Data:       rec.Data,
+		Ciphertext: rec.Ciphertext,
+		Provenance: prov,
+		HDP:        hdp,
+		MPERoot:    mpe.Root,
+	})
+	rec.Leaf = core.ToHex(leaf)
 	stored, dedup, err := s.db.AppendFragment(rec)
 	if err != nil {
 		return nil, nil, fmt.Errorf("memory: append %s fragment: %w", shard, err)

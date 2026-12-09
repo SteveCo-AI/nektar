@@ -338,7 +338,16 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		a.writeBoxReceiptVerification(w, r, tok)
 		return
 	}
-	ver, err := a.mem.VerifyReceipt(r.Context(), tok)
+	authRequired := a.authConfigured()
+	brcAuth, brcOK := a.brc104CallerAuth(r.Context())
+	rawTok := a.extractToken(r)
+	isAuthed := !authRequired || brcOK || a.tokenMatches(rawTok, false)
+	isOperator := !authRequired || (brcOK && brcAuth.IsOperator) || a.isOperatorToken(rawTok)
+	verPrincipal := policy.Principal{Type: "Agent", ID: "verifier", Level: 0}
+	if isOperator {
+		verPrincipal = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
+	}
+	ver, err := a.mem.VerifyReceiptAuthorized(r.Context(), tok, 0, verPrincipal)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -370,9 +379,6 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	authRequired := a.authConfigured()
-	brcAuth, brcOK := a.brc104CallerAuth(r.Context())
-	isAuthed := !authRequired || brcOK || a.tokenMatches(a.extractToken(r), false)
 	if ver != nil && ver.Receipt != nil && ver.Receipt.PrivateCitations && !isAuthed {
 		redacted := *ver.Receipt
 		redacted.Answer = "[redacted private receipt — authenticate to view plaintext]"
@@ -386,8 +392,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		ver = &verCp
 	}
 	if strings.Contains(r.Header.Get("Accept"), "text/html") && !strings.Contains(r.Header.Get("Accept"), "application/json") {
-		canEdit := !authRequired || (brcOK && brcAuth.IsOperator) || a.isOperatorToken(a.extractToken(r))
-		a.renderVerifyInspectorHTML(w, r, ver, canEdit)
+		a.renderVerifyInspectorHTML(w, r, ver, isOperator)
 		return
 	}
 	a.writeVerifyReceiptJSON(w, ver)

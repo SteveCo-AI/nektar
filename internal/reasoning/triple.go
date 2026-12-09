@@ -12,17 +12,18 @@ import (
 	"github.com/kryptokrates/nektar/internal/core"
 )
 
-// Triple represents a canonical committed RDF-style assertion T_i = (s_i, p_i, o_i, H_i)
-// optionally qualified by a deontic, epistemic, or temporal Modality (Paper §8).
+// Triple represents a canonical committed RDF-style assertion T_i = (s_i, p_i, o_i, l_i, H_i)
+// optionally qualified by a clearance Level and a deontic, epistemic, or temporal Modality (Paper §§7-8).
 type Triple struct {
 	Subject   string         `json:"s"`
 	Predicate string         `json:"p"`
 	Object    string         `json:"o"`
+	Level     int            `json:"level,omitempty"`
 	Modality  *core.Modality `json:"modality,omitempty"`
-	Hash      string         `json:"h,omitempty"` // 32-byte lowercase hex DSHA256(TagTripleV1 || CBOR(s,p,o,modality))
+	Hash      string         `json:"h,omitempty"` // 32-byte lowercase hex DSHA256(TagTripleV1 || CBOR(s,p,o,modality,level))
 }
 
-// Validate checks that Subject, Predicate, and Object are non-empty canonical strings.
+// Validate checks that Subject, Predicate, Object, and Level are valid canonical values.
 func (t Triple) Validate() error {
 	if strings.TrimSpace(t.Subject) == "" {
 		return errors.New("reasoning: triple subject is required")
@@ -32,6 +33,9 @@ func (t Triple) Validate() error {
 	}
 	if strings.TrimSpace(t.Object) == "" {
 		return errors.New("reasoning: triple object is required")
+	}
+	if t.Level < 0 || t.Level > 100 {
+		return fmt.Errorf("reasoning: triple level %d out of [0, 100]", t.Level)
 	}
 	if t.Modality != nil {
 		switch t.Modality.Kind {
@@ -54,6 +58,9 @@ func (t Triple) cborBody() cbor.Map {
 			cbor.Pair{Key: uint64(3), Val: t.Modality.Kind},
 			cbor.Pair{Key: uint64(4), Val: t.Modality.Qualifier},
 		)
+	}
+	if t.Level > 0 {
+		m = append(m, cbor.Pair{Key: uint64(6), Val: uint64(t.Level)})
 	}
 	return m
 }
@@ -93,7 +100,34 @@ func EncodeTripleCBOR(t Triple) ([]byte, error) {
 	return core.EncodeCBOR(m)
 }
 
-var tripleKnownKeys = core.KnownKeyRange(0, 5)
+var tripleKnownKeys = core.KnownKeyRange(0, 6)
+
+func decodeOptionalTripleLevel(m map[uint64]cbor.Value) (int, error) {
+	raw, ok := m[6]
+	if !ok {
+		return 0, nil
+	}
+	var rawAny any = raw
+	switch v := rawAny.(type) {
+	case uint64:
+		if v > 100 {
+			return 0, fmt.Errorf("triple: level %d out of [0, 100]", v)
+		}
+		return int(v), nil
+	case int64:
+		if v < 0 || v > 100 {
+			return 0, fmt.Errorf("triple: level %d out of [0, 100]", v)
+		}
+		return int(v), nil
+	case int:
+		if v < 0 || v > 100 {
+			return 0, fmt.Errorf("triple: level %d out of [0, 100]", v)
+		}
+		return v, nil
+	default:
+		return 0, fmt.Errorf("triple: field 6 expected integer, got %T", raw)
+	}
+}
 
 // DecodeTripleCBOR decodes and cryptographically verifies a canonical CBOR Triple,
 // rejecting unknown critical (even) keys while tolerating non-critical (odd) extensions.
@@ -141,7 +175,11 @@ func DecodeTripleCBOR(raw []byte) (Triple, error) {
 	if err != nil {
 		return Triple{}, err
 	}
-	tr := Triple{Subject: s, Predicate: p, Object: o, Hash: h}
+	lvl, err := decodeOptionalTripleLevel(m)
+	if err != nil {
+		return Triple{}, err
+	}
+	tr := Triple{Subject: s, Predicate: p, Object: o, Level: lvl, Hash: h}
 	if hasMK && mk != "" {
 		tr.Modality = &core.Modality{Kind: mk, Qualifier: mq}
 	}

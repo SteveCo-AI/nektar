@@ -368,7 +368,7 @@ func TestPlaygroundAndProxyClaimGranularWiring(t *testing.T) {
 	if err := json.Unmarshal(fragRec.Body.Bytes(), &fragBody); err != nil || !fragBody.OK {
 		t.Fatalf("decode /v1/memory-fragment sla#1: err=%v body=%s", err, fragRec.Body.String())
 	}
-	if fragBody.Entry["aorgKind"] != string(core.AORGKindEpisode) {
+	if fragBody.Entry["aorgKind"] != string(core.AORGEpisode) {
 		t.Fatalf("expected sla#1 aorgKind=episode, got %v", fragBody.Entry["aorgKind"])
 	}
 	rawClaims, _ := fragBody.Entry["claims"].([]any)
@@ -391,23 +391,19 @@ func TestPlaygroundAndProxyClaimGranularWiring(t *testing.T) {
 	if err := json.Unmarshal(derivRec.Body.Bytes(), &derivBody); err != nil {
 		t.Fatalf("decode /v1/memory-fragment sla-answers#1: %v", err)
 	}
-	if derivBody.Entry["aorgKind"] != string(core.AORGKindDerived) {
+	if derivBody.Entry["aorgKind"] != string(core.AORGDerived) {
 		t.Fatalf("expected sla-answers#1 aorgKind=derived, got %v", derivBody.Entry["aorgKind"])
 	}
 
-	bundle, err := tb.mem.ExportAuditBundle(ctx, memory.ProveBundleInput{
-		Shard: "sla-answers",
-		Seq:   playRes.DerivedVertex.Seq,
-		Claim: core.IntPtr(0),
-	})
-	if err != nil {
-		t.Fatalf("ExportAuditBundle derived claim 0: %v", err)
+	proveReq := httptest.NewRequest(http.MethodPost, "/v1/tools/verify", strings.NewReader(`{"action":"prove","memory":"sla-answers","seq":1,"claim":0}`))
+	proveReq.Header.Set("Content-Type", "application/json")
+	proveRec := httptest.NewRecorder()
+	h.ServeHTTP(proveRec, proveReq)
+	if proveRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/tools/verify prove claim 0 status=%d body=%s", proveRec.Code, proveRec.Body.String())
 	}
-	bundleJSON, err := json.Marshal(bundle)
-	if err != nil {
-		t.Fatalf("Marshal bundle: %v", err)
-	}
-	verReq := httptest.NewRequest(http.MethodPost, "/v1/verify/bundle", bytes.NewReader(bundleJSON))
+
+	verReq := httptest.NewRequest(http.MethodPost, "/v1/verify/bundle", bytes.NewReader(proveRec.Body.Bytes()))
 	verReq.Header.Set("Content-Type", "application/json")
 	verRec := httptest.NewRecorder()
 	h.ServeHTTP(verRec, verReq)

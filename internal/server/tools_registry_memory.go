@@ -405,8 +405,12 @@ func (tb *Toolbox) callGroundedAnswerTool(ctx context.Context, rawArgs json.RawM
 	return tb.ExecGroundedAnswer(ctx, in)
 }
 
-// ExecVerifyReceipt verifies a nektarr1.* receipt token.
+// ExecVerifyReceipt verifies a nektarr1.* receipt token under the caller's server-verified clearance.
 func (tb *Toolbox) ExecVerifyReceipt(ctx context.Context, token string) (*memory.ReceiptVerification, error) {
+	cc := CallerContextFor(ctx, policy.Principal{})
+	if cc.FromHTTP {
+		return tb.mem.VerifyReceiptAuthorized(ctx, token, 0, cc.Principal)
+	}
 	return tb.mem.VerifyReceipt(ctx, token)
 }
 

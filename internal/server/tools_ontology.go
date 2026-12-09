@@ -45,13 +45,13 @@ func (tb *Toolbox) ExecOntology(ctx context.Context, in OntologyToolInput) (any,
 	case "init":
 		return tb.execOntologyInit(ctx, in, cc)
 	case "list":
-		return tb.execOntologyList(ctx)
+		return tb.execOntologyList(ctx, cc)
 	case "show":
-		return tb.execOntologyShow(ctx, in)
+		return tb.execOntologyShow(ctx, in, cc)
 	case "validate":
 		return execOntologyValidate(in)
 	case "extract":
-		return tb.execOntologyExtract(ctx, in)
+		return tb.execOntologyExtract(ctx, in, cc)
 	case "edges":
 		return tb.execOntologyEdges(ctx, in, cc)
 	case "review":
@@ -71,6 +71,11 @@ func (tb *Toolbox) execOntologyInit(ctx context.Context, in OntologyToolInput, c
 	if raw == "" {
 		return nil, errors.New("ontology init requires yaml (or text) ontology definition")
 	}
+	if cc.FromHTTP && !cc.IsOperator {
+		if ont, pErr := jevgraph.ParseOntologyAuto([]byte(raw)); pErr == nil && int64(ont.Level) > cc.Principal.Level {
+			return nil, errors.New("operator token required to commit classified ontology (level > 0)")
+		}
+	}
 	info, compiled, err := tb.mem.CommitDomainOntology(ctx, in.Repo, []byte(raw), in.AutoAnchor)
 	if err != nil {
 		return nil, err
@@ -78,8 +83,8 @@ func (tb *Toolbox) execOntologyInit(ctx context.Context, in OntologyToolInput, c
 	return map[string]any{"ontology": info, "mangleRules": compiled.MangleRules}, nil
 }
 
-func (tb *Toolbox) execOntologyList(ctx context.Context) (any, error) {
-	onts, err := tb.mem.ListDomainOntologies(ctx)
+func (tb *Toolbox) execOntologyList(ctx context.Context, cc CallerContext) (any, error) {
+	list, err := tb.mem.ListDomainOntologiesAuthorized(ctx, cc.Principal)
 	if err != nil {
 		return nil, err
 	}
@@ -87,15 +92,15 @@ func (tb *Toolbox) execOntologyList(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ontologies": onts, "bridges": bridges, "count": len(onts)}, nil
+	return map[string]any{"ontologies": list, "bridges": bridges, "count": len(list)}, nil
 }
 
-func (tb *Toolbox) execOntologyShow(ctx context.Context, in OntologyToolInput) (any, error) {
+func (tb *Toolbox) execOntologyShow(ctx context.Context, in OntologyToolInput, cc CallerContext) (any, error) {
 	key := firstNonEmpty(in.Ontology, in.OntologyID, in.Repo)
 	if key == "" {
 		return nil, errors.New("ontology show requires ontology, ontologyId, or repo")
 	}
-	compiled, info, err := tb.mem.LoadDomainOntology(ctx, key)
+	compiled, info, err := tb.mem.LoadDomainOntologyAuthorized(ctx, key, cc.Principal)
 	if err != nil {
 		return nil, err
 	}
@@ -127,13 +132,16 @@ func execOntologyValidate(in OntologyToolInput) (any, error) {
 	}, nil
 }
 
-func (tb *Toolbox) execOntologyExtract(ctx context.Context, in OntologyToolInput) (any, error) {
+func (tb *Toolbox) execOntologyExtract(ctx context.Context, in OntologyToolInput, cc CallerContext) (any, error) {
 	key := firstNonEmpty(in.Ontology, in.OntologyID, in.Repo)
 	if key == "" {
 		return nil, errors.New("ontology extract requires ontology, ontologyId, or repo")
 	}
 	if strings.TrimSpace(in.Text) == "" {
 		return nil, errors.New("ontology extract requires text")
+	}
+	if _, _, err := tb.mem.LoadDomainOntologyAuthorized(ctx, key, cc.Principal); err != nil {
+		return nil, err
 	}
 	return tb.mem.ExtractWithOntology(ctx, key, in.Text, in.Shard, jevgraph.ExtractOptions{Strict: in.Strict})
 }
@@ -182,6 +190,12 @@ func (tb *Toolbox) execOntologyAlign(ctx context.Context, in OntologyToolInput, 
 	}
 	if strings.TrimSpace(in.Source) == "" || strings.TrimSpace(in.Target) == "" {
 		return nil, errors.New("ontology align requires source and target ontology names or IDs")
+	}
+	if _, _, err := tb.mem.LoadDomainOntologyAuthorized(ctx, in.Source, cc.Principal); err != nil {
+		return nil, err
+	}
+	if _, _, err := tb.mem.LoadDomainOntologyAuthorized(ctx, in.Target, cc.Principal); err != nil {
+		return nil, err
 	}
 	info, manifest, err := tb.mem.AlignAndCommitBridge(ctx, in.Source, in.Target, in.BridgeRepo, in.AutoAnchor)
 	if err != nil {

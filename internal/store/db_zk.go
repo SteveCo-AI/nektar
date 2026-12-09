@@ -45,12 +45,17 @@ type BatchAnchorZKMeta struct {
 	HeadStepStateQ    string `json:"headStepStateQ,omitempty"`
 	ZKRoot            string `json:"zkRoot"`
 	RevocationSMTRoot string `json:"revocationSmtRoot,omitempty"`
+	IdentityRootHex   string `json:"identityRootHex,omitempty"`
 	PrevStateQ        string `json:"prevStateQ,omitempty"`
 	MmrRoot           string `json:"mmrRoot,omitempty"`
 	RootHex           string `json:"rootHex,omitempty"`
+	RpHex             string `json:"rpHex,omitempty"`
 	StateHash         string `json:"stateHash,omitempty"`
 	AnchorTxID        string `json:"anchorTxid,omitempty"`
 	BatchSize         int    `json:"batchSize,omitempty"`
+	AuthorPubHex      string `json:"authorPubHex,omitempty"`
+	AuthorSigHex      string `json:"authorSigHex,omitempty"`
+	AuthorTimeUnix    int64  `json:"authorTimeUnix,omitempty"`
 }
 
 func decodeMetaHex32(s string) ([]byte, bool) {

@@ -26,8 +26,8 @@ func TestNektarAnchorSingletonAppendAndRotateE2E(t *testing.T) {
 		name            string
 		requireCovenant bool
 	}{
-		{name: "compact_nk01_default", requireCovenant: false},
-		{name: "runar_covenant_optin", requireCovenant: true},
+		{name: "runar_covenant_default", requireCovenant: true},
+		{name: "compact_nk01_optin", requireCovenant: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -53,7 +53,7 @@ func runAnchorSingletonAppendAndRotateCase(t *testing.T, requireCovenant bool) {
 	defer port.Close()
 
 	svc, err := New(db, port, bstack.NewGroupRegistry(), bstack.NewMemoryObjectStore(), Config{
-		RequireCovenantAnchors: requireCovenant,
+		UseCompactAnchors: !requireCovenant,
 	})
 	if err != nil {
 		t.Fatalf("memory.New: %v", err)

@@ -617,7 +617,7 @@ func recomputeAuditEvidenceLeafWithPolicy(ev AuditFragmentEvidence, allowRedacte
 	if ev.UnanchoredDraft && len(ev.Provenance) == 0 {
 		return "", fmt.Errorf("fragment %s#%d unanchored draft missing signed provenance", ev.Shard, ev.Seq)
 	}
-	if !ev.RedactedPlaintext && len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
+	if !ev.RedactedPlaintext && (len(ev.Provenance) == 0 || !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes)) {
 		return "", fmt.Errorf("fragment %s#%d plaintext/provenance HDP verification failed", ev.Shard, ev.Seq)
 	}
 	mpeBytes, err := hex.DecodeString(strings.TrimSpace(ev.MPERoot))

@@ -159,6 +159,42 @@ func (s *Service) AppendRotationCert(ctx context.Context, genesisPubHex string, 
 	return nil, nil
 }
 
+// SignerEpochForPub returns the §19 key-rotation epoch e_i for pubHex from __identity__ (0 = genesis / unrotated).
+func (s *Service) SignerEpochForPub(pubHex string) uint64 {
+	clean := strings.ToLower(strings.TrimSpace(pubHex))
+	if s == nil || s.db == nil || clean == "" {
+		return 0
+	}
+	frags, err := s.db.ListFragments(IdentityShard)
+	if err != nil {
+		return 0
+	}
+	var maxEpoch uint64
+	for _, f := range frags {
+		if f.Forgotten || len(f.Data) == 0 {
+			continue
+		}
+		var rec struct {
+			Kind string                 `json:"kind"`
+			Cert contracts.RotationCert `json:"cert"`
+		}
+		if json.Unmarshal(f.Data, &rec) == nil && rec.Kind == "rotation_cert" && strings.EqualFold(rec.Cert.NewPubHex, clean) {
+			if rec.Cert.Epoch > maxEpoch {
+				maxEpoch = rec.Cert.Epoch
+			}
+		}
+	}
+	return maxEpoch
+}
+
+func (s *Service) activeSignerIdentity(ctx context.Context) (string, uint64) {
+	if s == nil || s.port == nil {
+		return "", 0
+	}
+	pubHex := strings.ToLower(strings.TrimSpace(s.commitAuthorPubHex(ctx)))
+	return pubHex, s.SignerEpochForPub(pubHex)
+}
+
 // RotationCertChain loads the ordered §19 RotationCert chain rooted at genesisPubHex from __identity__.
 func (s *Service) RotationCertChain(genesisPubHex string) ([]contracts.RotationCert, error) {
 	wantGen := strings.ToLower(strings.TrimSpace(genesisPubHex))

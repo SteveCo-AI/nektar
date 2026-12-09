@@ -8,6 +8,7 @@ import (
 
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 
+	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/store"
 	"github.com/kryptokrates/nektar/internal/zk/aead"
@@ -152,9 +153,9 @@ func (s *Service) buildBatchZKTree(ctx context.Context, unanchored []store.Fragm
 	return zkRoot, poseidon2.FrToHex(rootElem), zkLeavesHex, nil
 }
 
-func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmrRoot []byte) ([]byte, []byte) {
+func (s *Service) buildAnchorBatchMetaStruct(shard string, zkRoot, prevStateQ, mmrRoot []byte) ([]byte, store.BatchAnchorZKMeta) {
 	var treeHashBytes, policyHashBytes, ontologyHashBytes, stepQBytes []byte
-	var treeHex, policyHex, ontologyHex, stepQHex string
+	var treeHex, policyHex, ontologyHex, stepQHex, identityRootHex string
 	if latestCommits, cErr := s.db.ListMemCommits(shard, "", 1); cErr == nil && len(latestCommits) > 0 && latestCommits[0].TreeHash != "" {
 		treeHex = latestCommits[0].TreeHash
 		treeHashBytes = decodeHex32(treeHex)
@@ -173,10 +174,13 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 			stepQBytes = b
 		}
 	}
+	if idAnchors, iErr := s.db.ListAnchorSummaries(IdentityShard); iErr == nil && len(idAnchors) > 0 {
+		identityRootHex = idAnchors[len(idAnchors)-1].RootHex
+	}
 	smtRootHex := s.RevocationSMTRoot()
 	smtRootBytes := decodeHex32(smtRootHex)
 	metaHash := core.ComputeBatchMetaHashV3(treeHashBytes, policyHashBytes, ontologyHashBytes, zkRoot, stepQBytes, smtRootBytes)
-	metaJSON, _ := json.Marshal(store.BatchAnchorZKMeta{
+	meta := store.BatchAnchorZKMeta{
 		Version:           3,
 		TreeHash:          treeHex,
 		PolicyHash:        policyHex,
@@ -184,8 +188,58 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 		HeadStepStateQ:    stepQHex,
 		ZKRoot:            core.ToHex(zkRoot),
 		RevocationSMTRoot: smtRootHex,
+		IdentityRootHex:   identityRootHex,
 		PrevStateQ:        core.ToHex(prevStateQ),
 		MmrRoot:           core.ToHex(mmrRoot),
-	})
+	}
+	return metaHash, meta
+}
+
+func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmrRoot []byte) ([]byte, []byte) {
+	metaHash, meta := s.buildAnchorBatchMetaStruct(shard, zkRoot, prevStateQ, mmrRoot)
+	metaJSON, _ := json.Marshal(meta)
 	return metaHash, metaJSON
+}
+
+type batchAuthSignInput struct {
+	shardID    string
+	nextN      int64
+	nowUnix    int64
+	batchSize  int
+	root       []byte
+	rp         []byte
+	nextStateQ []byte
+}
+
+func (s *Service) finalizeSignedBatchMetaJSON(ctx context.Context, meta store.BatchAnchorZKMeta, in batchAuthSignInput) ([]byte, error) {
+	meta.RootHex = core.ToHex(in.root)
+	meta.RpHex = core.ToHex(in.rp)
+	meta.StateHash = core.ToHex(in.nextStateQ)
+	meta.BatchSize = in.batchSize
+	if s.port != nil && in.shardID != "" {
+		ownerPub := strings.ToLower(strings.TrimSpace(s.commitAuthorPubHex(ctx)))
+		if ownerPub != "" {
+			ts := in.nowUnix
+			if ts <= 0 {
+				ts = 1
+			}
+			auth, err := contracts.SignBatchAuthorship(contracts.BatchAuthorshipSpec{
+				Shard:         in.shardID,
+				N:             uint64(in.nextN),
+				TimestampUnix: ts,
+				RHex:          meta.RootHex,
+				RpHex:         meta.RpHex,
+				StateHashHex:  meta.StateHash,
+			}, ownerPub, func(d []byte) ([]byte, error) {
+				return s.port.SignDigest(ctx, d)
+			})
+			if err != nil {
+				return nil, err
+			}
+			meta.AuthorPubHex = auth.OwnerPubHex
+			meta.AuthorSigHex = auth.SigDERHex
+			meta.AuthorTimeUnix = auth.TimestampUnix
+		}
+	}
+	return json.Marshal(meta)
 }

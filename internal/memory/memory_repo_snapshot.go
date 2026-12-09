@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -201,11 +202,17 @@ func (s *Service) prepareFileSnapshot(
 		msg = fmt.Sprintf("Update tree (%d files)", len(entries))
 	}
 
+	signerPubHex, signerEpoch := s.activeSignerIdentity(ctx)
+	if signerPubHex == "" {
+		return nil, errors.New("memory: signing public key unavailable for commit snapshot provenance")
+	}
 	payload := []byte(fmt.Sprintf("%s\ntree:%s\nfiles:%d", msg, tr.TreeHash, len(entries)))
 	prov := core.Provenance{
-		Source:  "git:" + class,
-		Time:    now,
-		ModelID: s.modelID.Provider + "/" + s.modelID.Release,
+		Source:      "git:" + class,
+		Time:        now,
+		ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub:   signerPubHex,
+		SignerEpoch: signerEpoch,
 	}
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(payload, prov))
 	if err != nil {

@@ -250,10 +250,11 @@ func (s *Service) signAndCommitReceipt(
 	// Atomically commit receipt fragment (__receipts__), receipts index, and citation edges in ONE SQLite tx!
 	now := rcp.Timestamp
 	prov := core.Provenance{
-		Source:    "receipt",
-		Time:      now,
-		ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
-		SignerPub: rcp.IssuerPub,
+		Source:      "receipt",
+		Time:        now,
+		ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub:   rcp.IssuerPub,
+		SignerEpoch: s.SignerEpochForPub(rcp.IssuerPub),
 	}
 	sigBytes, err := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
 	if err != nil {
@@ -312,6 +313,8 @@ func (s *Service) signAndCommitReceipt(
 		if a != nil {
 			anchorTxID = a.TxID
 		}
+	} else {
+		s.notifyRemember(ReceiptsShard)
 	}
 	return rcpHash, tok, anchorTxID, nil
 }
@@ -1454,10 +1457,11 @@ func (s *Service) reconcileImpactedReceipts(ctx context.Context, shard string, s
 			continue
 		}
 		prov := core.Provenance{
-			Source:    "receipt_withdrawal",
-			Time:      now,
-			ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
-			SignerPub: authorPub,
+			Source:      "receipt_withdrawal",
+			Time:        now,
+			ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+			SignerPub:   authorPub,
+			SignerEpoch: s.SignerEpochForPub(authorPub),
 		}
 		sigBytes, sErr := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
 		if sErr != nil {
@@ -1498,6 +1502,7 @@ func (s *Service) reconcileImpactedReceipts(ctx context.Context, shard string, s
 			CreatedAt:  now,
 		}); aErr == nil {
 			_ = s.db.SetJSON(kvKey, true)
+			s.notifyRemember(ReceiptsShard)
 		}
 	}
 }

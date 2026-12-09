@@ -330,7 +330,7 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	if err != nil {
 		return nil, fmt.Errorf("memory: build batch zk tree: %w", err)
 	}
-	batchMetaHash, batchMetaJSON := s.computeAnchorBatchMetaV2(shard, zkRoot, step.prevStateQ, step.mmrRoot)
+	batchMetaHash, batchMetaStruct := s.buildAnchorBatchMetaStruct(shard, zkRoot, step.prevStateQ, step.mmrRoot)
 	nextStateQ := core.ChainStateQ(step.prevStateQ, root, batchMetaHash, step.mmrRoot)
 
 	genesisPubHex, shardID, err := s.resolveRepoGenesis(ctx, shard, anchors)
@@ -343,6 +343,13 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 
 	// Persist pending_anchors intent BEFORE building/broadcasting so a crash after broadcast is recoverable!
 	now := time.Now().Unix()
+	batchMetaJSON, err := s.finalizeSignedBatchMetaJSON(ctx, batchMetaStruct, batchAuthSignInput{
+		shardID: shardID, nextN: step.nextN, nowUnix: now, batchSize: len(leaves),
+		root: root, rp: step.rp, nextStateQ: nextStateQ,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("memory: sign batch authorship (%s, n=%d): %w", shard, step.nextN, err)
+	}
 	if err := s.db.SavePendingAnchor(store.PendingAnchor{
 		Shard:         shard,
 		N:             step.nextN,
@@ -620,6 +627,93 @@ func (s *Service) ConsistencyProof(shard string, fromN, toN int64) (*core.MMRCon
 		}
 	}
 	return mmr.ProveConsistency(uint64(fromN+1), uint64(toN+1))
+}
+
+// ConsistencyProofRFC9162 constructs a domain-separated RFC 9162 (CT v2.0) append-only log consistency proof
+// over shard's anchored batch roots from fromN (inclusive) to toN (inclusive).
+func (s *Service) ConsistencyProofRFC9162(shard string, fromN, toN int64) (*core.RFC9162ConsistencyBundle, error) {
+	if err := ValidateShardName(shard, true); err != nil {
+		return nil, err
+	}
+	anchors, err := s.db.ListAnchorSummaries(shard)
+	if err != nil {
+		return nil, err
+	}
+	if len(anchors) == 0 {
+		return nil, fmt.Errorf("memory: shard %q has no anchors", shard)
+	}
+	if toN < 0 {
+		toN = anchors[len(anchors)-1].N
+	}
+	if fromN < 0 || fromN > toN || int(toN) >= len(anchors) {
+		return nil, fmt.Errorf("memory: invalid consistency range [%d..%d] (anchor count %d)", fromN, toN, len(anchors))
+	}
+	entries := make([][]byte, toN+1)
+	for i := int64(0); i <= toN; i++ {
+		rb, rErr := hex.DecodeString(anchors[i].RootHex)
+		if rErr != nil || len(rb) != 32 {
+			return nil, fmt.Errorf("memory: invalid anchor root at batch %d", i)
+		}
+		entries[i] = rb
+	}
+	tr, err := core.BuildRFC9162Tree(entries)
+	if err != nil {
+		return nil, err
+	}
+	return tr.ProveConsistency(uint64(fromN+1), uint64(toN+1))
+}
+
+// ConsistencyProofRFC6962 is retained as a compatibility alias for ConsistencyProofRFC9162.
+func (s *Service) ConsistencyProofRFC6962(shard string, fromN, toN int64) (*core.RFC9162ConsistencyBundle, error) {
+	return s.ConsistencyProofRFC9162(shard, fromN, toN)
+}
+
+// ShardRFC9162Checkpoint signs an RFC 9162 / Merklon-style transparency-log checkpoint over shard's anchored batch roots.
+func (s *Service) ShardRFC9162Checkpoint(ctx context.Context, shard string) (*core.RFC9162Checkpoint, error) {
+	if err := ValidateShardName(shard, true); err != nil {
+		return nil, err
+	}
+	anchors, err := s.db.ListAnchors(shard)
+	if err != nil {
+		return nil, err
+	}
+	if len(anchors) == 0 {
+		return nil, fmt.Errorf("memory: shard %q has no anchors", shard)
+	}
+	entries := make([][]byte, len(anchors))
+	for i, a := range anchors {
+		rb, rErr := hex.DecodeString(a.RootHex)
+		if rErr != nil || len(rb) != 32 {
+			return nil, fmt.Errorf("memory: invalid anchor root at batch %d", i)
+		}
+		entries[i] = rb
+	}
+	tr, err := core.BuildRFC9162Tree(entries)
+	if err != nil {
+		return nil, err
+	}
+	_, shardID, err := s.resolveRepoGenesis(ctx, shard, anchors)
+	if err != nil {
+		return nil, err
+	}
+	signerPub, signerEpoch := s.activeSignerIdentity(ctx)
+	if signerPub == "" {
+		return nil, errors.New("memory: signing public key unavailable for RFC 9162 checkpoint")
+	}
+	last := anchors[len(anchors)-1]
+	logID := fmt.Sprintf("nektar:%s:%s", s.port.Network(), shardID)
+	return core.SignRFC9162Checkpoint(core.RFC9162Checkpoint{
+		LogID:       logID,
+		HashAlg:     tr.HashAlg(),
+		TreeSize:    tr.Size(),
+		RootHex:     tr.RootHex(),
+		Timestamp:   time.Now().Unix(),
+		AnchorTxID:  last.TxID,
+		SignerPub:   signerPub,
+		SignerEpoch: signerEpoch,
+	}, func(digest []byte) ([]byte, error) {
+		return s.port.SignDigest(ctx, digest)
+	})
 }
 
 // resolveRepoGenesis returns the immutable 33-byte GenesisOwner pubkey hex and its 20-byte

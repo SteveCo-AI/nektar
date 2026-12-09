@@ -995,7 +995,7 @@ func (tb *Toolbox) ExecCompactProve(ctx context.Context, in CompactProveInput) (
 	return map[string]any{"bundle": bundle, "verify": vr}, nil
 }
 
-// ExecConsistencyProof builds an O(log N) MMR consistency proof between anchor batches fromN and toN.
+// ExecConsistencyProof builds an O(log N) MMR + RFC 9162 consistency proof and signed checkpoint between anchor batches fromN and toN.
 func (tb *Toolbox) ExecConsistencyProof(ctx context.Context, in ConsistencyProofInput) (map[string]any, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
 	if cc.FromHTTP && !cc.IsOperator && memory.IsSystemShard(in.Shard) {
@@ -1005,7 +1005,14 @@ func (tb *Toolbox) ExecConsistencyProof(ctx context.Context, in ConsistencyProof
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"shard": in.Shard, "proof": cp}, nil
+	out := map[string]any{"shard": in.Shard, "proof": cp}
+	if rfcProof, rErr := tb.mem.ConsistencyProofRFC9162(in.Shard, in.FromN, in.ToN); rErr == nil && rfcProof != nil { //nolint:contextcheck // ConsistencyProofRFC9162 has no ctx
+		out["rfc9162Proof"] = rfcProof
+	}
+	if headCP, cErr := tb.mem.ShardRFC9162Checkpoint(ctx, in.Shard); cErr == nil && headCP != nil {
+		out["checkpoint"] = headCP
+	}
+	return out, nil
 }
 
 func (tb *Toolbox) authorizeProveZKCaller(ctx context.Context, shard string, seq int64) error {

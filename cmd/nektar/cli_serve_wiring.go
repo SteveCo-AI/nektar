@@ -401,12 +401,13 @@ func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBun
 	}
 	st.loggedNoFunds = false
 	isClientWallet := ch != nil && ch.WalletMode() == "client"
+	var flushed []core.SuperBatchEntry
 	for _, sh := range batch {
 		if hCtx.Err() != nil {
 			return
 		}
 		pCtx, cancel := context.WithTimeout(hCtx, 20*time.Second)
-		_, aErr := rt.mem.AnchorShard(pCtx, sh)
+		anchored, aErr := rt.mem.AnchorShard(pCtx, sh)
 		cancel()
 		if aErr != nil {
 			if isClientWallet && nwallet.IsDesktopPromptRejected(aErr) {
@@ -418,6 +419,21 @@ func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBun
 			continue
 		}
 		q.clearBackoff(sh)
+		if anchored != nil && anchored.RootHex != "" {
+			flushed = append(flushed, core.SuperBatchEntry{
+				Shard:   sh,
+				BatchN:  anchored.N,
+				RootHex: anchored.RootHex,
+			})
+		}
+	}
+	if len(flushed) > 0 {
+		if sb, sbErr := core.BuildSuperMerkleBatch(flushed); sbErr == nil && sb != nil {
+			_ = rt.mem.DB().SetJSON("latest_super_merkle_batch_v1", sb)
+			if bus := rt.mem.EventBus(); bus != nil {
+				bus.Publish("anchor:super_batch", "super_batch_anchored", sb)
+			}
+		}
 	}
 }
 

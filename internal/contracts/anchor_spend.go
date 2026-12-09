@@ -306,19 +306,93 @@ func VerifyAnchorUTXOLineage(prevTx, nextTx *transaction.Transaction) error {
 }
 
 // AnchorAuthorship represents the discrete extractable author signature artifact sigma_n
-// from a NektarAnchor spend transaction (arXiv:2506.13246 Appendix D).
+// from a NektarAnchor spend transaction or genesis batch anchor (arXiv:2506.13246 §4 / Appendix D).
 type AnchorAuthorship struct {
-	SpendTxID    string `json:"spendTxid"`
-	Method       string `json:"method"` // append | rotate
-	Shard        string `json:"shard"`
-	N            uint64 `json:"n"`
-	OwnerPubHex  string `json:"ownerPubHex"`
-	SigDERHex    string `json:"sigDerHex"`
-	SigHashFlag  byte   `json:"sigHashFlag"`
-	PreimageHex  string `json:"preimageHex"`
-	RHex         string `json:"rHex"`
-	RpHex        string `json:"rpHex"`
-	StateHashHex string `json:"stateHashHex"`
+	SpendTxID     string `json:"spendTxid"`
+	Method        string `json:"method"` // genesis | batch | append | rotate
+	Shard         string `json:"shard"`
+	N             uint64 `json:"n"`
+	TimestampUnix int64  `json:"timestampUnix,omitempty"`
+	OwnerPubHex   string `json:"ownerPubHex"`
+	SigDERHex     string `json:"sigDerHex"`
+	SigHashFlag   byte   `json:"sigHashFlag,omitempty"`
+	PreimageHex   string `json:"preimageHex,omitempty"`
+	RHex          string `json:"rHex"`
+	RpHex         string `json:"rpHex"`
+	StateHashHex  string `json:"stateHashHex"`
+}
+
+// BatchAuthorshipSpec captures the L1-bound batch tuple (Shard, N, t_n, R_n, Rp_n, Q_n) signed for genesis/batch authorship.
+type BatchAuthorshipSpec struct {
+	TxID          string
+	Method        string
+	Shard         string
+	N             uint64
+	TimestampUnix int64
+	RHex          string
+	RpHex         string
+	StateHashHex  string
+}
+
+// BatchAuthorshipDigest computes DSHA256(TagAnchorAuthV1 || Field(shard) || u64le(n) || u64le(t_n) || R_n || Rp_n || Q_n).
+func BatchAuthorshipDigest(spec BatchAuthorshipSpec) ([]byte, error) {
+	if spec.Shard == "" || spec.TimestampUnix <= 0 {
+		return nil, errors.New("contracts: batch authorship requires non-empty shard and positive timestamp")
+	}
+	rB, err1 := hex.DecodeString(spec.RHex)
+	rpB, err2 := hex.DecodeString(spec.RpHex)
+	qB, err3 := hex.DecodeString(spec.StateHashHex)
+	if err1 != nil || err2 != nil || err3 != nil || len(rB) != 32 || len(rpB) != 32 || len(qB) != 32 {
+		return nil, errors.New("contracts: batch authorship requires 32-byte R, Rp, and StateHash hex")
+	}
+	return core.DSHA256(core.Concat(
+		core.TagAnchorAuthV1,
+		core.Field([]byte(spec.Shard)),
+		core.U64LE(spec.N),
+		core.U64LE(uint64(spec.TimestampUnix)),
+		rB,
+		rpB,
+		qB,
+	)), nil
+}
+
+// SignBatchAuthorship signs a standalone genesis/batch authorship artifact sigma_n (§4 Eq. 176) via signFn.
+func SignBatchAuthorship(spec BatchAuthorshipSpec, ownerPubHex string, signFn func([]byte) ([]byte, error)) (*AnchorAuthorship, error) {
+	if signFn == nil {
+		return nil, errors.New("contracts: nil signer in SignBatchAuthorship")
+	}
+	digest, err := BatchAuthorshipDigest(spec)
+	if err != nil {
+		return nil, err
+	}
+	sigDER, err := signFn(digest)
+	if err != nil || len(sigDER) == 0 {
+		return nil, fmt.Errorf("contracts: sign batch authorship: %w", err)
+	}
+	method := spec.Method
+	if method == "" {
+		if spec.N == 0 {
+			method = "genesis"
+		} else {
+			method = "batch"
+		}
+	}
+	auth := &AnchorAuthorship{
+		SpendTxID:     spec.TxID,
+		Method:        method,
+		Shard:         spec.Shard,
+		N:             spec.N,
+		TimestampUnix: spec.TimestampUnix,
+		OwnerPubHex:   ownerPubHex,
+		SigDERHex:     hex.EncodeToString(sigDER),
+		RHex:          spec.RHex,
+		RpHex:         spec.RpHex,
+		StateHashHex:  spec.StateHashHex,
+	}
+	if err := VerifyAnchorAuthorship(*auth); err != nil {
+		return nil, err
+	}
+	return auth, nil
 }
 
 // ExtractAnchorAuthorship extracts and cryptographically validates the discrete owner signature sigma_n
@@ -461,11 +535,28 @@ func VerifyAnchorAuthorship(auth AnchorAuthorship) error {
 	if err != nil {
 		return fmt.Errorf("contracts: invalid authorship DER signature: %w", err)
 	}
-	preimage, err := hex.DecodeString(auth.PreimageHex)
-	if err != nil || len(preimage) < 100 {
-		return errors.New("contracts: invalid authorship preimage")
+	var digest []byte
+	if auth.PreimageHex == "" && (auth.Method == "genesis" || auth.Method == "batch") {
+		digest, err = BatchAuthorshipDigest(BatchAuthorshipSpec{
+			TxID:          auth.SpendTxID,
+			Method:        auth.Method,
+			Shard:         auth.Shard,
+			N:             auth.N,
+			TimestampUnix: auth.TimestampUnix,
+			RHex:          auth.RHex,
+			RpHex:         auth.RpHex,
+			StateHashHex:  auth.StateHashHex,
+		})
+		if err != nil {
+			return err
+		}
+	} else {
+		preimage, pErr := hex.DecodeString(auth.PreimageHex)
+		if pErr != nil || len(preimage) < 100 {
+			return errors.New("contracts: invalid authorship preimage")
+		}
+		digest = core.DSHA256(preimage)
 	}
-	digest := core.DSHA256(preimage)
 	if !sig.Verify(digest, pub) {
 		return errors.New("contracts: anchor authorship ECDSA verification failed")
 	}

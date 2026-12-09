@@ -324,7 +324,8 @@ func (s *Service) prepareRememberPayload(in RememberInput, normPath string, isEn
 			if label == "" {
 				label = "attachment.bin"
 			}
-			payloadBytes = []byte(fmt.Sprintf("[file:%s sha256:%s bytes:%d]", label, hex.EncodeToString(contentSHA)[:12], len(in.Blob)))
+			// Commit the full 256-bit SHA-256 digest of in.Blob into HDP (preserving [file:...] UI descriptor prefix).
+			payloadBytes = []byte(fmt.Sprintf("[file:%s sha256:%s bytes:%d]", label, hex.EncodeToString(contentSHA), len(in.Blob)))
 		}
 	case chirpURL != "":
 		if resolved, rErr := bstack.ResolveChirp(s.objects, chirpURL); rErr == nil {
@@ -1371,19 +1372,20 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 		}
 		modelID = override
 	}
-	signerPubHex := ""
-	if signPub, pErr := s.port.SigningPubKey(ctx); pErr == nil && signPub != nil {
-		signerPubHex = hex.EncodeToString(signPub.Compressed())
+	signerPubHex, signerEpoch := s.activeSignerIdentity(ctx)
+	if signerPubHex == "" {
+		return rememberTxParams{}, errors.New("memory: signing public key unavailable for provenance")
 	}
 	now := time.Now().Unix()
 	prov := core.Provenance{
-		Source:    src,
-		Time:      now,
-		ModelID:   modelID,
-		Modality:  in.Modality,
-		Refines:   resolvedRefines,
-		CodePins:  in.CodePins,
-		SignerPub: signerPubHex,
+		Source:      src,
+		Time:        now,
+		ModelID:     modelID,
+		Modality:    in.Modality,
+		Refines:     resolvedRefines,
+		CodePins:    in.CodePins,
+		SignerPub:   signerPubHex,
+		SignerEpoch: signerEpoch,
 	}
 
 	mediaType := strings.TrimSpace(in.MediaType)
@@ -1541,7 +1543,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		if a != nil {
 			anchorTxID = a.TxID
 		}
-	} else if !out.dedup && !IsSystemShard(in.Shard) {
+	} else if !out.dedup {
 		s.notifyRemember(in.Shard)
 	}
 

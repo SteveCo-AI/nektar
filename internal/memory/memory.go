@@ -149,7 +149,8 @@ type Config struct {
 	JevEvaluator           jev.Evaluator
 	Embedder               vector.Embedder // optional pluggable semantic embedder (defaults to vector.NewFromEnv(); nil degrades cleanly)
 	EventBus               *eventbus.Bus
-	RequireCovenantAnchors bool // opt-in full Rúnar OP_PUSH_TX NektarAnchor covenants (default: compact LightBSV nk\x01 state tokens)
+	RequireCovenantAnchors bool // deprecated: Rúnar OP_PUSH_TX NektarAnchor covenants are now enabled by default
+	UseCompactAnchors      bool // explicit opt-in to compact LightBSV nk\x01 PushDrop state-token anchors
 }
 
 // OntologyCommitResult summarizes a batch of DL-Lite / OWL 2 RL / deontic axioms committed to __ontology__.
@@ -383,7 +384,7 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 		manifestCache:  make(map[string]*cachedManifestEntry),
 		trustedZKAuths:         make(map[string]bool),
 		revocationSMT:          hydrateRevocationSMT(db),
-		requireCovenantAnchors: cfg.RequireCovenantAnchors,
+		requireCovenantAnchors: !cfg.UseCompactAnchors,
 	}
 	for _, ap := range cfg.TrustedZKAuthorities {
 		_ = svc.RegisterTrustedZKAuthority(ap)
@@ -660,7 +661,7 @@ func (s *Service) EventBus() *eventbus.Bus {
 }
 
 func (s *Service) notifyRemember(shard string) {
-	if IsSystemShard(shard) {
+	if strings.TrimSpace(shard) == "" {
 		return
 	}
 	s.mu.RLock()

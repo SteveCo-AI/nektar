@@ -18,6 +18,7 @@ var (
 	TagLogicalLeaf        = []byte("nektar:leaf:logical:v1")
 	TagAnchorAuthV1       = []byte("nektar:anchor:auth:v1")
 	TagSuperBatchV1       = []byte("nektar:super-batch:v1")
+	TagRFC9162Checkpoint  = []byte("nektar:rfc9162:checkpoint:v1")
 	TagRotationCertV2     = []byte("nektar:rotcert:v2")
 	TagCommitV1           = []byte("nektar:commit:v1")
 	TagTreeV1             = []byte("nektar:tree:v1")

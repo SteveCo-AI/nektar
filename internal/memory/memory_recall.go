@@ -165,7 +165,10 @@ func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRec
 		plaintext = r.Data
 	}
 
-	if len(r.Provenance) > 0 && !core.VerifyHDP(plaintext, r.Provenance, hdpBytes) {
+	if len(r.Provenance) == 0 || !core.VerifyHDP(plaintext, r.Provenance, hdpBytes) {
+		return nil, false
+	}
+	if prov, pErr := core.ParseProvenance(r.Provenance); pErr != nil || s.IsKeyRevoked(prov.SignerPub) {
 		return nil, false
 	}
 	return plaintext, true
@@ -535,12 +538,17 @@ func (s *Service) logAccessEvent(ctx context.Context, action, shard string, seq 
 	if err != nil {
 		return
 	}
+	signerPub, signerEpoch := s.activeSignerIdentity(ctx)
+	if signerPub == "" {
+		return
+	}
 	nowSec := now / 1e9
 	prov := core.Provenance{
-		Source:    "access_audit",
-		Time:      nowSec,
-		ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
-		SignerPub: s.commitAuthorPubHex(ctx),
+		Source:      "access_audit",
+		Time:        nowSec,
+		ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub:   signerPub,
+		SignerEpoch: signerEpoch,
 	}
 	sigBytes, sErr := s.port.SignDigest(ctx, core.ProvenanceDigest(bodyJSON, prov))
 	if sErr != nil {
@@ -567,7 +575,7 @@ func (s *Service) logAccessEvent(ctx context.Context, action, shard string, seq 
 		HDP:        hdp,
 		MPERoot:    mpe.Root,
 	})
-	_, _, _ = s.db.AppendFragment(store.FragmentRecord{
+	if _, dedup, aErr := s.db.AppendFragment(store.FragmentRecord{
 		Shard:      AccessLogShard,
 		HDP:        hdpHex,
 		Leaf:       core.ToHex(leaf),
@@ -579,7 +587,9 @@ func (s *Service) logAccessEvent(ctx context.Context, action, shard string, seq 
 		BatchN:     -1,
 		LeafIndex:  -1,
 		CreatedAt:  nowSec,
-	})
+	}); aErr == nil && !dedup {
+		s.notifyRemember(AccessLogShard)
+	}
 }
 
 func (s *Service) verifyRecallRecordSPV(ctx context.Context, r store.FragmentRecord, st *recallBuildState) (*contracts.VerifyResult, bool) {

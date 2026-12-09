@@ -460,10 +460,11 @@ func (s *Service) appendRetractionVertex(ctx context.Context, target store.Fragm
 		return err
 	}
 	prov := core.Provenance{
-		Source:    "retraction",
-		Time:      now,
-		ModelID:   s.modelID.Provider + "/" + s.modelID.Release,
-		SignerPub: authorPubHex,
+		Source:      "retraction",
+		Time:        now,
+		ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub:   authorPubHex,
+		SignerEpoch: s.SignerEpochForPub(authorPubHex),
 		Refines: []core.RefinementEdge{{
 			TargetShard: target.Shard,
 			TargetSeq:   target.Seq,
@@ -498,7 +499,7 @@ func (s *Service) appendRetractionVertex(ctx context.Context, target store.Fragm
 		HDP:        hdp,
 		MPERoot:    mpe.Root,
 	})
-	_, _, err = s.db.AppendFragment(store.FragmentRecord{
+	_, dedup, err := s.db.AppendFragment(store.FragmentRecord{
 		Shard:      RevocationsShard,
 		HDP:        hdpHex,
 		Leaf:       core.ToHex(leaf),
@@ -511,5 +512,8 @@ func (s *Service) appendRetractionVertex(ctx context.Context, target store.Fragm
 		LeafIndex:  -1,
 		CreatedAt:  now,
 	})
+	if err == nil && !dedup {
+		s.notifyRemember(RevocationsShard)
+	}
 	return err
 }

@@ -51,8 +51,8 @@ func verifyFragmentLeafCommitment(f store.FragmentRecord) (string, bool) {
 	if f.LatticeEpoch > 0 && len(f.Data) > 0 {
 		return fmt.Sprintf("unexpected plaintext data injected into CLKA-encrypted fragment at seq %d", f.Seq), false
 	}
-	if f.BorgGroup == "" && f.LatticeEpoch == 0 && len(f.Data) > 0 && len(f.Provenance) > 0 {
-		if !core.VerifyHDP(f.Data, f.Provenance, hdpBytes) {
+	if f.BorgGroup == "" && f.LatticeEpoch == 0 && len(f.Data) > 0 {
+		if len(f.Provenance) == 0 || !core.VerifyHDP(f.Data, f.Provenance, hdpBytes) {
 			return fmt.Sprintf("plaintext/provenance HDP tamper detected at seq %d", f.Seq), false
 		}
 	}

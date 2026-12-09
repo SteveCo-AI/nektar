@@ -259,17 +259,26 @@ func (s *Service) CommitSystemAuditRecord(
 		return nil, nil, fmt.Errorf("memory: canonicalize system shard payload: %w", err)
 	}
 
+	if s.port == nil {
+		return nil, nil, errors.New("memory: signing port unavailable for system audit record")
+	}
+	signerPubHex, signerEpoch := s.activeSignerIdentity(ctx)
+	if signerPubHex == "" {
+		return nil, nil, errors.New("memory: signing public key unavailable for system audit record")
+	}
 	now := time.Now().Unix()
 	prov := core.Provenance{
-		Source:  "system:" + shard + ":" + class,
-		Time:    now,
-		ModelID: s.modelID.Provider + "/" + s.modelID.Release,
+		Source:      "system:" + shard + ":" + class,
+		Time:        now,
+		ModelID:     s.modelID.Provider + "/" + s.modelID.Release,
+		SignerPub:   signerPubHex,
+		SignerEpoch: signerEpoch,
 	}
-	if s.port != nil {
-		if sigBytes, sErr := s.port.SignDigest(ctx, core.ProvenanceDigest(data, prov)); sErr == nil {
-			prov.Signature = sigBytes
-		}
+	sigBytes, sErr := s.port.SignDigest(ctx, core.ProvenanceDigest(data, prov))
+	if sErr != nil {
+		return nil, nil, fmt.Errorf("memory: sign %s provenance: %w", shard, sErr)
 	}
+	prov.Signature = sigBytes
 	provBytes := core.SerializeProvenance(prov)
 	hdp := core.ComputeHDPV2(data, prov)
 	hdpHex := core.ToHex(hdp)
@@ -303,7 +312,7 @@ func (s *Service) CommitSystemAuditRecord(
 		LeafIndex:  -1,
 		CreatedAt:  now,
 	}
-	stored, _, err := s.db.AppendFragment(rec)
+	stored, dedup, err := s.db.AppendFragment(rec)
 	if err != nil {
 		return nil, nil, fmt.Errorf("memory: append %s fragment: %w", shard, err)
 	}
@@ -313,6 +322,8 @@ func (s *Service) CommitSystemAuditRecord(
 		if err != nil {
 			return &stored, nil, err
 		}
+	} else if !dedup {
+		s.notifyRemember(shard)
 	}
 	return &stored, batch, nil
 }

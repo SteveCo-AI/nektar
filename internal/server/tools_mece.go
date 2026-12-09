@@ -50,6 +50,7 @@ type MCPRememberInput struct {
 	Path          string        `json:"path,omitempty" jsonschema:"File path inside Memory"`
 	Branch        string        `json:"branch,omitempty" jsonschema:"Branch (default main)"`
 	CommitMessage string        `json:"commitMessage,omitempty" jsonschema:"Revision message"`
+	Source        string        `json:"source,omitempty" jsonschema:"Originator/source label"`
 	Public        bool          `json:"public,omitempty" jsonschema:"Public plaintext (default false = CLKA)"`
 	AutoAnchor    bool          `json:"autoAnchor,omitempty" jsonschema:"Anchor immediately on BSV"`
 	Supersedes    int64         `json:"supersedes,omitempty" jsonschema:"Prior seq superseded"`
@@ -294,6 +295,7 @@ func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (a
 		Path:          in.Path,
 		Branch:        in.Branch,
 		CommitMessage: in.CommitMessage,
+		Source:        in.Source,
 		Public:        in.Public,
 		AutoAnchor:    in.AutoAnchor,
 		Supersedes:    in.Supersedes,

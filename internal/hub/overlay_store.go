@@ -307,25 +307,35 @@ func inspectLegacySQLiteOverlayExtras(absIdx string) ([]string, []sqliteSyncRow)
 	defer rawDB.Close()
 
 	var appliedTopics []string
-	if rows, qErr := rawDB.QueryContext(context.Background(), `SELECT DISTINCT topic FROM applied_transactions`); qErr == nil {
+	func() {
+		rows, qErr := rawDB.QueryContext(context.Background(), `SELECT DISTINCT topic FROM applied_transactions`)
+		if qErr != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var t string
 			if rows.Scan(&t) == nil && t != "" {
 				appliedTopics = append(appliedTopics, t)
 			}
 		}
-		_ = rows.Close()
-	}
+		_ = rows.Err()
+	}()
 	var syncRows []sqliteSyncRow
-	if rows, qErr := rawDB.QueryContext(context.Background(), `SELECT host, topic, since FROM host_sync_state`); qErr == nil {
+	func() {
+		rows, qErr := rawDB.QueryContext(context.Background(), `SELECT host, topic, since FROM host_sync_state`)
+		if qErr != nil {
+			return
+		}
+		defer func() { _ = rows.Close() }()
 		for rows.Next() {
 			var sr sqliteSyncRow
 			if rows.Scan(&sr.host, &sr.topic, &sr.since) == nil && sr.host != "" && sr.topic != "" {
 				syncRows = append(syncRows, sr)
 			}
 		}
-		_ = rows.Close()
-	}
+		_ = rows.Err()
+	}()
 	return appliedTopics, syncRows
 }
 

@@ -552,15 +552,16 @@ func sendWorkflowSignal[T any](ctx context.Context, ch chan T, done <-chan struc
 	}
 	timer := time.NewTimer(250 * time.Millisecond)
 	defer timer.Stop()
-	if ctx == nil {
-		ctx = context.Background()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
 	}
 	select {
 	case ch <- val:
 		return nil
 	case <-done:
 		return fmt.Errorf("workflows: %s already finished", label)
-	case <-ctx.Done():
+	case <-ctxDone:
 		return fmt.Errorf("workflows: %s signal canceled: %w", label, ctx.Err())
 	case <-timer.C:
 		return fmt.Errorf("workflows: %s signal channel full", label)

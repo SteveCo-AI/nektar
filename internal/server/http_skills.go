@@ -443,6 +443,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 	inputHash := hex.EncodeToString(inSum[:])
 
 	// Step 2: Idempotent retry cache check (before ClaimPaymentAtomic rejects a genuine retry).
+	reqCtx := r.Context()
 	var peekTxID string
 	if peekTxID, r = peekBRC105PaymentTxID(r); peekTxID != "" {
 		if cached, ok := a.loadCachedSkillExec(peekTxID); ok {
@@ -478,7 +479,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		txid = "free:" + inputHash[:16]
-		if who := brc104CallerFrom(r.Context()); who != nil {
+		if who := brc104CallerFrom(reqCtx); who != nil {
 			payerPubHex = strings.ToLower(strings.TrimSpace(who.Hex))
 		}
 	} else if len(entry.Manifest.RoyaltySplits) == 0 && strings.TrimSpace(r.Header.Get(market.CreditTabHeader)) != "" && a.broker != nil {
@@ -508,7 +509,7 @@ func (a *App) handleSkillsInvoke(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 3b: Decrypt `.wasm.enc` ONLY after payment (or free-trial rate limit) is verified!
-	wasmBytes, err := a.mem.DecryptPublishedSkillWasm(r.Context(), entry)
+	wasmBytes, err := a.mem.DecryptPublishedSkillWasm(reqCtx, entry)
 	if err != nil {
 		a.abortPreparedBRC105Payment(prep, "skill_load_failed")
 		a.abortCreditTabBoxPayment(tabPay)

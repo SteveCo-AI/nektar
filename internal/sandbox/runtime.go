@@ -335,14 +335,15 @@ func (e *Engine) acquireTier0Runtime(compileCtx context.Context, wasmKey [32]byt
 		if e.compCache != nil {
 			rtCfg = rtCfg.WithCompilationCache(e.compCache)
 		}
-		rt := wazero.NewRuntimeWithConfig(context.Background(), rtCfg)
+		rtCtx := context.WithoutCancel(compileCtx)
+		rt := wazero.NewRuntimeWithConfig(rtCtx, rtCfg)
 		if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
-			_ = rt.Close(context.Background())
+			_ = rt.Close(rtCtx)
 			return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 		}
 		compiled, err := e.compileWithSem(compileCtx, rt, wasmBytes)
 		if err != nil {
-			_ = rt.Close(context.Background())
+			_ = rt.Close(rtCtx)
 			return nil, err
 		}
 		if e.compiledKeys != nil {
@@ -371,14 +372,15 @@ func (e *Engine) acquireTier0Runtime(compileCtx context.Context, wasmKey [32]byt
 		if e.compCache != nil {
 			rtCfg = rtCfg.WithCompilationCache(e.compCache)
 		}
-		rt := wazero.NewRuntimeWithConfig(context.Background(), rtCfg)
+		rtCtx := context.WithoutCancel(compileCtx)
+		rt := wazero.NewRuntimeWithConfig(rtCtx, rtCfg)
 		if _, err := wasi_snapshot_preview1.Instantiate(compileCtx, rt); err != nil {
-			_ = rt.Close(context.Background())
+			_ = rt.Close(rtCtx)
 			return nil, fmt.Errorf("sandbox: instantiate wasi: %w", err)
 		}
 		compiled, err := compileModuleDirect(compileCtx, rt, wasmBytes)
 		if err != nil {
-			_ = rt.Close(context.Background())
+			_ = rt.Close(rtCtx)
 			return nil, err
 		}
 		fallback := &tier0RuntimeEntry{rt: rt, compiled: compiled}

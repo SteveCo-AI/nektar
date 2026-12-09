@@ -714,7 +714,7 @@ func (e *Engine) buyerDeliverPurchase(rctx context.Context, dealID string, chose
 
 	pResp, dErr := br.DeliverPurchaseAsync(rctx, chosen, dealID, pReq)
 	if payRes.TabSpend != nil {
-		pResp, dErr, payRes = e.reconcileTabPurchaseDelivery(rctx, br, dealID, chosen, payRes, pResp, dErr, now)
+		pResp, payRes, dErr = e.reconcileTabPurchaseDelivery(rctx, br, dealID, chosen, payRes, pResp, dErr, now)
 	}
 	if payRes.DeferredNoSend && payRes.TxID != "" {
 		e.reconcileDeferredNoSendDelivery(rctx, dealID, payRes.TxID, pResp, dErr)
@@ -830,15 +830,15 @@ func (e *Engine) reconcileTabPurchaseDelivery(
 	pResp *PurchaseResponse,
 	dErr error,
 	now int64,
-) (*PurchaseResponse, error, buyerPayResult) {
+) (*PurchaseResponse, buyerPayResult, error) {
 	db := e.mem.DB()
 	voucher := payRes.TabSpend
 	if voucher == nil || db == nil {
-		return pResp, dErr, payRes
+		return pResp, payRes, dErr
 	}
 	if dErr == nil && pResp != nil && pResp.OK {
 		_ = db.FinishBuyerCreditTabDraw(voucher.TabID, chosen.PriceSats, true, pResp.TabRemainingSats)
-		return pResp, nil, payRes
+		return pResp, payRes, nil
 	}
 	errMsg := ""
 	if dErr != nil {
@@ -849,7 +849,7 @@ func (e *Engine) reconcileTabPurchaseDelivery(
 	var stErr directPurchaseStatusError
 	isClientReject := errors.As(dErr, &stErr) && stErr.statusCode >= 400 && stErr.statusCode < 500
 	if !isClientReject && !strings.Contains(errMsg, "credit tab") && !strings.Contains(errMsg, "tabspend") {
-		return pResp, dErr, payRes
+		return pResp, payRes, dErr
 	}
 	var clamp *uint64
 	if strings.Contains(errMsg, "credit tab not found") || strings.Contains(errMsg, "credit tab expired") || strings.Contains(errMsg, "insufficient remaining") {
@@ -858,16 +858,16 @@ func (e *Engine) reconcileTabPurchaseDelivery(
 	}
 	_ = db.FinishBuyerCreditTabDraw(voucher.TabID, chosen.PriceSats, false, clamp)
 	if !strings.Contains(errMsg, "credit tab") && !strings.Contains(errMsg, "tabspend") {
-		return pResp, dErr, payRes
+		return pResp, payRes, dErr
 	}
 	chosenJSON, _ := json.Marshal(chosen)
 	buyMeta := nwallet.ActionBuyKnowledge(chosen.OfferID, chosen.PriceSats)
 	fbPay, fbErr := e.buyerBroadcastOneOffBRC29Payment(rctx, dealID, chosen, chosenJSON, buyMeta.Description, now)
 	if fbErr != nil || fbPay.PreBroadcastErr != "" {
 		if fbErr != nil {
-			return nil, fbErr, payRes
+			return nil, payRes, fbErr
 		}
-		return nil, errors.New(fbPay.PreBroadcastErr), payRes
+		return nil, payRes, errors.New(fbPay.PreBroadcastErr)
 	}
 	fbPay = e.finalizeBuyerPayResult(rctx, dealID, now, fbPay)
 	fbReq := PurchaseRequest{
@@ -884,7 +884,7 @@ func (e *Engine) reconcileTabPurchaseDelivery(
 	}
 	br.signPurchaseRequest(&fbReq)
 	fbResp, fbDelivErr := br.DeliverPurchaseAsync(rctx, chosen, dealID, fbReq)
-	return fbResp, fbDelivErr, fbPay
+	return fbResp, fbPay, fbDelivErr
 }
 
 func mergeDealOrNew(db *store.DB, rec store.DealRecord) store.DealRecord {

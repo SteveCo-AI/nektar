@@ -14,7 +14,8 @@ videos
 site
 docs
 ops
-packaging
+packaging/*
+!packaging/mcpb
 scripts
 install
 node_modules

@@ -1174,7 +1174,9 @@ func (e *Engine) RecordTaskOutcomeAndReRateWithStatus(ctx context.Context, dealI
 		if trimmedNote != "" && trimmedNote != prevOut.Note {
 			prevOut.Note = trimmedNote
 			prevOut.RecordedAt = time.Now().Unix()
-			_ = e.mem.DB().RecordDealOutcome(prevOut) //nolint:contextcheck // external non-ctx dependency
+			if rErr := e.mem.DB().RecordDealOutcome(prevOut); rErr != nil { //nolint:contextcheck // external non-ctx dependency
+				return nil, false, rErr
+			}
 		}
 		row, rErr := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
 		if rErr != nil {

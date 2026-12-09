@@ -22,6 +22,8 @@ COPY internal/ ./internal/
 COPY module/ ./module/
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory
+COPY .cursor-plugin ./.cursor-plugin
+COPY packaging/mcpb ./packaging/mcpb
 COPY --from=ui-build /ui/dist/ ./internal/server/ui_dist/
 RUN CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" \
     go build -trimpath -buildvcs=false \

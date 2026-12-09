@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -239,7 +240,7 @@ func TestOpaqueSessionAndPairCodeNoEviction(t *testing.T) {
 			t.Fatalf("CreatePairCode #%d: %v", i+1, err)
 		}
 	}
-	if _, err := app.CreatePairCode(); err != ErrPairCodeCapacityReached {
+	if _, err := app.CreatePairCode(); !errors.Is(err, ErrPairCodeCapacityReached) {
 		t.Fatalf("expected ErrPairCodeCapacityReached on 257th code, got %v", err)
 	}
 	noRedir := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

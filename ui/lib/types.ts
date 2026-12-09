@@ -209,6 +209,7 @@ export type NetworkOffer = {
   queryEndpoint?: string
   hasBond?: boolean
   bondSats?: number
+  declaredBondSats?: number
   settlementMode?: 'escrow' | 'brc29' | string
   reputation?: OfferReputationSummary
   records: number

@@ -316,8 +316,10 @@
         <div class="td-m">
           <span class="mut">Collateral bond</span>
           <strong>
-            {#if offer.hasBond}
-              <span class="ok">Bonded{offer.bondSats ? ` (${fmtSats(offer.bondSats)}s)` : ''}</span>
+            {#if offer.hasBond && (offer.bondSats ?? 0) > 0}
+              <span class="ok">Bonded ({fmtSats(offer.bondSats ?? 0)}s · SPV ✓)</span>
+            {:else if (offer.declaredBondSats ?? 0) > 0}
+              <span class="mut">Unverified claim ({fmtSats(offer.declaredBondSats ?? 0)}s · ignored by Cedar)</span>
             {:else}
               <span class="mut">Unbonded</span>
             {/if}

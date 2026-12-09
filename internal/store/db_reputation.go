@@ -1012,6 +1012,28 @@ func (d *DB) ListUnilateralCounterProofs(net string) (map[string]UnilateralCount
 	return out, rows.Err()
 }
 
+// GetDealOutcome loads the recorded downstream task outcome for a specific deal_id, if any.
+func (d *DB) GetDealOutcome(dealID string) (DealOutcomeRow, bool, error) {
+	rdb, unlock := d.rdb()
+	defer unlock()
+	id := strings.TrimSpace(dealID)
+	if id == "" {
+		return DealOutcomeRow{}, false, nil
+	}
+	var r DealOutcomeRow
+	err := rdb.QueryRowContext(context.Background(), `
+		SELECT deal_id, subject_pub, ontology_id, exit_code, note, recorded_at
+		FROM deal_outcomes WHERE deal_id = ?`, id,
+	).Scan(&r.DealID, &r.SubjectPub, &r.OntologyID, &r.ExitCode, &r.Note, &r.RecordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DealOutcomeRow{}, false, nil
+	}
+	if err != nil {
+		return DealOutcomeRow{}, false, err
+	}
+	return r, true, nil
+}
+
 // RecordDealOutcome records a downstream task outcome linked to a deal.
 func (d *DB) RecordDealOutcome(row DealOutcomeRow) error {
 	d.mu.Lock()

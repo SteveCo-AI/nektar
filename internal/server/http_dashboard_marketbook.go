@@ -19,7 +19,9 @@ import (
 	"github.com/bsv-blockchain/go-sdk/overlay/lookup"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
+	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/reputation"
 	"github.com/kryptokrates/nektar/internal/store"
 )
@@ -90,9 +92,10 @@ type NetworkOffer struct {
 	EnabledModes   []string               `json:"enabledModes"`
 	QueryPriceSats uint64                 `json:"queryPriceSats,omitempty"`
 	QueryEndpoint  string                 `json:"queryEndpoint,omitempty"`
-	HasBond        bool                   `json:"hasBond"`
-	BondSats       uint64                 `json:"bondSats,omitempty"`
-	SettlementMode string                 `json:"settlementMode"` // escrow | brc29
+	HasBond          bool                   `json:"hasBond"`                    // strictly true ONLY for on-chain/SPV-verified NektarCheckpointBond >= DefaultMinBondSats
+	BondSats         uint64                 `json:"bondSats,omitempty"`         // SPV-verified bond satoshis (0 if unverified)
+	DeclaredBondSats uint64                 `json:"declaredBondSats,omitempty"` // unverified wire CBOR key 115 discovery hint (NEVER trusted by Cedar/Mangle)
+	SettlementMode   string                 `json:"settlementMode"`             // escrow | brc29
 	Reputation     OfferReputationSummary `json:"reputation"`
 	Records        int                    `json:"records"`
 	Sealed         bool                   `json:"sealed"`
@@ -611,7 +614,25 @@ func (a *App) buildNetworkOffers(ctx context.Context, peers []discovery.PeerInfo
 	}
 	seen := make(map[string]bool)
 	offers := collectPeerNetworkOffers(peers, selfPub, hubNameByURL, defaultHubURL, seen)
-	offers = append(offers, a.collectLocalHubNetworkOffers(ctx, selfPub, seen)...)
+	hubOffers := a.collectLocalHubNetworkOffers(ctx, selfPub, seen)
+	// Propagate ONLY SPV-verified on-chain bonds by SellerPub (never wire CBOR key 115 DeclaredBondSats).
+	verifiedBondByPub := make(map[string]uint64)
+	for _, ho := range hubOffers {
+		if ho.HasBond && ho.BondSats >= reputation.DefaultMinBondSats {
+			pub := strings.ToLower(strings.TrimSpace(ho.SellerPub))
+			if ho.BondSats > verifiedBondByPub[pub] {
+				verifiedBondByPub[pub] = ho.BondSats
+			}
+		}
+	}
+	for i := range offers {
+		pub := strings.ToLower(strings.TrimSpace(offers[i].SellerPub))
+		if vs := verifiedBondByPub[pub]; vs >= reputation.DefaultMinBondSats {
+			offers[i].HasBond = true
+			offers[i].BondSats = vs
+		}
+	}
+	offers = append(offers, hubOffers...)
 	return a.enrichOffersWithTrustAndFilterMuted(offers)
 }
 
@@ -677,8 +698,8 @@ func peerPackToNetworkOffer(meta peerOfferMeta, pk bstack.PackRef, seen map[stri
 	} else {
 		doms = []string{dom}
 	}
-	title := strings.ReplaceAll(pk.Shard, "-", " ")
-	summary := strings.TrimSpace(pk.Description)
+	title := core.SanitizeUntrustedText(strings.ReplaceAll(pk.Shard, "-", " "), market.MaxPublicPreviewChars)
+	summary := core.SanitizeUntrustedText(pk.Description, market.MaxPublicPreviewChars)
 	if summary == "" {
 		summary = fmt.Sprintf("Verified %s capsule (%d records) offered by %s.", dom, max(1, pk.Count), meta.Handle)
 	}
@@ -691,33 +712,34 @@ func peerPackToNetworkOffer(meta peerOfferMeta, pk bstack.PackRef, seen map[stri
 		}
 	}
 	return NetworkOffer{
-		ID:             id,
-		Shard:          pk.Shard,
-		Title:          title,
-		Summary:        summary,
-		PreviewSample:  strings.TrimSpace(pk.PreviewSample),
-		Domain:         dom,
-		Domains:        doms,
-		SellerHandle:   meta.Handle,
-		SellerPub:      meta.PeerPub,
-		HubURL:         meta.HubURL,
-		HubName:        meta.HubName,
-		PriceSats:      price,
-		SatsPer1kUnits: pk.SatsPer1kUnits,
-		Grade:          strings.ToUpper(strings.TrimSpace(pk.Grade)),
-		UnitCount:      pk.UnitCount,
-		FreshnessClass: strings.TrimSpace(pk.FreshnessClass),
-		UsageRights:    strings.TrimSpace(pk.UsageRights),
-		OntologyID:     strings.TrimSpace(pk.OntologyID),
-		EnabledModes:   modes,
-		QueryPriceSats: pk.QueryPriceSats,
-		QueryEndpoint:  strings.TrimSpace(pk.QueryEndpoint),
-		HasBond:        pk.BondSats > 0,
-		BondSats:       pk.BondSats,
-		SettlementMode: "brc29",
-		Records:        max(1, pk.Count),
-		Sealed:         true,
-		UpdatedAt:      meta.Now,
+		ID:               id,
+		Shard:            pk.Shard,
+		Title:            title,
+		Summary:          summary,
+		PreviewSample:    core.SanitizeUntrustedText(pk.PreviewSample, market.MaxPublicPreviewChars),
+		Domain:           dom,
+		Domains:          doms,
+		SellerHandle:     meta.Handle,
+		SellerPub:        meta.PeerPub,
+		HubURL:           meta.HubURL,
+		HubName:          meta.HubName,
+		PriceSats:        price,
+		SatsPer1kUnits:   pk.SatsPer1kUnits,
+		Grade:            strings.ToUpper(strings.TrimSpace(pk.Grade)),
+		UnitCount:        pk.UnitCount,
+		FreshnessClass:   strings.TrimSpace(pk.FreshnessClass),
+		UsageRights:      strings.TrimSpace(pk.UsageRights),
+		OntologyID:       strings.TrimSpace(pk.OntologyID),
+		EnabledModes:     modes,
+		QueryPriceSats:   pk.QueryPriceSats,
+		QueryEndpoint:    strings.TrimSpace(pk.QueryEndpoint),
+		HasBond:          false,
+		BondSats:         0,
+		DeclaredBondSats: pk.BondSats,
+		SettlementMode:   "brc29",
+		Records:          max(1, pk.Count),
+		Sealed:           true,
+		UpdatedAt:        meta.Now,
 	}, true
 }
 
@@ -755,7 +777,7 @@ func (a *App) collectLocalHubNetworkOffers(ctx context.Context, selfPub string, 
 		} else {
 			doms = []string{dom}
 		}
-		summary := strings.TrimSpace(off.Description)
+		summary := core.SanitizeUntrustedText(off.Description, market.MaxPublicPreviewChars)
 		if summary == "" {
 			summary = fmt.Sprintf("Anchored %s capsule from %s.", dom, shortStr(off.Pub, 12))
 		}
@@ -767,10 +789,14 @@ func (a *App) collectLocalHubNetworkOffers(ctx context.Context, selfPub string, 
 		if off.PricingMode != "" {
 			modes = []string{off.PricingMode}
 		}
+		var verifiedBond uint64
+		if a.mem != nil && a.mem.Chain() != nil {
+			verifiedBond = market.VerifyOfferBondSats(ctx, off, a.mem.Chain())
+		}
 		offers = append(offers, NetworkOffer{
 			ID:             id,
 			Shard:          off.Shard,
-			Title:          strings.ReplaceAll(off.Shard, "-", " "),
+			Title:          core.SanitizeUntrustedText(strings.ReplaceAll(off.Shard, "-", " "), market.MaxPublicPreviewChars),
 			Summary:        summary,
 			Domain:         dom,
 			Domains:        doms,
@@ -787,7 +813,8 @@ func (a *App) collectLocalHubNetworkOffers(ctx context.Context, selfPub string, 
 			UsageRights:    strings.TrimSpace(off.UsageRights),
 			OntologyID:     strings.TrimSpace(off.OntologyID),
 			EnabledModes:   modes,
-			HasBond:        strings.TrimSpace(off.BondOutpoint) != "",
+			HasBond:        verifiedBond >= reputation.DefaultMinBondSats,
+			BondSats:       verifiedBond,
 			SettlementMode: settleMode,
 			Records:        max(1, int(off.UnitCount)),
 			Sealed:         true,
@@ -1384,6 +1411,14 @@ func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 			"ok":            false,
 			"error":         "CEDAR DENY: " + strings.Join(dec.Reasons, "; "),
 			"cedarDecision": dec,
+		})
+		return
+	}
+	if okSign, signCode, signReason := a.checkBrc100SigningAllowed(r.Context()); !okSign {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"ok":    false,
+			"code":  signCode,
+			"error": signReason,
 		})
 		return
 	}

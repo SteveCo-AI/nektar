@@ -134,12 +134,16 @@ func (b *Broker) QueryPeer402(ctx context.Context, req PeerQueryRequest) (*PeerQ
 		return nil, err
 	}
 
+	if b.mem.Chain() == nil {
+		return nil, errors.New("market: chain port not initialized")
+	}
+	netName := b.mem.Chain().Network()
+	if _, err := core.ValidateOutboundURL(endpoint, core.SafeHTTPOptsForNetwork(netName, 8*time.Second)); err != nil {
+		return nil, fmt.Errorf("market: queryEndpoint blocked by SSRF policy: %w", err)
+	}
 	qCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	hc := b.httpClient
-	if hc == nil {
-		hc = core.SafeHTTPClientForNetwork(b.mem.Chain().Network(), 8*time.Second)
-	}
+	hc := core.SafeHTTPClientForNetwork(netName, 8*time.Second)
 
 	var result *PeerQueryResult
 	runQuery := func() error {
@@ -182,6 +186,7 @@ func (b *Broker) executePeerQuery402Once(
 	pol := b.engine.Policy()
 	sellerPub := strings.ToLower(strings.TrimSpace(req.SellerPub))
 
+	var reservedOpID string
 	payeeCheck := func(payeePubHex string, sats uint64) error {
 		if err := verifyBRC105ChallengeIdentity(sellerPub, "", payeePubHex); err != nil {
 			return err
@@ -193,10 +198,23 @@ func (b *Broker) executePeerQuery402Once(
 		if req.MaxSats > 0 && sats > req.MaxSats {
 			return fmt.Errorf("market: per_query price %d sats exceeds fallback cap %d sats", sats, req.MaxSats)
 		}
+		var maxDeal, maxDay uint64
 		if pol != nil {
 			if err := pol.CanSpendForDomains(targetSeller, req.Domains, sats); err != nil { //nolint:contextcheck // external non-ctx dependency
 				return err
 			}
+			_, maxDeal, maxDay, _, _, _, _ = pol.Snapshot()
+		}
+		if sats > 0 && b.mem.DB() != nil && maxDeal > 0 && maxDay > 0 {
+			nonce, rErr := randNonceHex()
+			if rErr != nil {
+				return rErr
+			}
+			opID := "probe-query:" + shard + ":" + nonce
+			if _, rErr := b.mem.DB().ReserveSpendAtomic(opID, 1, sats, maxDeal, maxDay); rErr != nil {
+				return fmt.Errorf("market: per_query spend reservation denied: %w", rErr)
+			}
+			reservedOpID = opID
 		}
 		return nil
 	}
@@ -221,6 +239,9 @@ func (b *Broker) executePeerQuery402Once(
 		bodyPayload,
 	)
 	if err != nil {
+		if reservedOpID != "" && payMeta.PaidSats == 0 && b.mem.DB() != nil {
+			_ = b.mem.DB().ReleaseSpendReservation(reservedOpID, 1)
+		}
 		if wd != nil && payMeta.PaidSats > 0 {
 			wd.RecordSpendOutcome(err)
 		}

@@ -298,13 +298,19 @@ func SafeHTTPClientForNetwork(network string, timeout time.Duration) *http.Clien
 	return SafeHTTPClientForNetworkWithWrapper(network, timeout, nil)
 }
 
-// SafeHTTPClientForNetworkWithWrapper returns a network-calibrated SSRF-hardened *http.Client with an optional RoundTripper wrapper.
-func SafeHTTPClientForNetworkWithWrapper(network string, timeout time.Duration, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+// SafeHTTPOptsForNetwork returns the network-calibrated SafeHTTPOpts used by SafeHTTPClientForNetwork
+// so callers can also pre-validate untrusted peer URLs before dialing.
+func SafeHTTPOptsForNetwork(network string, timeout time.Duration) SafeHTTPOpts {
 	n := strings.ToLower(strings.TrimSpace(network))
 	allowPriv := AllowPrivateOutboundForNetwork(n)
-	return SafeHTTPClientWithWrapper(SafeHTTPOpts{
+	return SafeHTTPOpts{
 		Timeout:      timeout,
 		AllowPrivate: allowPriv,
 		RequireHTTPS: isMainnetNetworkName(n) && !allowPriv,
-	}, wrap)
+	}
+}
+
+// SafeHTTPClientForNetworkWithWrapper returns a network-calibrated SSRF-hardened *http.Client with an optional RoundTripper wrapper.
+func SafeHTTPClientForNetworkWithWrapper(network string, timeout time.Duration, wrap func(http.RoundTripper) http.RoundTripper) *http.Client {
+	return SafeHTTPClientWithWrapper(SafeHTTPOptsForNetwork(network, timeout), wrap)
 }

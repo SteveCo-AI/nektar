@@ -387,6 +387,7 @@ func decodeOfferDeliveryFields(m map[uint64]cbor.Value, o *OfferAd) error {
 	if o.Description, err = core.CBORText(m, 29); err != nil {
 		return err
 	}
+	o.Description = core.SanitizeUntrustedText(o.Description, 280)
 	if o.Tags, err = core.CBORStrings(m, 30); err != nil {
 		return err
 	}
@@ -544,15 +545,11 @@ func decodePackRefSkillExt(m map[uint64]cbor.Value, pk *PackRef) error {
 	if pk.Description, err = core.CBORText(m, 111); err != nil {
 		return err
 	}
-	if len(pk.Description) > 280 {
-		pk.Description = pk.Description[:280]
-	}
+	pk.Description = core.SanitizeUntrustedText(pk.Description, 280)
 	if pk.PreviewSample, err = core.CBORText(m, 113); err != nil {
 		return err
 	}
-	if len(pk.PreviewSample) > 280 {
-		pk.PreviewSample = pk.PreviewSample[:280]
-	}
+	pk.PreviewSample = core.SanitizeUntrustedText(pk.PreviewSample, 280)
 	pk.BondSats, err = core.CBORUint(m, 115)
 	return err
 }

@@ -234,6 +234,23 @@ func (a *App) buildBrc100WalletState(balSpendable, balConfirmed uint64) Brc100Wa
 	}
 }
 
+// checkBrc100SigningAllowed enforces active BRC-100 wallet connection and network match
+// before executing spending actions such as HTTP 402 micro-probes or capsule purchases.
+func (a *App) checkBrc100SigningAllowed(ctx context.Context) (ok bool, code, reason string) {
+	if a.mem == nil || a.mem.Chain() == nil {
+		return false, "BRC100_DISCONNECTED", "wallet chain unavailable"
+	}
+	a.refreshDesktopBrc100Session(ctx, false)
+	st := a.buildBrc100WalletState(0, 0)
+	if !st.Connected {
+		return false, "BRC100_DISCONNECTED", "BRC-100 Wallet required to sign — connect to approve transactions."
+	}
+	if !st.NetworkMatched {
+		return false, "BRC100_NETWORK_MISMATCH", "BRC-100 network mismatch — switch wallet network to sign."
+	}
+	return true, "", ""
+}
+
 func (a *App) handleWalletBrc100Connect(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Provider string `json:"provider"`

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/kryptokrates/nektar/internal/bstack"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/discovery"
 	"github.com/kryptokrates/nektar/internal/distill"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -360,15 +361,15 @@ func collectActiveSellDomains(listings []store.SellListing) []string {
 // MaxPublicPreviewChars bounds seller-declared Description and PreviewSample text on the wire.
 const MaxPublicPreviewChars = 280
 
-// SanitizePublicListingText runs fail-closed PII/secret scrubbing on seller-declared public metadata
-// (Description or PreviewSample) and bounds its rune length. Any detected secret fails closed.
+// SanitizePublicListingText strips control/zero-width/bidi characters, runs fail-closed PII/secret
+// scrubbing on seller-declared public metadata (Description or PreviewSample), and bounds its rune length.
 func SanitizePublicListingText(raw string, maxLen int) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", nil
-	}
 	if maxLen <= 0 {
 		maxLen = MaxPublicPreviewChars
+	}
+	trimmed := core.SanitizeUntrustedText(raw, 0)
+	if trimmed == "" {
+		return "", nil
 	}
 	const padPrefix = "listing metadata: "
 	res := policy.Scrub(padPrefix + trimmed)
@@ -379,7 +380,7 @@ func SanitizePublicListingText(raw string, maxLen int) (string, error) {
 		}
 		return "", fmt.Errorf("public listing text blocked by secret/PII gate: %s", reason)
 	}
-	clean := strings.TrimSpace(strings.TrimPrefix(res.SanitizedText, padPrefix))
+	clean := core.SanitizeUntrustedText(strings.TrimPrefix(res.SanitizedText, padPrefix), 0)
 	if clean == "" {
 		clean = trimmed
 	}

@@ -1129,14 +1129,23 @@ func (e *Engine) resolveDealForTaskOutcome(dealID string) (store.DealRecord, err
 }
 
 // RecordTaskOutcomeAndReRate applies a downstream task pass/fail signal (`nektar hook outcome`) to
-// the specified settled buyer deal's OWN prior attestation (bumping Seq+1 rather than copying global multi-deal averages).
+// the specified settled buyer deal's OWN prior attestation (bumping Seq+1 on change; idempotent on replay).
 func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, exitCode int, note string) (*store.Reputation6DRow, error) {
+	row, _, err := e.RecordTaskOutcomeAndReRateWithStatus(ctx, dealID, exitCode, note)
+	return row, err
+}
+
+// RecordTaskOutcomeAndReRateWithStatus enforces per-dealId idempotency: replaying the same outcome
+// polarity (pass vs fail) returns changed=false without emitting duplicate nektarrep2.* attestations.
+// Flipping polarity (e.g. useful <-> misleading) replaces the deal_outcomes row and emits a single
+// superseding Seq+1 attestation.
+func (e *Engine) RecordTaskOutcomeAndReRateWithStatus(ctx context.Context, dealID string, exitCode int, note string) (*store.Reputation6DRow, bool, error) {
 	if e == nil || e.mem == nil || e.mem.DB() == nil {
-		return nil, errors.New("market: memory db unavailable")
+		return nil, false, errors.New("market: memory db unavailable")
 	}
 	rec, err := e.resolveDealForTaskOutcome(dealID) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	var dr DealReceipt
@@ -1156,20 +1165,35 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 		subjectPub = strings.ToLower(strings.TrimSpace(dr.SellerPub))
 	}
 	if subjectPub == "" {
-		return nil, errors.New("market: deal has no seller counterparty pubkey")
+		return nil, false, errors.New("market: deal has no seller counterparty pubkey")
 	}
+	netName := activeMarketNet(e.mem.Chain())
+	trimmedNote := strings.TrimSpace(note)
+
+	if prevOut, exists, gErr := e.mem.DB().GetDealOutcome(rec.DealID); gErr == nil && exists && (prevOut.ExitCode == 0) == (exitCode == 0) { //nolint:contextcheck // external non-ctx dependency
+		if trimmedNote != "" && trimmedNote != prevOut.Note {
+			prevOut.Note = trimmedNote
+			prevOut.RecordedAt = time.Now().Unix()
+			_ = e.mem.DB().RecordDealOutcome(prevOut) //nolint:contextcheck // external non-ctx dependency
+		}
+		row, rErr := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
+		if rErr != nil {
+			return nil, false, rErr
+		}
+		return &row, false, nil
+	}
+
 	if err := e.mem.DB().RecordDealOutcome(store.DealOutcomeRow{ //nolint:contextcheck // external non-ctx dependency
 		DealID:     rec.DealID,
 		SubjectPub: subjectPub,
 		OntologyID: ontID,
 		ExitCode:   exitCode,
-		Note:       strings.TrimSpace(note),
+		Note:       trimmedNote,
 		RecordedAt: time.Now().Unix(),
 	}); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	netName := activeMarketNet(e.mem.Chain())
 	issuerPub := strings.ToLower(strings.TrimSpace(e.salePubHex()))
 	nextSeq := uint32(2)
 	prevVec := reputation.EvaluatePurchasedFragment(reputation.BuyerEvalInput{
@@ -1193,7 +1217,7 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 	updated := reputation.ApplyTaskOutcome(prevVec, exitCode)
 	if dr.DealID != "" && dr.SellerPub != "" && dr.BuyerPub != "" && dr.PriceSats > 0 {
 		if _, err := e.EmitPostDealAttestationWithSeq(ctx, reputation.RoleBuyerRatesSeller, nextSeq, dr, ontID, updated, dr.Domains); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	} else {
 		prev6D, _ := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
@@ -1215,12 +1239,12 @@ func (e *Engine) RecordTaskOutcomeAndReRate(ctx context.Context, dealID string, 
 			SettledVolumeSats: max(rec.PriceSats, prev6D.SettledVolumeSats),
 			UpdatedAt:         time.Now().Unix(),
 		}); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 	}
 	row, err := e.mem.DB().GetReputation6DForRole(netName, subjectPub, ontID, store.RepSubjectSeller) //nolint:contextcheck // external non-ctx dependency
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return &row, nil
+	return &row, true, nil
 }

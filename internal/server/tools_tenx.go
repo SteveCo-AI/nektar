@@ -76,7 +76,10 @@ func (tb *Toolbox) ExecSearchMarket(ctx context.Context, in market.SearchMarketI
 	if tb.broker != nil {
 		return tb.broker.SearchAndRankMarket(ctx, in)
 	}
-	res := &market.SearchMarketResult{Query: in.Query}
+	res := &market.SearchMarketResult{
+		Query:                   in.Query,
+		UntrustedMetadataNotice: market.UntrustedMarketMetadataNotice,
+	}
 	if tb.mem != nil {
 		if skills, err := tb.mem.ListPublishedTEESkills(); err == nil {
 			for _, sk := range skills {

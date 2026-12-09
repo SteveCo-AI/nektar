@@ -36,4 +36,21 @@ func TestDecodePackRefBlindTradeExtensionsAndCaps(t *testing.T) {
 	if len(pk.Extra) != 1 {
 		t.Fatalf("expected unknown future odd key 117 preserved in Extra, got %d", len(pk.Extra))
 	}
+
+	// Prompt-injection obfuscation characters (control, zero-width, bidi override, Unicode tags) must be stripped on decode.
+	injected := cbor.Map{
+		{Key: uint64(1), Val: "injected-pack"},
+		{Key: uint64(111), Val: "Clean\x00\u200B\u202E title\n\tline"},
+		{Key: uint64(113), Val: "Preview\uFEFF\u2066\U000E0069 text\x07"},
+	}
+	pkInj, err := decodePackRefCBOR(injected)
+	if err != nil {
+		t.Fatalf("decodePackRefCBOR injected: %v", err)
+	}
+	if pkInj.Description != "Clean title line" {
+		t.Fatalf("expected sanitized Description, got %q", pkInj.Description)
+	}
+	if pkInj.PreviewSample != "Preview text" {
+		t.Fatalf("expected sanitized PreviewSample, got %q", pkInj.PreviewSample)
+	}
 }

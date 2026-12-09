@@ -13,7 +13,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/')
-    await page.getByRole('button', { name: 'Playground' }).click()
+    await page.getByRole('button', { name: 'Playground', exact: true }).click()
     await expect(page.getByTestId('playground-workbench')).toBeVisible()
 
     // Switch through all 4 flat tabs
@@ -63,7 +63,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/')
-    await page.getByRole('button', { name: 'Playground' }).click()
+    await page.getByRole('button', { name: 'Playground', exact: true }).click()
     await expect(page.getByTestId('playground-workbench')).toBeVisible()
 
     // Ask grounded question via Test Chat input
@@ -166,7 +166,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
   test('Tools & Hooks: executes direct MCP JSON-RPC call and native Cursor hook dry-run', async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/')
-    await page.getByRole('button', { name: 'Playground' }).click()
+    await page.getByRole('button', { name: 'Playground', exact: true }).click()
     await page.getByTestId('pg-tab-tools').click()
 
     // Direct MCP JSON-RPC Tool Tester: select "node" preset and call tool

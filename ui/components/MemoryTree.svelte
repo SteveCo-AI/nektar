@@ -138,11 +138,15 @@
   let compareFromRev = $state<number>(1)
   let compareToRev = $state<number>(1)
 
-  // Branch creation state
+  // Branch & Git toolbar progressive disclosure
+  let gitControlsOpen = $state(false)
   let branchFormOpen = $state(false)
   let newBranchName = $state('')
   let branchBusy = $state(false)
   let restoreBusyRev = $state<number | null>(null)
+  const showGitControls = $derived(
+    gitControlsOpen || branches.length > 1 || allRevisions.length > 1 || branchFormOpen || compareOpen
+  )
 
   // Direct Market publish & conditions state
   let marketEditOpen = $state(false)
@@ -162,7 +166,7 @@
       compareFromRev = allRevisions[allRevisions.length - 1]?.rev ?? 1
       compareToRev = allRevisions[0]?.rev ?? 1
       editing = false
-      askOpen = false
+      gitControlsOpen = false
       branchFormOpen = false
       linkMenuOpen = false
       showFiles = false
@@ -627,41 +631,6 @@
     }
   }
 
-  // Inline Ask & cite scoped to this memory
-  let askOpen = $state(false)
-  let askQuestion = $state('')
-  let askBusy = $state(false)
-
-  async function createCitedAnswer(e: Event) {
-    e.preventDefault()
-    const q = askQuestion.trim()
-    if (!q || askBusy) return
-    askBusy = true
-    try {
-      const ga = await postJSON<{ receiptToken?: string; receipt?: Receipt; error?: string }>(
-        '/v1/tools/groundedAnswer',
-        {
-          question: q,
-          draftAnswer: fact.text,
-          citations: [{ shard: fact.shard, seq: fact.seq }]
-        }
-      )
-      if (!ga.ok || !ga.data.receiptToken) {
-        onToast(ga.data.error ?? 'Could not create grounded proof', true)
-        return
-      }
-      askQuestion = ''
-      askOpen = false
-      await onRefresh()
-      if (ga.data.receipt) {
-        onOpenProof(ga.data.receipt)
-      }
-      onToast('Grounded proof created')
-    } finally {
-      askBusy = false
-    }
-  }
-
   // Quiet disclosure: Files & technical details
   let showFiles = $state(false)
   let showTech = $state(false)
@@ -721,7 +690,7 @@
 </script>
 
 <div class="tree-pane">
-  <!-- Header + Git VCS Controls -->
+  <!-- Header + Progressive Git / Action Controls -->
   <header class="tp-head">
     <div class="tp-title">
       <h2>{prettyMemoryName(fact.shard)}</h2>
@@ -741,64 +710,82 @@
           <span class="mut">·</span>
           <span class="amber" data-testid="memory-modality-label">{modalityLabel(fact.modality)}</span>
         {/if}
-        {#if links.writtenBy}
-          <span class="mut">·</span>
-          <span class="mut">Saved by {links.writtenBy}</span>
-        {/if}
-        {#if links.recalledBy.length > 0}
-          <span class="mut">·</span>
-          <span class="mut">Used by {links.recalledBy.slice(0, 2).join(', ')}</span>
-        {/if}
       </div>
+      {#if links.writtenBy || links.recalledBy.length > 0}
+        <div class="tp-handoff xs mut" data-testid="memory-handoff-line">
+          {#if links.writtenBy}
+            <span>Saved by <strong class="handoff-agent">{links.writtenBy}</strong></span>
+          {/if}
+          {#if links.writtenBy && links.recalledBy.length > 0}
+            <span class="handoff-arrow" aria-hidden="true">→</span>
+          {/if}
+          {#if links.recalledBy.length > 0}
+            <span>Used by <strong class="handoff-agent">{links.recalledBy.slice(0, 3).join(', ')}</strong></span>
+          {/if}
+        </div>
+      {/if}
     </div>
 
-    <div class="git-toolbar" role="toolbar" aria-label="Git tree actions">
-      <label class="branch-wrap">
-        <span class="sr-only">Active branch</span>
-        <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" class="b-ico">
-          <circle cx="4.5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <circle cx="4.5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <circle cx="11.5" cy="6.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
-          <path d="M4.5 5.3v5.4M4.5 5.3c0 2.5 5 1.2 7 1.2" fill="none" stroke="currentColor" stroke-width="1.4" />
-        </svg>
-        <select
-          class="branch-sel mono"
-          value={activeBranch}
-          disabled={branchBusy}
-          onchange={(e) => void checkoutBranch(e.currentTarget.value)}
-          aria-label="Switch branch"
-        >
-          {#each branches as br (br)}
-            <option value={br}>{br}</option>
-          {/each}
-        </select>
-      </label>
+    <div class="git-toolbar" role="toolbar" aria-label="Memory actions">
+      {#if showGitControls}
+        <label class="branch-wrap">
+          <span class="sr-only">Active branch</span>
+          <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" class="b-ico">
+            <circle cx="4.5" cy="3.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <circle cx="4.5" cy="12.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <circle cx="11.5" cy="6.5" r="1.8" fill="none" stroke="currentColor" stroke-width="1.4" />
+            <path d="M4.5 5.3v5.4M4.5 5.3c0 2.5 5 1.2 7 1.2" fill="none" stroke="currentColor" stroke-width="1.4" />
+          </svg>
+          <select
+            class="branch-sel mono"
+            value={activeBranch}
+            disabled={branchBusy}
+            onchange={(e) => void checkoutBranch(e.currentTarget.value)}
+            aria-label="Switch branch"
+          >
+            {#each branches as br (br)}
+              <option value={br}>{br}</option>
+            {/each}
+          </select>
+        </label>
 
-      <button
-        type="button"
-        class="tool-btn"
-        class:on={branchFormOpen}
-        aria-expanded={branchFormOpen}
-        onclick={() => {
-          branchFormOpen = !branchFormOpen
-          if (branchFormOpen) compareOpen = false
-        }}
-      >
-        + Branch
-      </button>
-
-      {#if allRevisions.length > 1}
         <button
           type="button"
           class="tool-btn"
-          class:on={compareOpen}
-          aria-expanded={compareOpen}
+          class:on={branchFormOpen}
+          aria-expanded={branchFormOpen}
           onclick={() => {
-            compareOpen = !compareOpen
-            if (compareOpen) branchFormOpen = false
+            branchFormOpen = !branchFormOpen
+            if (branchFormOpen) compareOpen = false
           }}
         >
-          Compare
+          + Branch
+        </button>
+
+        {#if allRevisions.length > 1}
+          <button
+            type="button"
+            class="tool-btn"
+            class:on={compareOpen}
+            aria-expanded={compareOpen}
+            onclick={() => {
+              compareOpen = !compareOpen
+              if (compareOpen) branchFormOpen = false
+            }}
+          >
+            Compare
+          </button>
+        {/if}
+      {:else}
+        <button
+          type="button"
+          class="tool-btn"
+          data-testid="memory-git-toggle"
+          aria-expanded={false}
+          title="Branch and Git controls"
+          onclick={() => (gitControlsOpen = true)}
+        >
+          Git ▾
         </button>
       {/if}
 
@@ -848,6 +835,18 @@
           </div>
         {/if}
       </div>
+
+      {#if onTestInPlayground}
+        <button
+          type="button"
+          class="tool-btn"
+          data-testid="memory-test-playground-btn"
+          title="Ask a grounded question against this notebook in Playground"
+          onclick={() => onTestInPlayground?.(fact.shard)}
+        >
+          Test
+        </button>
+      {/if}
 
       {#if !editing}
         <button type="button" class="tool-btn pri-outline" onclick={startEdit}>Edit</button>
@@ -967,79 +966,6 @@
     </form>
   {/if}
 
-  <!-- Direct Market Publish Control -->
-  {#if marketEnabled}
-    <section class="mkt-strip" aria-label="Market publishing status">
-      <div class="ms-row">
-        <button
-          type="button"
-          role="switch"
-          aria-checked={isListedLive}
-          class="switch-btn"
-          class:on={isListedLive}
-          disabled={publishBusy}
-          onclick={() => void toggleMarketPublish()}
-        >
-          <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
-          <span class="sw-label">{isListedLive ? 'On Market' : 'Private'}</span>
-        </button>
-
-        <div class="ms-meta">
-          {#if isListedLive && links.listing}
-            <span class="mono num ok">{fmtSats(links.listing.priceSats ?? 0)} sats</span>
-            <span class="mut">· {formatRightsLabel(links.listing.usageRights)}</span>
-            <span class="mut">· {formatFreshnessLabel(links.listing.freshnessClass)}</span>
-          {:else if links.listing}
-            <span class="amber sm">Paused · {fmtSats(links.listing.priceSats ?? 0)} sats</span>
-          {:else}
-            <span class="mut sm">Local only</span>
-          {/if}
-        </div>
-
-        <div class="ms-acts">
-          <button
-            type="button"
-            class="text-act"
-            aria-expanded={marketEditOpen}
-            onclick={() => (marketEditOpen = !marketEditOpen)}
-          >
-            {marketEditOpen ? 'Close' : 'Conditions'}
-          </button>
-          <button type="button" class="text-act accent" onclick={() => onOpenShelf(fact.shard)}>
-            Market →
-          </button>
-        </div>
-      </div>
-
-      {#if marketEditOpen}
-        <form class="cond-form" onsubmit={saveMarketConditions}>
-          <label class="cf-fld narrow">
-            <span class="mut xs">Price (sats)</span>
-            <input type="number" min="1" class="msg-in mono num" bind:value={priceDraft} />
-          </label>
-          <label class="cf-fld">
-            <span class="mut xs">Usage rights</span>
-            <select class="msg-in" bind:value={rightsDraft}>
-              <option value="inference_only">Inference only</option>
-              <option value="distill_resellable">Distill &amp; resell</option>
-            </select>
-          </label>
-          <label class="cf-fld">
-            <span class="mut xs">Freshness</span>
-            <select class="msg-in" bind:value={freshnessDraft}>
-              <option value="ephemeral">Ephemeral (live)</option>
-              <option value="versioned">Versioned</option>
-              <option value="evergreen">Evergreen (static)</option>
-            </select>
-          </label>
-          <button type="submit" class="btn-pri" disabled={publishBusy}>
-            {publishBusy ? 'Saving…' : isListedLive ? 'Save terms' : 'Seal & publish'}
-          </button>
-        </form>
-      {/if}
-    </section>
-  {/if}
-
   <!-- Inline Editor (creates a real Git revision on active branch) -->
   {#if editing}
     <form class="edit-box" onsubmit={saveRevision}>
@@ -1061,18 +987,21 @@
       </div>
     </form>
   {:else}
+    {@const singleCleanClaim = claimsList.length === 1 && retiredClaimsCount === 0}
     <section class="claims-stage" aria-label="Atomic memory claims" data-testid="memory-body">
-      <div class="claims-meta">
-        <span class="sm mut">
-          {activeClaimsCount} active {activeClaimsCount === 1 ? 'claim' : 'claims'}
-          {#if retiredClaimsCount > 0}
-            · {retiredClaimsCount} updated
-          {/if}
-        </span>
-        <span class="xs mut2">Select a claim to correct or prove</span>
-      </div>
+      {#if !singleCleanClaim}
+        <div class="claims-meta">
+          <span class="sm mut">
+            {activeClaimsCount} active {activeClaimsCount === 1 ? 'claim' : 'claims'}
+            {#if retiredClaimsCount > 0}
+              · {retiredClaimsCount} updated
+            {/if}
+          </span>
+          <span class="xs mut2">Select a claim to correct or prove</span>
+        </div>
+      {/if}
 
-      <div class="claims-list">
+      <div class="claims-list" class:single-claim={singleCleanClaim}>
         {#each claimsList as claim (claim.index)}
           {@const isSelectedClaim = selectedClaimIdx === claim.index}
           {@const isSuperseding = claimSupersedeIdx === claim.index}
@@ -1421,14 +1350,11 @@
         <button type="button" class="btn-ghost" disabled={copyBusy} onclick={() => void copyProofCode()}>
           Copy proof code
         </button>
-        <button
-          type="button"
-          class="text-act"
-          aria-expanded={askOpen}
-          onclick={() => (askOpen = !askOpen)}
-        >
-          Ask &amp; cite
-        </button>
+        {#if onTestInPlayground}
+          <button type="button" class="text-act accent" onclick={() => onTestInPlayground?.(fact.shard)}>
+            Test in Playground →
+          </button>
+        {/if}
       </div>
     {:else}
       <div class="pb-draft">
@@ -1436,26 +1362,9 @@
           {anchoring ? 'Sealing…' : 'Seal now'}
         </button>
         <span class="mut sm">
-          Local only · blocked from AI proxies until sealed.
+          Saved locally · ready for MCP recall now. Seal on-chain to export verifiable receipts.
         </span>
       </div>
-    {/if}
-
-    {#if askOpen}
-      <form class="ask-inline" onsubmit={createCitedAnswer}>
-        <label class="sr-only" for="inline-ask">Question to answer and cite</label>
-        <input
-          id="inline-ask"
-          type="text"
-          class="msg-in"
-          bind:value={askQuestion}
-          placeholder="Ask a question grounded in this memory…"
-          disabled={askBusy}
-        />
-        <button type="submit" class="btn-pri" disabled={askBusy || !askQuestion.trim()}>
-          {askBusy ? '…' : 'Create proof'}
-        </button>
-      </form>
     {/if}
 
     {#if links.proofs.length > 0}
@@ -1488,6 +1397,79 @@
       </div>
     {/if}
   </section>
+
+  <!-- Compact Market Publishing Footer (secondary to prose & proofs) -->
+  {#if marketEnabled}
+    <section class="mkt-strip" aria-label="Market publishing status" data-testid="memory-market-footer">
+      <div class="ms-row">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={isListedLive}
+          class="switch-btn"
+          class:on={isListedLive}
+          disabled={publishBusy}
+          onclick={() => void toggleMarketPublish()}
+        >
+          <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+          <span class="sw-label">{isListedLive ? 'On Market' : 'Local only'}</span>
+        </button>
+
+        <div class="ms-meta">
+          {#if isListedLive && links.listing}
+            <span class="mono num ok">{fmtSats(links.listing.priceSats ?? 0)} sats</span>
+            <span class="mut">· {formatRightsLabel(links.listing.usageRights)}</span>
+            <span class="mut">· {formatFreshnessLabel(links.listing.freshnessClass)}</span>
+          {:else if links.listing}
+            <span class="amber sm">Paused · {fmtSats(links.listing.priceSats ?? 0)} sats</span>
+          {:else}
+            <span class="mut sm">Share on Market</span>
+          {/if}
+        </div>
+
+        <div class="ms-acts">
+          <button
+            type="button"
+            class="text-act"
+            aria-expanded={marketEditOpen}
+            onclick={() => (marketEditOpen = !marketEditOpen)}
+          >
+            {marketEditOpen ? 'Close' : 'Conditions'}
+          </button>
+          <button type="button" class="text-act accent" onclick={() => onOpenShelf(fact.shard)}>
+            Market →
+          </button>
+        </div>
+      </div>
+
+      {#if marketEditOpen}
+        <form class="cond-form" onsubmit={saveMarketConditions}>
+          <label class="cf-fld narrow">
+            <span class="mut xs">Price (sats)</span>
+            <input type="number" min="1" class="msg-in mono num" bind:value={priceDraft} />
+          </label>
+          <label class="cf-fld">
+            <span class="mut xs">Usage rights</span>
+            <select class="msg-in" bind:value={rightsDraft}>
+              <option value="inference_only">Inference only</option>
+              <option value="distill_resellable">Distill &amp; resell</option>
+            </select>
+          </label>
+          <label class="cf-fld">
+            <span class="mut xs">Freshness</span>
+            <select class="msg-in" bind:value={freshnessDraft}>
+              <option value="ephemeral">Ephemeral (live)</option>
+              <option value="versioned">Versioned</option>
+              <option value="evergreen">Evergreen (static)</option>
+            </select>
+          </label>
+          <button type="submit" class="btn-pri" disabled={publishBusy}>
+            {publishBusy ? 'Saving…' : isListedLive ? 'Save terms' : 'Seal & publish'}
+          </button>
+        </form>
+      {/if}
+    </section>
+  {/if}
 
   <!-- Quiet Disclosure Footer -->
   <footer class="tp-foot">
@@ -1668,6 +1650,21 @@
     gap: 0.35rem;
     font-size: var(--text-sm);
     flex-wrap: wrap;
+  }
+  .tp-handoff {
+    display: flex;
+    align-items: center;
+    gap: 0.32rem;
+    flex-wrap: wrap;
+    margin-top: 0.08rem;
+  }
+  .handoff-agent {
+    color: var(--ink2);
+    font-weight: 600;
+  }
+  .handoff-arrow {
+    color: var(--amber);
+    font-weight: 600;
   }
 
   /* Git Toolbar */
@@ -1916,6 +1913,15 @@
     display: flex;
     flex-direction: column;
     border-top: 1px solid var(--line);
+  }
+  .claims-list.single-claim {
+    border-top: 0;
+  }
+  .claims-list.single-claim .claim-item {
+    border-bottom: 0;
+    border-radius: 8px;
+    padding: 0.45rem 0.55rem;
+    margin: 0 -0.55rem;
   }
   .claim-item {
     border-bottom: 1px solid var(--line);
@@ -2345,11 +2351,6 @@
     flex-direction: column;
     align-items: flex-start;
     gap: 0.4rem;
-  }
-  .ask-inline {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
   }
   .linked-proofs {
     display: flex;

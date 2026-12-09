@@ -961,7 +961,7 @@ type WithholdingWarning = {
   missingPub: string
 }
 
-type XRayEvent = {
+export type XRayEvent = {
   id: string
   at: number
   agent: string

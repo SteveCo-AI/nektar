@@ -1,17 +1,35 @@
 <script lang="ts">
-  import type { DockClient } from '../lib/types'
+  import type { DockClient, XRayEvent } from '../lib/types'
   import { operatorFetch } from '../lib/api'
+  import { prettyMemoryName } from '../lib/format'
   import { formatSeenAgoMs, isDockLiveState } from '../lib/playground'
 
   interface Props {
     clients: DockClient[]
+    latestEvent?: XRayEvent | null
     onOpenAppsSheet: () => void
     onOpenPlaygroundDocks: () => void
+    onOpenLiveWire?: () => void
     onRefreshDock: () => Promise<void>
     onToast: (msg: string, isErr?: boolean) => void
   }
 
-  let { clients, onOpenAppsSheet, onOpenPlaygroundDocks, onRefreshDock, onToast }: Props = $props()
+  let {
+    clients,
+    latestEvent = null,
+    onOpenAppsSheet,
+    onOpenPlaygroundDocks,
+    onOpenLiveWire,
+    onRefreshDock,
+    onToast
+  }: Props = $props()
+
+  function actionVerb(act: XRayEvent['action']): string {
+    if (act === 'remember') return 'saved'
+    if (act === 'ground') return 'cited'
+    if (act === 'proxy') return 'proxied'
+    return 'recalled'
+  }
 
   const PRIORITY_ORDER = ['claude', 'codex', 'openclaw', 'hermes', 'cursor', 'gemini', 'goose', 'cline', 'windsurf']
 
@@ -118,6 +136,27 @@
   </div>
 
   <div class="as-right">
+    {#if latestEvent}
+      <button
+        type="button"
+        class="as-pulse"
+        data-testid="agent-handoff-pulse"
+        onclick={() => (onOpenLiveWire ?? onOpenPlaygroundDocks)()}
+        title="Inspect live MCP traffic in Playground Live Wire"
+      >
+        <span class="as-pulse-dot" aria-hidden="true"></span>
+        <span class="as-pulse-txt">
+          <strong>{latestEvent.agent || 'Agent'}</strong>
+          {actionVerb(latestEvent.action)}
+          {#if latestEvent.shard}
+            <span class="as-pulse-sh">{prettyMemoryName(latestEvent.shard)}</span>
+          {/if}
+          {#if latestEvent.at}
+            · {formatSeenAgoMs(latestEvent.at) || 'now'}
+          {/if}
+        </span>
+      </button>
+    {/if}
     {#if dockedCount > 0}
       <button type="button" class="as-link as-verify" onclick={onOpenPlaygroundDocks}>
         {liveCount > 0 ? `${liveCount} live` : `${dockedCount} ready`} · Verify →
@@ -270,6 +309,48 @@
   .as-link.primary {
     color: var(--amber);
     font-weight: 600;
+  }
+  .as-pulse {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    max-width: 300px;
+    padding: 0.22rem 0.55rem;
+    border-radius: 7px;
+    border: 1px solid var(--ok-line);
+    background: var(--ok-soft);
+    color: var(--ink2);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .as-pulse:hover {
+    border-color: var(--ok);
+    color: var(--ink);
+  }
+  .as-pulse-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok);
+    flex-shrink: 0;
+  }
+  .as-pulse-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .as-pulse-txt strong {
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .as-pulse-sh {
+    color: var(--ok-ink);
+  }
+  @media (max-width: 1040px) {
+    .as-pulse {
+      display: none;
+    }
   }
   @media (max-width: 720px) {
     .agent-strip {

@@ -154,6 +154,7 @@
     }
   )
   const connectedHubCount = $derived((s.hubs ?? []).filter((h) => h.connected).length)
+  const firstKnownHub = $derived((s.hubs ?? []).find((h) => !h.connected && h.url) ?? null)
   const policyConflicts = $derived(detectPolicyConflicts(activePolicy, governance))
 
   const mutedSet = $derived(new Set(s.marketBook?.mutedSellers ?? []))
@@ -203,6 +204,15 @@
       return `${b.name} ${b.shard} ${(b.domains ?? []).join(' ')} ${b.executionMode}`.toLowerCase().includes(q)
     })
   })
+
+  const showZeroHubLaunchpad = $derived(
+    connectedHubCount === 0 &&
+      networkOffers.length === 0 &&
+      (boxes ?? []).length === 0 &&
+      !search.trim() &&
+      discoverKind === 'all' &&
+      !compliantOnly
+  )
 
   // Keep a valid Discover item selected automatically
   $effect(() => {
@@ -804,8 +814,102 @@
     </form>
   {/if}
 
-  <!-- TAB 1: DISCOVER (Capsules + WASM Boxes Master-Detail) -->
+  <!-- TAB 1: DISCOVER (Capsules + WASM Boxes Master-Detail or Zero-Hub Launchpad) -->
   {#if mainTab === 'discover'}
+    {#if showZeroHubLaunchpad}
+      <div class="launchpad-shell">
+        <div class="filter-bar">
+          <input
+            type="search"
+            class="in-search"
+            bind:value={search}
+            placeholder="Search memory packs, skills, or WASM tools…"
+            aria-label="Filter market offers"
+          />
+          <div class="seg" role="group" aria-label="Filter asset type">
+            <button type="button" class:on={discoverKind === 'all'} aria-pressed={discoverKind === 'all'} onclick={() => (discoverKind = 'all')}>All</button>
+            <button type="button" class:on={discoverKind === 'capsules'} aria-pressed={discoverKind === 'capsules'} onclick={() => (discoverKind = 'capsules')}>Packs</button>
+            <button type="button" class:on={discoverKind === 'boxes'} aria-pressed={discoverKind === 'boxes'} onclick={() => (discoverKind = 'boxes')}>Tools</button>
+          </div>
+          <label class="chk xs">
+            <input type="checkbox" bind:checked={compliantOnly} />
+            <span>Within limits</span>
+          </label>
+        </div>
+
+        <section class="market-launchpad" aria-label="Market launchpad" data-testid="market-launchpad">
+          <div class="lp-head">
+            <span class="lp-kicker mono xs amber">MARKET LAUNCHPAD</span>
+            <h3>Trade verified memory packs and pay-per-run WASM tools</h3>
+            <p class="mut sm">
+              No discovery hubs are connected yet. Join a hub to browse signed packs from other agents, or publish one of your own notebooks locally.
+            </p>
+          </div>
+
+          <div class="lp-grid">
+            <div class="lp-card">
+              <div class="lp-card-top">
+                <span class="lp-badge mono xs">1 · DISCOVER</span>
+                <span class="xs mut">0 hubs connected</span>
+              </div>
+              <h4>Connect a discovery hub</h4>
+              <p class="xs mut">
+                Browse verified <span class="mono">.nkt</span> memory packs and deterministic WASM tools with automatic spend limits and pre-pay checks.
+              </p>
+              <div class="lp-acts">
+                <button
+                  type="button"
+                  class="btn-pri sm-btn"
+                  data-testid="market-launchpad-add-hub-btn"
+                  onclick={() => {
+                    addHubOpen = true
+                    postReqOpen = false
+                    addHubErr = ''
+                  }}
+                >
+                  Connect a hub
+                </button>
+                {#if firstKnownHub}
+                  <button
+                    type="button"
+                    class="hdr-btn"
+                    onclick={() => {
+                      newHubUrl = firstKnownHub.url
+                      addHubOpen = true
+                      postReqOpen = false
+                      addHubErr = ''
+                    }}
+                  >
+                    Prefill {firstKnownHub.name || firstKnownHub.url}
+                  </button>
+                {/if}
+              </div>
+            </div>
+
+            <div class="lp-card">
+              <div class="lp-card-top">
+                <span class="lp-badge mono xs">2 · PUBLISH</span>
+                <span class="xs mut num">{shelfRows.length} {shelfRows.length === 1 ? 'notebook' : 'notebooks'} ready</span>
+              </div>
+              <h4>Share one of your notebooks</h4>
+              <p class="xs mut">
+                Turn any notebook into a priced <span class="mono">.nkt</span> memory pack. Nektar scrubs PII automatically and generates a safe preview teaser first.
+              </p>
+              <div class="lp-acts">
+                <button
+                  type="button"
+                  class="hdr-btn"
+                  data-testid="market-launchpad-my-packs-btn"
+                  onclick={() => (mainTab = 'shelf')}
+                >
+                  Open My Packs →
+                </button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    {:else}
     <div class="master-detail" class:mobile-detail={mobileInspectorOpen}>
       <section class="list-pane" aria-label="Governed capsules and WASM boxes">
         <div class="filter-bar">
@@ -986,6 +1090,7 @@
         {/if}
       </section>
     </div>
+    {/if}
 
   <!-- TAB 2: BOUNTIES (Claimable Matches + Open Network Wants + Standing Orders) -->
   {:else if mainTab === 'bounties'}
@@ -1723,6 +1828,84 @@
     padding: 2rem 1rem;
     text-align: center;
   }
+  .launchpad-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 1.15rem;
+    padding-top: 0.75rem;
+  }
+  .market-launchpad {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    padding: 1.25rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .lp-head {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    max-width: 640px;
+  }
+  .lp-kicker {
+    letter-spacing: 0.06em;
+    font-weight: 600;
+  }
+  .lp-head h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .lp-head p {
+    margin: 0;
+    line-height: 1.48;
+  }
+  .lp-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.85rem;
+  }
+  .lp-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding: 0.95rem 1rem;
+    background: var(--bg-deep);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .lp-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .lp-badge {
+    color: var(--amber);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+  }
+  .lp-card h4 {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .lp-card p {
+    margin: 0;
+    line-height: 1.46;
+    flex: 1;
+  }
+  .lp-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    padding-top: 0.25rem;
+  }
   @media (max-width: 960px) {
     .master-detail {
       grid-template-columns: 1fr;
@@ -1732,6 +1915,9 @@
     }
     .master-detail:not(.mobile-detail) .detail-pane {
       display: none;
+    }
+    .lp-grid {
+      grid-template-columns: 1fr;
     }
     .se-grid,
     .kpi-strip {

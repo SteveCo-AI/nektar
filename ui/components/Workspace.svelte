@@ -26,7 +26,8 @@
   import { agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
   import { buildLensHref, buildMemoryHref } from '../lib/router'
   import { CLEARANCE_TIERS, clearanceTierForLevel, type ClearanceTierId } from '../lib/trust'
-  import { detectOntologyConflict, modalityLabel, projectFragmentsAtBlock } from '../lib/governance'
+  import { detectOntologyConflict, projectFragmentsAtBlock } from '../lib/governance'
+  import { isDockLiveState } from '../lib/playground'
   import type { ResolvedTheme } from '../lib/theme'
   import ThreadPanel from './ThreadPanel.svelte'
   import ReceiptXRay from './ReceiptXRay.svelte'
@@ -34,6 +35,7 @@
   import PlaygroundView from './PlaygroundView.svelte'
   import TelemetryDashboard from './TelemetryDashboard.svelte'
   import AgentStatusStrip from './AgentStatusStrip.svelte'
+  import QuickstartStoryCard from './QuickstartStoryCard.svelte'
 
   interface Props {
     s: State
@@ -165,6 +167,10 @@
 
   // Memories state
   let rememberText = $state('')
+  let rememberShard = $state('default')
+  let newNotebookMode = $state(false)
+  let newNotebookName = $state('')
+  let rememberInputEl = $state<HTMLInputElement | null>(null)
   let rememberLevel = $state<number>(0)
   let rememberModality = $state<MemoryModality>('fact')
   let rememberSla = $state('')
@@ -183,11 +189,25 @@
   let importBusy = $state(false)
   let fileInputEl = $state<HTMLInputElement | null>(null)
 
-  // Inline Ask & Cite drawer inside Memories (replaces separate Prove tab)
-  let askOpen = $state(false)
-  let askQuery = $state('')
-  let askBusy = $state(false)
-  let askNoMatch = $state('')
+  // First-60-seconds interactive storyline card (auto-hides once complete or dismissed)
+  const QS_DISMISS_KEY = 'nektar.quickstart.dismissed'
+  let qsDismissed = $state<boolean>(
+    typeof window !== 'undefined' && window.localStorage?.getItem(QS_DISMISS_KEY) === '1'
+  )
+  let qsProving = $state(false)
+  function dismissQuickstart() {
+    qsDismissed = true
+    try {
+      window.localStorage.setItem(QS_DISMISS_KEY, '1')
+    } catch {}
+  }
+
+  $effect(() => {
+    if (notebookFilter) {
+      rememberShard = notebookFilter
+      newNotebookMode = false
+    }
+  })
 
   // Anchor timing controls & BRC-100 signing gate
   let anchoring = $state(false)
@@ -236,10 +256,6 @@
 
   onMount(() => {
     void loadBoxes()
-  })
-
-  $effect(() => {
-    if (notebookFilter) filterOpen = true
   })
 
   const isFiltered = $derived(Boolean(notebookFilter || searchQuery.trim()))
@@ -411,13 +427,30 @@
     }
   }
 
+  const qsLiveAgents = $derived(dockedApps.filter((c) => isDockLiveState(c)).length)
+  const qsDockedCount = $derived(dockedApps.filter((c) => c.docked || c.health === 'verified').length)
+  const qsAgentDone = $derived(qsLiveAgents > 0 || qsDockedCount > 0)
+  const qsMemoryDone = $derived((s.feed ?? []).some((f) => !isInternalToolRecord(f) && f.shard !== 'welcome'))
+  const qsProofDone = $derived((s.receipts?.list ?? []).length > 0)
+  const showQuickstart = $derived(!qsDismissed && !(qsAgentDone && qsMemoryDone && qsProofDone))
+
+  function sanitizeNotebookSlug(raw: string): string {
+    return (
+      raw
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._/-]+/g, '-')
+        .replace(/^-+|-+$/g, '') || 'default'
+    )
+  }
+
   async function saveFact(e?: Event) {
     e?.preventDefault()
     const text = rememberText.trim()
     if (!text || rememberBusy) return
     rememberBusy = true
     try {
-      const shard = notebookFilter || 'default'
+      const shard = newNotebookMode ? sanitizeNotebookSlug(newNotebookName) : rememberShard || notebookFilter || 'default'
       const r = await postJSON<{ seq?: number; shard?: string; error?: string }>('/v1/remember', {
         shard,
         text,
@@ -432,16 +465,66 @@
       }
       rememberText = ''
       rememberSla = ''
+      if (newNotebookMode) {
+        rememberShard = r.data.shard || shard
+        newNotebookName = ''
+        newNotebookMode = false
+      }
       await onRefresh()
       if (r.data.seq) selectNode({ kind: 'fact', shard: r.data.shard || shard, seq: r.data.seq })
       const tierLbl = clearanceTierForLevel(rememberLevel).label
       onToast(
         anchorMode === 'auto'
-          ? `Saved ${modalityLabel(rememberModality)} (${tierLbl}) · local until next batch seal`
-          : `Saved ${modalityLabel(rememberModality)} (${tierLbl}) · local draft`
+          ? `Saved in ${prettyMemoryName(r.data.shard || shard)} (${tierLbl}) · ready for agents`
+          : `Saved in ${prettyMemoryName(r.data.shard || shard)} (${tierLbl}) · saved locally`
       )
     } finally {
       rememberBusy = false
+    }
+  }
+
+  function prefillQuickstartMemory(sample: string) {
+    rememberText = sample
+    rememberInputEl?.focus()
+  }
+
+  async function runQuickstartProof() {
+    if (qsProving) return
+    const existingTok = (s.receipts?.list ?? []).find((r) => r.token)?.token
+    if (existingTok) {
+      verifyInput = existingTok
+      onSelectLens('verify')
+      await verifyTokenOrJson(existingTok)
+      return
+    }
+    const cleanFeed = (s.feed ?? []).filter((f) => !isInternalToolRecord(f))
+    const targetFact = cleanFeed.find((f) => f.shard !== 'welcome') ?? cleanFeed[0]
+    if (!targetFact) {
+      prefillQuickstartMemory('Production Postgres migrations must run with lock_timeout=30s and a rollback script.')
+      onToast('Save a rule first, then generate your proof')
+      return
+    }
+    qsProving = true
+    try {
+      const askRes = await postJSON<{ grounded?: boolean; receiptToken?: string; error?: string }>('/v1/playground/ask', {
+        question: firstLine(targetFact.text, 120),
+        mode: 'local',
+        scope: 'all',
+        notebook: targetFact.shard
+      })
+      const tok = askRes.data.receiptToken
+      if (!askRes.ok || !tok) {
+        onToast(askRes.data.error ?? 'Open Playground to test your memory first', true)
+        onSelectLens('playground')
+        return
+      }
+      await onRefresh()
+      verifyInput = tok
+      onSelectLens('verify')
+      await verifyTokenOrJson(tok)
+      onToast('Proof ready · try clicking "Tamper 1 byte & re-verify"')
+    } finally {
+      qsProving = false
     }
   }
 
@@ -578,49 +661,6 @@
       await onRefresh()
     } finally {
       proving = false
-    }
-  }
-
-  async function askWithProof(e?: Event) {
-    e?.preventDefault()
-    const q = askQuery.trim()
-    if (!q || askBusy) return
-    askBusy = true
-    askNoMatch = ''
-    try {
-      const rec = await postJSON<{
-        results?: Array<{ shard?: string; seq?: number; text?: string }>
-        items?: Array<{ shard?: string; seq?: number; text?: string }>
-        error?: string
-      }>('/v1/tools/recall', { query: q, limit: 6 })
-      if (!rec.ok) {
-        onToast(rec.data.error ?? 'Recall failed', true)
-        return
-      }
-      const hits = rec.data.results ?? rec.data.items ?? []
-      if (hits.length === 0) {
-        askNoMatch = q
-        return
-      }
-      const draft = hits.slice(0, 3).map((h) => (h.text ?? '').trim()).filter(Boolean).join(' ')
-      const cites = hits.slice(0, 3).filter((h) => h.shard && h.seq).map((h) => ({ shard: h.shard, seq: h.seq }))
-      const ga = await postJSON<{ receiptToken?: string; error?: string }>('/v1/tools/groundedAnswer', {
-        question: q,
-        draftAnswer: draft,
-        citations: cites
-      })
-      if (!ga.ok || !ga.data.receiptToken) {
-        onToast(ga.data.error ?? 'Could not create proof', true)
-        return
-      }
-      const tok = ga.data.receiptToken
-      askQuery = ''
-      askOpen = false
-      await onRefresh()
-      selectNode({ kind: 'proof', key: tok, token: tok }, true)
-      onToast('Grounded proof created')
-    } finally {
-      askBusy = false
     }
   }
 
@@ -817,7 +857,6 @@
         onToast(r.data.error ?? 'Market request failed', true)
         return
       }
-      askNoMatch = ''
       onToast('Buyer request posted to connected hubs')
       await onRefresh()
     } finally {
@@ -1077,6 +1116,12 @@
       </div>
     {/if}
 
+    {#if tamperActive && externalVerify}
+      <div class="tamper-banner" role="status" data-testid="tamper-demo-banner">
+        <strong>Tamper demo active:</strong> 1 byte of the saved answer was altered, so the cryptographic proof rejected it.
+      </div>
+    {/if}
+
     {#if externalVerify}
       <ReceiptXRay
         data={externalVerify.data}
@@ -1125,23 +1170,91 @@
   {#if lens === 'memories'}
     <AgentStatusStrip
       clients={dockedApps}
+      latestEvent={s.xray?.[0] ?? null}
       {onOpenAppsSheet}
       onOpenPlaygroundDocks={() => {
         onPlaygroundTabChange?.('docks')
         onSelectLens('playground')
       }}
+      onOpenLiveWire={() => {
+        onPlaygroundTabChange?.('wire')
+        onSelectLens('playground')
+      }}
       {onRefreshDock}
       {onToast}
     />
+    {#if showQuickstart}
+      <QuickstartStoryCard
+        agentDone={qsAgentDone}
+        memoryDone={qsMemoryDone}
+        proofDone={qsProofDone}
+        liveAgentCount={qsLiveAgents}
+        dockedCount={qsDockedCount}
+        provingBusy={qsProving}
+        onConnectAgent={onOpenAppsSheet}
+        onTrySampleMemory={prefillQuickstartMemory}
+        onProveDemo={() => void runQuickstartProof()}
+        onDismiss={dismissQuickstart}
+      />
+    {/if}
   {/if}
   <div class="split">
     <section class="list-col" aria-label="Memories list">
       {#if lens === 'memories'}
         <!-- Capture Omnibar -->
         <form class="omnibar" onsubmit={saveFact}>
+          {#if newNotebookMode}
+            <input
+              type="text"
+              class="nb-new-in mono"
+              bind:value={newNotebookName}
+              placeholder="new-notebook"
+              aria-label="New notebook name"
+              data-testid="capture-new-notebook-input"
+              disabled={rememberBusy}
+            />
+            <button
+              type="button"
+              class="omni-ico nb-cancel"
+              title="Use existing notebook"
+              aria-label="Cancel new notebook"
+              onclick={() => {
+                newNotebookMode = false
+                newNotebookName = ''
+              }}
+            >
+              ×
+            </button>
+          {:else}
+            <select
+              class="nb-target-sel mono"
+              value={rememberShard}
+              aria-label="Target notebook"
+              data-testid="capture-notebook-select"
+              disabled={rememberBusy}
+              onchange={(e) => {
+                const v = e.currentTarget.value
+                if (v === '__new__') {
+                  newNotebookMode = true
+                  newNotebookName = ''
+                } else {
+                  rememberShard = v
+                }
+              }}
+            >
+              {#if !notebooks.some((n) => n.id === 'default')}
+                <option value="default">in default</option>
+              {/if}
+              {#each notebooks as nb (nb.id)}
+                <option value={nb.id}>in {nb.name}</option>
+              {/each}
+              <option value="__new__">+ New notebook…</option>
+            </select>
+          {/if}
           <label class="sr-only" for="remember-input">Remember a fact</label>
           <input
             id="remember-input"
+            bind:this={rememberInputEl}
             type="text"
             class="omni-in"
             bind:value={rememberText}
@@ -1153,7 +1266,7 @@
             class="omni-ico"
             class:on={rememberOptsOpen || rememberModality !== 'fact' || rememberLevel !== 0}
             onclick={() => (rememberOptsOpen = !rememberOptsOpen)}
-            title="Capture options (type, visibility, deadline)"
+            title="Capture options (kind, visibility, deadline)"
             aria-label="Capture options"
             aria-expanded={rememberOptsOpen}
             data-testid="remember-options-toggle"
@@ -1168,23 +1281,24 @@
           <button
             type="button"
             class="omni-ico"
-            class:on={askOpen}
-            onclick={() => { askOpen = !askOpen; if (askOpen) { filterOpen = false; importOpen = false } }}
-            title="Ask & cite across memories"
-            aria-label="Ask and cite"
+            onclick={() => {
+              onPlaygroundMemoryChange?.(notebookFilter || '')
+              onPlaygroundTabChange?.('chat')
+              onSelectLens('playground')
+            }}
+            title="Test memories in Playground"
+            aria-label="Test in Playground"
           >
             <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
-              <path d="M9.5 9a2.5 2.5 0 1 1 3.8 2.1c-.8.5-1.3 1.1-1.3 2.1v.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-              <circle cx="12" cy="17.2" r="1" fill="currentColor" />
-              <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.7" />
+              <path d="M8 6l10 6-10 6V6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" />
             </svg>
           </button>
           <button
             type="button"
             class="omni-ico"
-            class:on={filterOpen || Boolean(notebookFilter)}
-            onclick={() => { filterOpen = !filterOpen; if (filterOpen) { askOpen = false; importOpen = false } }}
-            title="Search & filter memories"
+            class:on={filterOpen || Boolean(searchQuery.trim())}
+            onclick={() => { filterOpen = !filterOpen; if (filterOpen) importOpen = false }}
+            title="Search memories"
             aria-label="Filter memories"
           >
             <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
@@ -1196,7 +1310,7 @@
             type="button"
             class="omni-ico"
             class:on={importOpen}
-            onclick={() => { importOpen = !importOpen; if (importOpen) { askOpen = false; filterOpen = false } }}
+            onclick={() => { importOpen = !importOpen; if (importOpen) filterOpen = false }}
             title="Import files, URL, or .nkt capsule"
             aria-label="Import"
           >
@@ -1288,18 +1402,22 @@
                 {/if}
               </svg>
               <span class="sb-status">
-                <strong class="amber num">{queuedCount} {queuedCount === 1 ? 'local draft' : 'local drafts'}</strong>
+                <strong class="amber num">{queuedCount} {queuedCount === 1 ? 'note' : 'notes'} ready locally</strong>
                 <span class="mut">
                   {#if anchorMode === 'auto' && brc100Gate.allowed}
-                    · blocked from AI proxies · sealing in <span class="mono">{countdownSec}s</span>
+                    {#if s.governance?.strictGroundedProxy}
+                      · strict proxy waits for seal ({countdownSec}s)
+                    {:else}
+                      · sealing on-chain in <span class="mono">{countdownSec}s</span>
+                    {/if}
                   {:else}
-                    · blocked from AI proxies until sealed
+                    · seal on-chain to export proofs
                   {/if}
                 </span>
               </span>
             {:else}
               <span class="sealed-dot" aria-hidden="true"></span>
-              <span class="sb-status mut">All memories sealed</span>
+              <span class="sb-status mut">All memories verified on-chain</span>
             {/if}
           </div>
 
@@ -1343,58 +1461,9 @@
           </div>
         {/if}
 
-        {#if askOpen}
-          <form class="sub-bar" onsubmit={askWithProof}>
-            <label class="sr-only" for="cross-ask">Ask across all memories</label>
-            <input
-              id="cross-ask"
-              type="text"
-              class="sub-in"
-              bind:value={askQuery}
-              placeholder="Ask a question across your memories to generate a grounded proof…"
-              disabled={askBusy}
-            />
-            <button type="submit" class="omni-go" disabled={askBusy || !askQuery.trim()}>
-              {askBusy ? '…' : 'Cite'}
-            </button>
-          </form>
-          {#if askNoMatch}
-            <div class="sub-bar">
-              <span class="mut sm">No local memory matched "{firstLine(askNoMatch, 44)}".</span>
-              {#if marketEnabled}
-                <button
-                  type="button"
-                  class="sub-btn accent"
-                  disabled={marketBusy}
-                  onclick={() => {
-                    const q = askNoMatch
-                    onSelectLens('market')
-                    void askMarket(undefined, q)
-                  }}
-                >
-                  Ask Market →
-                </button>
-              {/if}
-            </div>
-          {/if}
-        {/if}
-
         {#if filterOpen}
           <div class="sub-bar">
             <input type="search" class="sub-in" bind:value={searchQuery} placeholder="Search memories…" aria-label="Search memories" />
-            {#if notebooks.length > 1}
-              <select
-                class="sub-sel"
-                value={notebookFilter}
-                onchange={(e) => onNotebookFilterChange(e.currentTarget.value)}
-                aria-label="Filter notebook"
-              >
-                <option value="">All notebooks</option>
-                {#each notebooks as nb (nb.id)}
-                  <option value={nb.id}>{nb.name}</option>
-                {/each}
-              </select>
-            {/if}
           </div>
         {/if}
 
@@ -1422,36 +1491,67 @@
           </div>
         {/if}
 
+        <!-- Always-Visible Notebook Pill Bar -->
+        {#if notebooks.length > 1}
+          <div class="nb-bar" role="group" aria-label="Filter by notebook" data-testid="notebook-pill-bar">
+            <button
+              type="button"
+              class="nb-pill"
+              class:on={!notebookFilter}
+              aria-pressed={!notebookFilter}
+              onclick={() => onNotebookFilterChange('')}
+            >
+              All <span class="mono num">{originCounts.all}</span>
+            </button>
+            {#each notebooks.slice(0, 10) as nb (nb.id)}
+              <button
+                type="button"
+                class="nb-pill"
+                class:on={notebookFilter === nb.id}
+                aria-pressed={notebookFilter === nb.id}
+                onclick={() => onNotebookFilterChange(notebookFilter === nb.id ? '' : nb.id)}
+              >
+                {nb.name} <span class="mono num">{nb.count}</span>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
         <!-- Origin Scope & Visibility Filter -->
         <div class="origin-bar" role="group" aria-label="Filter memories by origin and visibility">
-          <button
-            type="button"
-            class="ob-btn"
-            class:on={originFilter === 'all'}
-            aria-pressed={originFilter === 'all'}
-            onclick={() => (originFilter = 'all')}
-          >
-            All <span class="mono num">{originCounts.all}</span>
-          </button>
-          <button
-            type="button"
-            class="ob-btn"
-            class:on={originFilter === 'mine'}
-            aria-pressed={originFilter === 'mine'}
-            onclick={() => (originFilter = 'mine')}
-          >
-            Mine <span class="mono num">{originCounts.mine}</span>
-          </button>
-          <button
-            type="button"
-            class="ob-btn"
-            class:on={originFilter === 'bought'}
-            class:has-bought={originCounts.bought > 0}
-            aria-pressed={originFilter === 'bought'}
-            onclick={() => (originFilter = 'bought')}
-          >
-            Bought <span class="mono num">{originCounts.bought}</span>
-          </button>
+          {#if originCounts.bought > 0}
+            <button
+              type="button"
+              class="ob-btn"
+              class:on={originFilter === 'all'}
+              aria-pressed={originFilter === 'all'}
+              onclick={() => (originFilter = 'all')}
+            >
+              All <span class="mono num">{originCounts.all}</span>
+            </button>
+            <button
+              type="button"
+              class="ob-btn"
+              class:on={originFilter === 'mine'}
+              aria-pressed={originFilter === 'mine'}
+              onclick={() => (originFilter = 'mine')}
+            >
+              Mine <span class="mono num">{originCounts.mine}</span>
+            </button>
+            <button
+              type="button"
+              class="ob-btn has-bought"
+              class:on={originFilter === 'bought'}
+              aria-pressed={originFilter === 'bought'}
+              onclick={() => (originFilter = 'bought')}
+            >
+              Bought <span class="mono num">{originCounts.bought}</span>
+            </button>
+          {:else}
+            <span class="xs mut">
+              {visibleFacts.length} {visibleFacts.length === 1 ? 'note' : 'notes'}{#if notebookFilter} in <strong class="ink2">{prettyMemoryName(notebookFilter)}</strong>{/if}
+            </span>
+          {/if}
 
           <button
             type="button"
@@ -1966,21 +2066,15 @@
     gap: 0.45rem;
     flex-wrap: wrap;
   }
-  .sub-in,
-  .sub-sel {
+  .sub-in {
     background: var(--bg-deep);
     border: 1px solid var(--line);
     border-radius: 8px;
     color: var(--ink);
     padding: 0.4rem 0.68rem;
     font-size: var(--text-sm);
-  }
-  .sub-in {
     flex: 1;
     min-width: 160px;
-  }
-  .sub-sel {
-    max-width: 190px;
   }
   .sub-btn {
     background: transparent;
@@ -1995,10 +2089,6 @@
   .sub-btn:hover {
     border-color: var(--amber);
     color: var(--ink);
-  }
-  .sub-btn.accent {
-    border-color: var(--amber-line);
-    color: var(--amber);
   }
 
   /* Origin Filter Bar (All | Mine | Bought) */
@@ -2132,6 +2222,73 @@
   }
   .filters-btn {
     margin-left: auto;
+  }
+  .nb-target-sel {
+    max-width: 132px;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    color: var(--ink2);
+    font-size: 12px;
+    padding: 0.28rem 0.45rem;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .nb-new-in {
+    width: 118px;
+    background: var(--bg-deep);
+    border: 1px solid var(--amber);
+    border-radius: 7px;
+    color: var(--ink);
+    font-size: 12px;
+    padding: 0.28rem 0.48rem;
+    outline: none;
+    flex-shrink: 0;
+  }
+  .nb-cancel {
+    width: 24px;
+    height: 24px;
+    font-size: 14px;
+  }
+  .nb-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex-wrap: wrap;
+  }
+  .nb-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    padding: 0.22rem 0.56rem;
+    border-radius: 7px;
+    border: 1px solid var(--line);
+    background: var(--surf);
+    color: var(--mut);
+    font-size: 12px;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
+  }
+  .nb-pill:hover {
+    border-color: var(--line2);
+    color: var(--ink);
+  }
+  .nb-pill.on {
+    border-color: var(--amber-line);
+    background: var(--amber-soft);
+    color: var(--ink);
+    font-weight: 600;
+  }
+  .tamper-banner {
+    padding: 0.65rem 0.85rem;
+    border-radius: var(--radius);
+    border: 1px solid var(--bad-line);
+    background: var(--bad-soft);
+    color: var(--bad-ink);
+    font-size: var(--text-sm);
+  }
+  .ink2 {
+    color: var(--ink2);
   }
 
   .sm {

@@ -641,7 +641,7 @@
           <div class="ce-head">
             <h2>Ask your memories</h2>
             <p class="mut">
-              Every answer cites sealed memories and mints a verifiable proof. Open <strong class="ink">Options</strong> to test clearance tiers, local drafts, or Private ZK proofs.
+              Every answer cites sealed memories and mints a verifiable proof. Open <strong class="ink">Options</strong> to test visibility locks{s.zk?.enabled ? ', local drafts, or Private ZK proofs' : ' or local drafts'}.
             </p>
           </div>
           <div class="starter-grid">
@@ -736,62 +736,76 @@
                   </div>
                 {/if}
 
-                <div
-                  class="bubble-format-bar"
-                  class:inline-br={rView === 'app' && turn.grounded}
-                >
-                  {#if rView === 'cli'}
-                    <button
-                      type="button"
-                      class="bf-btn bf-copy"
-                      onclick={(e) => {
-                        e.stopPropagation()
-                        void copyText(buildCliMarkdownPreview(turn), 'CLI markdown')
-                      }}
-                    >
-                      Copy
-                    </button>
-                    <span class="bf-sep" aria-hidden="true">·</span>
-                  {/if}
-                  <div class="bf-group" role="group" aria-label="Answer preview format">
-                    <button
-                      type="button"
-                      class="bf-btn"
-                      class:on={rView === 'app'}
-                      aria-pressed={rView === 'app'}
-                      onclick={(e) => {
-                        e.stopPropagation()
-                        setRenderView(turn.id, 'app')
-                      }}
-                    >
-                      MCP App
-                    </button>
-                    <span class="bf-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="bf-btn"
-                      class:on={rView === 'cli'}
-                      aria-pressed={rView === 'cli'}
-                      onclick={(e) => {
-                        e.stopPropagation()
-                        setRenderView(turn.id, 'cli')
-                      }}
-                    >
-                      CLI Markdown
-                    </button>
-                    <span class="bf-sep" aria-hidden="true">·</span>
-                    <button
-                      type="button"
-                      class="bf-btn"
-                      class:on={rView === 'json'}
-                      aria-pressed={rView === 'json'}
-                      onclick={(e) => {
-                        e.stopPropagation()
-                        setRenderView(turn.id, 'json')
-                      }}
-                    >
-                      Raw JSON
-                    </button>
+                <div class="bubble-format-bar">
+                  <div class="bf-left">
+                    {#if turn.receiptToken}
+                      <button
+                        type="button"
+                        class="bf-btn bf-verify"
+                        data-testid="turn-inspect-tamper-btn"
+                        onclick={(e) => {
+                          e.stopPropagation()
+                          onInspectReceipt(turn.receiptToken!)
+                        }}
+                      >
+                        Inspect &amp; tamper-test →
+                      </button>
+                    {/if}
+                  </div>
+                  <div class="bf-right">
+                    {#if rView === 'cli'}
+                      <button
+                        type="button"
+                        class="bf-btn bf-copy"
+                        onclick={(e) => {
+                          e.stopPropagation()
+                          void copyText(buildCliMarkdownPreview(turn), 'CLI markdown')
+                        }}
+                      >
+                        Copy
+                      </button>
+                      <span class="bf-sep" aria-hidden="true">·</span>
+                    {/if}
+                    <div class="bf-group" role="group" aria-label="Answer preview format">
+                      <button
+                        type="button"
+                        class="bf-btn"
+                        class:on={rView === 'app'}
+                        aria-pressed={rView === 'app'}
+                        onclick={(e) => {
+                          e.stopPropagation()
+                          setRenderView(turn.id, 'app')
+                        }}
+                      >
+                        MCP App
+                      </button>
+                      <span class="bf-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="bf-btn"
+                        class:on={rView === 'cli'}
+                        aria-pressed={rView === 'cli'}
+                        onclick={(e) => {
+                          e.stopPropagation()
+                          setRenderView(turn.id, 'cli')
+                        }}
+                      >
+                        CLI Markdown
+                      </button>
+                      <span class="bf-sep" aria-hidden="true">·</span>
+                      <button
+                        type="button"
+                        class="bf-btn"
+                        class:on={rView === 'json'}
+                        aria-pressed={rView === 'json'}
+                        onclick={(e) => {
+                          e.stopPropagation()
+                          setRenderView(turn.id, 'json')
+                        }}
+                      >
+                        Raw JSON
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1461,22 +1475,24 @@
   .bubble-format-bar {
     display: flex;
     align-items: center;
-    justify-content: flex-end;
-    gap: 0.32rem;
-    padding: 0.1rem 0.8rem 0.42rem;
-    opacity: 0.56;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    padding: 0.34rem 0.85rem 0.45rem;
+    border-top: 1px solid var(--line);
+    background: var(--bg-deep);
+    opacity: 0.85;
     transition: opacity 150ms var(--ease);
   }
   .assistant-bubble:hover .bubble-format-bar,
   .assistant-bubble:focus-within .bubble-format-bar {
-    opacity: 0.92;
+    opacity: 1;
   }
-  .bubble-format-bar.inline-br {
-    position: absolute;
-    right: 12px;
-    bottom: 8px;
-    padding: 0;
-    z-index: 2;
+  .bf-left,
+  .bf-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
   }
   .bf-group {
     display: inline-flex;
@@ -1488,7 +1504,7 @@
     border: 0;
     padding: 1px 2px;
     font-family: var(--sans);
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 400;
     color: var(--mut);
     cursor: pointer;
@@ -1502,17 +1518,19 @@
     color: var(--ink2);
     font-weight: 600;
   }
+  .bf-btn.bf-verify {
+    color: var(--amber);
+    font-weight: 600;
+  }
+  .bf-btn.bf-verify:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
   .bf-sep {
     font-size: 10px;
     color: var(--mut);
     opacity: 0.45;
     user-select: none;
-  }
-  @media (max-width: 640px) {
-    .bubble-format-bar.inline-br {
-      position: static;
-      padding: 0 0.8rem 0.42rem;
-    }
   }
   .chat-composer {
     display: flex;

@@ -16,18 +16,21 @@ test.describe('05 · Market Browse, My Packs, Hub Validation & Requests', () => 
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/market')
 
-    // 1. Browse tab pills have aria-pressed and clean empty-state copy
+    // 1. Browse tab pills have aria-pressed, zero-hub Market Launchpad on All, and filtered empty-state on Packs/Tools
     const allPill = page.getByRole('button', { name: 'All', exact: true })
     const packsPill = page.getByRole('button', { name: 'Packs', exact: true })
     const toolsPill = page.getByRole('button', { name: 'Tools', exact: true })
     await expect(allPill).toHaveAttribute('aria-pressed', 'true')
     await expect(packsPill).toHaveAttribute('aria-pressed', 'false')
+    await expect(page.getByTestId('market-launchpad')).toBeVisible()
     await packsPill.click()
     await expect(packsPill).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('.empty-box').first()).toContainText('No memory packs or WASM tools match your current filter.')
     await toolsPill.click()
     await expect(toolsPill).toHaveAttribute('aria-pressed', 'true')
-    await allPill.click()
     await expect(page.locator('.empty-box').first()).toContainText('No memory packs or WASM tools match your current filter.')
+    await allPill.click()
+    await expect(page.getByTestId('market-launchpad')).toBeVisible()
 
     // 2. Regression P0-6: + Add hub rejects invalid URL with visible inline error (not a silent no-op)
     await page.getByRole('button', { name: /\+ Add hub/i }).click()

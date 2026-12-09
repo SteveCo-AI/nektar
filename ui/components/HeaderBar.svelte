@@ -50,11 +50,11 @@
 
   const tabs = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
     const base: Array<{ id: StageLens; label: string }> = [
+      { id: 'memories', label: 'Memories' },
       { id: 'playground', label: 'Playground' },
-      { id: 'memories', label: 'Memories' }
+      { id: 'verify', label: 'Verify' }
     ]
     if (marketEnabled) base.push({ id: 'market', label: 'Market' })
-    base.push({ id: 'verify', label: 'Verify' })
     return base
   })
 </script>

@@ -35,9 +35,10 @@ type UpdateSpendGuardInput struct {
 
 // FeedbackContradictsInput records a 1-click user contradiction edge (`RefinementContradicts`) via MCP `_app_contradict`.
 type FeedbackContradictsInput struct {
-	Shard  string `json:"shard"`
-	Seq    int64  `json:"seq"`
-	Reason string `json:"reason,omitempty"`
+	Shard       string `json:"shard"`
+	Seq         int64  `json:"seq"`
+	TargetClaim *int   `json:"targetClaim,omitempty"`
+	Reason      string `json:"reason,omitempty"`
 }
 
 func (a *App) registerNetworkRoutes(mux *http.ServeMux) {
@@ -338,6 +339,7 @@ func (tb *Toolbox) ExecFeedbackContradicts(ctx context.Context, in FeedbackContr
 		Refines: []core.RefinementEdge{{
 			TargetShard: shard,
 			TargetSeq:   in.Seq,
+			TargetClaim: in.TargetClaim,
 			Kind:        "contradicts",
 			Reason:      reason,
 		}},
@@ -369,7 +371,11 @@ func (a *App) handleNetworkSwitch(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := a.toolbox.ExecSwitchNetwork(r.Context(), in)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, errToolForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	a.BroadcastDashboardEvent("network_switched")
@@ -384,7 +390,11 @@ func (a *App) handleUpdateSpendGuard(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := a.toolbox.ExecUpdateSpendGuard(r.Context(), in)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		status := http.StatusBadRequest
+		if errors.Is(err, errToolForbidden) {
+			status = http.StatusForbidden
+		}
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	a.BroadcastDashboardEvent("wallet_updated")

@@ -5,18 +5,31 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	ec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 )
 
 func TestFragmentRoundtripAndMerkle(t *testing.T) {
-	p := Provenance{
-		Source:    "agent-1",
-		Time:      1730000000,
-		Signature: []byte{0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01},
-		ModelID:   "claude-sonnet",
-		Modality:  &Modality{Kind: "epistemic", Qualifier: "observed at block 900000"},
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("NewPrivateKey: %v", err)
 	}
+	data := []byte("BSV enables verifiable AI memory")
+	p := Provenance{
+		Source:      "agent-1",
+		Time:        1730000000,
+		ModelID:     "claude-sonnet",
+		Modality:    &Modality{Kind: "epistemic", Qualifier: "observed at block 900000"},
+		SignerPub:   hex.EncodeToString(priv.PubKey().Compressed()),
+		SignerEpoch: 2,
+	}
+	sig, err := priv.Sign(ProvenanceDigest(data, p))
+	if err != nil {
+		t.Fatalf("priv.Sign: %v", err)
+	}
+	p.Signature = sig.Serialize()
 	f := Fragment{
-		Data:       []byte("BSV enables verifiable AI memory"),
+		Data:       data,
 		Provenance: p,
 		Ciphertext: []byte{0xaa, 0xbb, 0xcc},
 	}
@@ -27,7 +40,7 @@ func TestFragmentRoundtripAndMerkle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseProvenance failed: %v", err)
 	}
-	if decP.Source != p.Source || decP.Time != p.Time || !EqualBytes(decP.Signature, p.Signature) || decP.ModelID != p.ModelID {
+	if decP.Source != p.Source || decP.Time != p.Time || !EqualBytes(decP.Signature, p.Signature) || decP.ModelID != p.ModelID || decP.SignerEpoch != 2 {
 		t.Fatalf("provenance roundtrip mismatch: %+v", decP)
 	}
 	if decP.Modality == nil || decP.Modality.Qualifier != p.Modality.Qualifier {
@@ -35,6 +48,12 @@ func TestFragmentRoundtripAndMerkle(t *testing.T) {
 	}
 	if !VerifyHDP(f.Data, provBytes, f.HDP) {
 		t.Fatalf("VerifyHDP failed on canonical v2 H(d|p)")
+	}
+	// Logical leaf must remain invariant across ciphertext re-encryption.
+	fReEnc := f
+	fReEnc.Ciphertext = []byte{0xde, 0xad, 0xbe, 0xef}
+	if !EqualBytes(ComputeLogicalLeaf(f), ComputeLogicalLeaf(fReEnc)) {
+		t.Fatal("ComputeLogicalLeaf changed across ciphertext re-encryption")
 	}
 
 	// Verify Merkle proofs across all odd and even leaf counts 1..17.

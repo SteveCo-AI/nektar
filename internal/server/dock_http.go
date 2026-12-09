@@ -30,13 +30,22 @@ func (a *App) registerDockAndLaunchRoutes(mux *http.ServeMux) {
 }
 
 func (a *App) detectDockClientsWithActivity(home, base string) []dock.ClientStatus {
+	return a.detectDockClientsForTarget(home, base, "")
+}
+
+func (a *App) detectDockClientsForTarget(home, base, rawTarget string) []dock.ClientStatus {
 	exePath, _ := os.Executable()
 	if isGoTestBinary(exePath) {
 		exePath = ""
 	}
+	clientFilter := strings.ToLower(strings.TrimSpace(rawTarget))
+	if clientFilter == "all" {
+		clientFilter = ""
+	}
 	clients := dock.DetectAllWithOptions(dock.DetectOptions{
 		Home:         home,
 		ExpectedExe:  exePath,
+		ClientID:     clientFilter,
 		CheckMarket:  exePath != "",
 		ExpectMarket: a.MarketEnabled(),
 	})

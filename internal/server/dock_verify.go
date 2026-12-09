@@ -92,7 +92,7 @@ func (a *App) handleDockVerify(w http.ResponseWriter, r *http.Request) {
 
 	home, _ := os.UserHomeDir()
 	base := requestBaseURL(r)
-	allClients := a.detectDockClientsWithActivity(home, base)
+	allClients := a.detectDockClientsForTarget(home, base, req.Client)
 	targets := selectDockVerifyTargets(allClients, req.Client)
 
 	netName := ""

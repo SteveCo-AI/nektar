@@ -72,6 +72,22 @@ func LookupProviderPreset(provider string) (ProviderPreset, bool) {
 	return p, ok
 }
 
+// EmbedConfigBaseDir returns the base directory for embed.json. Standard ~/.nektar/{main,test}
+// profiles share ~/.nektar/embed.json (""), while isolated or custom --data-dir daemons keep
+// their own <dataDir>/embed.json without mutating ~/.nektar.
+func EmbedConfigBaseDir(dataDir string) string {
+	d := strings.TrimSpace(dataDir)
+	if d == "" {
+		return ""
+	}
+	base := filepath.Clean(core.NektarBaseDir())
+	cleanData := filepath.Clean(d)
+	if cleanData == base || filepath.Dir(cleanData) == base {
+		return ""
+	}
+	return cleanData
+}
+
 // EmbedConfigPath returns ~/.nektar/embed.json (or <baseDir>/embed.json).
 func EmbedConfigPath(baseDir string) string {
 	base := strings.TrimSpace(baseDir)

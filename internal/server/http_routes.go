@@ -552,7 +552,15 @@ func (a *App) registerDashboardUIRoutes(mux *http.ServeMux) {
 	}
 	mux.HandleFunc("GET /assets/", serveUI)
 	mux.HandleFunc("HEAD /assets/", serveUI)
-	mux.HandleFunc("/", serveUI)
+	mux.HandleFunc("GET /{$}", serveUI)
+	mux.HandleFunc("GET /index.html", serveUI)
+	mux.HandleFunc("GET /memories", serveUI)
+	mux.HandleFunc("GET /playground", serveUI)
+	mux.HandleFunc("GET /market", serveUI)
+	mux.HandleFunc("GET /telemetry", serveUI)
+	mux.HandleFunc("GET /m", serveUI)
+	mux.HandleFunc("GET /m/", serveUI)
+	mux.HandleFunc("GET /verify/", serveUI)
 }
 
 func isDashboardSPARoute(p string) bool {

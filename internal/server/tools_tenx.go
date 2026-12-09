@@ -54,13 +54,16 @@ func (tb *Toolbox) MintUIApprovalCapabilityToken() string {
 	return hex.EncodeToString(mac.Sum(nil)[:20])
 }
 
+// errToolForbidden marks authorization / capability-token / profile denials so HTTP tool handlers return 403 Forbidden.
+var errToolForbidden = errors.New("forbidden")
+
 func (tb *Toolbox) verifyUIApprovalAuth(_ context.Context, uiCapToken string) error {
 	want := tb.MintUIApprovalCapabilityToken()
 	got := strings.TrimSpace(uiCapToken)
 	if len(got) > 0 && len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1 {
 		return nil
 	}
-	return errors.New("spend approval requires verified ui://nektar/wallet-switchboard capability token")
+	return fmt.Errorf("%w: spend approval requires verified ui://nektar/wallet-switchboard capability token", errToolForbidden)
 }
 
 func (tb *Toolbox) verifyUIOrOperatorAuth(ctx context.Context, uiCapToken string) error {

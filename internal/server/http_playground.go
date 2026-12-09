@@ -89,6 +89,7 @@ type PlaygroundResult struct {
 	CitationsChecked  int                          `json:"citationsChecked,omitempty"`
 	CitationsMined    int                          `json:"citationsMined,omitempty"`
 	TruthNote         string                       `json:"truthNote"`
+	DerivedVertex     *memory.RememberResult       `json:"derivedVertex,omitempty"`
 	RecalledFragments []PlaygroundRecalledFragment `json:"recalledFragments"`
 	ToolTrace         []PlaygroundToolTrace        `json:"toolTrace"`
 }

@@ -27,28 +27,33 @@ const (
 	RefinementQualifies    RefinementKind = "qualifies"
 	RefinementContradicts  RefinementKind = "contradicts"
 	RefinementCorroborates RefinementKind = "corroborates"
+	RefinementDerivedFrom  RefinementKind = "derived_from"
 )
 
 // ValidRefinementKind reports whether k is one of the canonical DAG refinement edge kinds.
 func ValidRefinementKind(k RefinementKind) bool {
 	switch k {
-	case RefinementRefines, RefinementSupersedes, RefinementQualifies, RefinementContradicts, RefinementCorroborates:
+	case RefinementRefines, RefinementSupersedes, RefinementQualifies, RefinementContradicts, RefinementCorroborates, RefinementDerivedFrom:
 		return true
 	default:
 		return false
 	}
 }
 
-// RefinementEdge cryptographically binds a new fragment K_j to an existing committed fragment K_i
-// via K_i's 32-byte HDP and Leaf digests, making Knowledge DAG lineage L1-immutable (Paper §7).
+// RefinementEdge cryptographically binds a new fragment K_j (or one of its atomic claims) to an existing
+// committed fragment K_i (or a specific atomic claim inside K_i) via K_i's 32-byte HDP and Leaf digests,
+// making Knowledge DAG / AORG lineage L1-immutable (arXiv:2506.13246 §7, AORG.tla).
 type RefinementEdge struct {
-	TargetShard string         `json:"targetShard"`
-	TargetSeq   int64          `json:"targetSeq,omitempty"`
-	TargetHDP   string         `json:"targetHdp"`  // 32-byte lowercase hex H(d_i || p_i)
-	TargetLeaf  string         `json:"targetLeaf"` // 32-byte lowercase hex Leaf_i
-	Kind        RefinementKind `json:"kind"`
-	Reason      string         `json:"reason,omitempty"`
-	Extra       []cbor.Pair    `json:"-"` // preserved non-critical odd CBOR extension keys
+	TargetShard     string         `json:"targetShard"`
+	TargetSeq       int64          `json:"targetSeq,omitempty"`
+	TargetHDP       string         `json:"targetHdp"`                 // 32-byte lowercase hex H(d_i || p_i)
+	TargetLeaf      string         `json:"targetLeaf"`                // 32-byte lowercase hex Leaf_i
+	Kind            RefinementKind `json:"kind"`
+	Reason          string         `json:"reason,omitempty"`
+	TargetClaim     *int           `json:"targetClaim,omitempty"`     // optional 0-based claim index in target K_i (CBOR odd key 7)
+	TargetClaimHash string         `json:"targetClaimHash,omitempty"` // optional 32-byte hex digest of target claim (CBOR odd key 9)
+	SourceClaim     *int           `json:"sourceClaim,omitempty"`     // optional 0-based claim index in new K_j (CBOR odd key 11)
+	Extra           []cbor.Pair    `json:"-"`                         // preserved non-critical odd CBOR extension keys
 }
 
 // Validate checks canonical formatting of a RefinementEdge before signing/committing.
@@ -64,6 +69,17 @@ func (e RefinementEdge) Validate() error {
 	}
 	if l, err := hex.DecodeString(strings.TrimSpace(e.TargetLeaf)); err != nil || len(l) != 32 {
 		return fmt.Errorf("core: refinement edge targetLeaf must be 32-byte hex")
+	}
+	if e.TargetClaim != nil && (*e.TargetClaim < 0 || *e.TargetClaim >= MaxClaimsPerFragment) {
+		return fmt.Errorf("core: refinement edge targetClaim %d out of bounds [0, %d)", *e.TargetClaim, MaxClaimsPerFragment)
+	}
+	if strings.TrimSpace(e.TargetClaimHash) != "" {
+		if ch, err := hex.DecodeString(strings.TrimSpace(e.TargetClaimHash)); err != nil || len(ch) != 32 {
+			return fmt.Errorf("core: refinement edge targetClaimHash must be 32-byte hex")
+		}
+	}
+	if e.SourceClaim != nil && (*e.SourceClaim < 0 || *e.SourceClaim >= MaxClaimsPerFragment) {
+		return fmt.Errorf("core: refinement edge sourceClaim %d out of bounds [0, %d)", *e.SourceClaim, MaxClaimsPerFragment)
 	}
 	return nil
 }
@@ -101,14 +117,15 @@ func (c CodePinRef) Validate() error {
 // optional modality, cryptographically committed Knowledge DAG refinement edges,
 // and optional AST code pins into H(d|p).
 type Provenance struct {
-	Source    string           `json:"source"`
-	Time      int64            `json:"time"` // unix seconds
-	Signature []byte           `json:"signature"`
-	ModelID   string           `json:"modelId"`
-	Modality  *Modality        `json:"modality,omitempty"`
-	Refines   []RefinementEdge `json:"refines,omitempty"`
-	CodePins  []CodePinRef     `json:"codePins,omitempty"`
-	SignerPub string           `json:"signerPub,omitempty"` // 33-byte compressed pubkey hex of originator
+	Source      string           `json:"source"`
+	Time        int64            `json:"time"` // unix seconds
+	Signature   []byte           `json:"signature"`
+	ModelID     string           `json:"modelId"`
+	Modality    *Modality        `json:"modality,omitempty"`
+	Refines     []RefinementEdge `json:"refines,omitempty"`
+	CodePins    []CodePinRef     `json:"codePins,omitempty"`
+	SignerPub   string           `json:"signerPub,omitempty"`   // 33-byte compressed pubkey hex of originator
+	SignerEpoch uint64           `json:"signerEpoch,omitempty"` // §19 key rotation epoch e_i (0 = genesis)
 }
 
 // TransitionRecord encodes one deterministic step (q_i, sigma, q_j, t, h_i) of the extended
@@ -316,7 +333,10 @@ func takeField(b []byte, off int) ([]byte, int, error) {
 	return v, off + 4 + n, nil
 }
 
-var refinementEdgeKnownKeys = KnownKeyRange(0, 5)
+var refinementEdgeKnownKeys = map[uint64]struct{}{
+	0: {}, 1: {}, 2: {}, 3: {}, 4: {}, 5: {},
+	7: {}, 9: {}, 11: {}, // RFC-003 non-critical odd CBOR extension keys for claim-granular AORG edges
+}
 
 func encodeRefinesCBOR(edges []RefinementEdge) ([]byte, error) {
 	arr := make([]cbor.Value, len(edges))
@@ -328,6 +348,15 @@ func encodeRefinesCBOR(edges []RefinementEdge) ([]byte, error) {
 			{Key: uint64(3), Val: strings.ToLower(strings.TrimSpace(e.TargetLeaf))},
 			{Key: uint64(4), Val: string(e.Kind)},
 			{Key: uint64(5), Val: e.Reason},
+		}
+		if e.TargetClaim != nil {
+			m = append(m, cbor.Pair{Key: uint64(7), Val: int64(*e.TargetClaim)})
+		}
+		if ch := strings.ToLower(strings.TrimSpace(e.TargetClaimHash)); ch != "" {
+			m = append(m, cbor.Pair{Key: uint64(9), Val: ch})
+		}
+		if e.SourceClaim != nil {
+			m = append(m, cbor.Pair{Key: uint64(11), Val: int64(*e.SourceClaim)})
 		}
 		var err error
 		m, err = AppendExtraPairs(m, refinementEdgeKnownKeys, e.Extra)
@@ -356,25 +385,46 @@ func decodeRefinesCBOR(raw []byte) ([]RefinementEdge, error) {
 		}
 		var e RefinementEdge
 		e.Extra = extra
-		if e.TargetShard, err = cborText(m, 0); err != nil {
+		if e.TargetShard, err = CBORText(m, 0); err != nil {
 			return nil, err
 		}
-		if e.TargetSeq, err = cborInt(m, 1); err != nil {
+		if e.TargetSeq, err = CBORInt(m, 1); err != nil {
 			return nil, err
 		}
-		if e.TargetHDP, err = cborText(m, 2); err != nil {
+		if e.TargetHDP, err = CBORText(m, 2); err != nil {
 			return nil, err
 		}
-		if e.TargetLeaf, err = cborText(m, 3); err != nil {
+		if e.TargetLeaf, err = CBORText(m, 3); err != nil {
 			return nil, err
 		}
-		kindStr, err := cborText(m, 4)
+		kindStr, err := CBORText(m, 4)
 		if err != nil {
 			return nil, err
 		}
 		e.Kind = RefinementKind(kindStr)
-		if e.Reason, err = cborText(m, 5); err != nil {
+		if e.Reason, err = CBORText(m, 5); err != nil {
 			return nil, err
+		}
+		if _, has := m[7]; has {
+			tc, tcErr := CBORInt(m, 7)
+			if tcErr != nil {
+				return nil, tcErr
+			}
+			tcInt := int(tc)
+			e.TargetClaim = &tcInt
+		}
+		if _, has := m[9]; has {
+			if e.TargetClaimHash, err = CBORText(m, 9); err != nil {
+				return nil, err
+			}
+		}
+		if _, has := m[11]; has {
+			sc, scErr := CBORInt(m, 11)
+			if scErr != nil {
+				return nil, scErr
+			}
+			scInt := int(sc)
+			e.SourceClaim = &scInt
 		}
 		out[i] = e
 	}
@@ -445,8 +495,8 @@ func decodeCodePinsCBOR(raw []byte) ([]CodePinRef, error) {
 }
 
 // SerializeProvenance produces the exact canonical binary encoding of p.
-// When Refines, CodePins, and SignerPub are empty, output is byte-identical to v0.1; when extended fields are present,
-// explicit length-prefixed slots preserve exact backward compatibility.
+// When Refines, CodePins, SignerPub, and SignerEpoch are empty, output is byte-identical to v0.1;
+// when extended fields are present, explicit length-prefixed slots preserve exact backward compatibility.
 func SerializeProvenance(p Provenance) []byte {
 	parts := [][]byte{
 		Field([]byte(p.Source)),
@@ -454,29 +504,33 @@ func SerializeProvenance(p Provenance) []byte {
 		Field(p.Signature),
 		Field([]byte(p.ModelID)),
 	}
-	if p.Modality != nil || len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" {
+	hasExt := p.Modality != nil || len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" || p.SignerEpoch > 0
+	if hasExt {
 		var mb []byte
 		if p.Modality != nil {
 			mb, _ = CanonicalJSON(p.Modality)
 		}
 		parts = append(parts, Field(mb))
 	}
-	if len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" {
+	if len(p.Refines) > 0 || len(p.CodePins) > 0 || p.SignerPub != "" || p.SignerEpoch > 0 {
 		var rb []byte
 		if len(p.Refines) > 0 {
 			rb, _ = encodeRefinesCBOR(p.Refines)
 		}
 		parts = append(parts, Field(rb))
 	}
-	if len(p.CodePins) > 0 || p.SignerPub != "" {
+	if len(p.CodePins) > 0 || p.SignerPub != "" || p.SignerEpoch > 0 {
 		var cb []byte
 		if len(p.CodePins) > 0 {
 			cb, _ = encodeCodePinsCBOR(p.CodePins)
 		}
 		parts = append(parts, Field(cb))
 	}
-	if p.SignerPub != "" {
+	if p.SignerPub != "" || p.SignerEpoch > 0 {
 		parts = append(parts, Field([]byte(p.SignerPub)))
+	}
+	if p.SignerEpoch > 0 {
+		parts = append(parts, Field(U64LE(p.SignerEpoch)))
 	}
 	return Concat(parts...)
 }
@@ -548,14 +602,28 @@ func ParseProvenance(b []byte) (Provenance, error) {
 		next = afterPins
 	}
 	if next < len(b) {
-		sp, end, err := takeField(b, next)
+		sp, afterPub, err := takeField(b, next)
 		if err != nil {
 			return Provenance{}, err
+		}
+		p.SignerPub = string(sp)
+		next = afterPub
+	}
+	if next < len(b) {
+		ep, end, err := takeField(b, next)
+		if err != nil {
+			return Provenance{}, err
+		}
+		if len(ep) != 8 {
+			return Provenance{}, errors.New("parse: invalid signerEpoch length")
 		}
 		if end != len(b) {
 			return Provenance{}, errors.New("parse: trailing bytes in provenance")
 		}
-		p.SignerPub = string(sp)
+		p.SignerEpoch = binary.LittleEndian.Uint64(ep)
+		if p.SignerEpoch == 0 {
+			return Provenance{}, errors.New("parse: non-canonical zero signerEpoch")
+		}
 	}
 	return p, nil
 }
@@ -579,23 +647,21 @@ func init() {
 	}
 }
 
-// VerifyProvenanceSignature verifies originator ECDSA signature on p when SignerPub (or fallbackPubHex) is present.
+// VerifyProvenanceSignature verifies originator ECDSA signature on p fail-closed (§5):
+// requires a valid SignerPub (or fallbackPubHex) and a strict low-S DER signature over ProvenanceDigest.
 func VerifyProvenanceSignature(data, provBytes []byte, fallbackPubHex string) bool {
 	p, err := ParseProvenance(provBytes)
-	if err != nil {
+	if err != nil || len(p.Signature) == 0 {
 		return false
 	}
 	pubHex := strings.ToLower(strings.TrimSpace(p.SignerPub))
-	if pubHex != "" {
-		if len(p.Signature) == 0 {
-			return false
-		}
-		return FastVerifyStrictBytes(pubHex, p.Signature, ProvenanceDigest(data, p)) == nil
+	if pubHex == "" {
+		pubHex = strings.ToLower(strings.TrimSpace(fallbackPubHex))
 	}
-	if fb := strings.ToLower(strings.TrimSpace(fallbackPubHex)); fb != "" && len(p.Signature) >= 64 {
-		return FastVerifyStrictBytes(fb, p.Signature, ProvenanceDigest(data, p)) == nil
+	if pubHex == "" {
+		return false
 	}
-	return true
+	return FastVerifyStrictBytes(pubHex, p.Signature, ProvenanceDigest(data, p)) == nil
 }
 
 // ComputeHDPV2 computes framed v2 H(d|p) = SHA256(TagProvV2 || Field(d) || SerializeProvenance(p))
@@ -651,6 +717,24 @@ func ComputeLeaf(f Fragment) []byte {
 		TagLeaf,
 		pad32(hdp),
 		ComputeEH(f.Ciphertext),
+		pad32(f.MPERoot),
+		pad32(f.ContentSHA256),
+		pad32(f.CommitHash),
+		pad32(f.TransitionHash),
+	))
+}
+
+// ComputeLogicalLeaf computes a ciphertext-independent content commitment over HDP, MPERoot,
+// ContentSHA256, CommitHash, and TransitionHash so CLKA/Borg epoch re-encryption preserves
+// a stable logical leaf digest across rotation boundaries (§5 / §7).
+func ComputeLogicalLeaf(f Fragment) []byte {
+	hdp := f.HDP
+	if len(hdp) == 0 {
+		hdp = ComputeHDPV2(f.Data, f.Provenance)
+	}
+	return SHA256(Concat(
+		TagLogicalLeaf,
+		pad32(hdp),
 		pad32(f.MPERoot),
 		pad32(f.ContentSHA256),
 		pad32(f.CommitHash),

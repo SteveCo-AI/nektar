@@ -302,7 +302,7 @@ func startServeSubsystems(ctx context.Context, rt *runtimeBundle, appRef *atomic
 		go func() {
 			defer subWG.Done()
 			probeCtx, probeCancel := context.WithTimeout(subCtx, 1500*time.Millisecond)
-			adaptive := vector.NewAdaptiveEmbedder(probeCtx, "", buildDaemonSecretResolver(rt))
+			adaptive := vector.NewAdaptiveEmbedder(probeCtx, vector.EmbedConfigBaseDir(rt.dataDir), buildDaemonSecretResolver(rt))
 			probeCancel()
 			rt.mem.SetHybridEmbedder(adaptive)
 			est := adaptive.Status()

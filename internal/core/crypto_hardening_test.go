@@ -86,17 +86,52 @@ func TestWycheproofECVerifyHardening(t *testing.T) {
 	}
 }
 
-// TestHDPV2CollisionResistance verifies F-10 framed H(d|p) prevents boundary collisions.
+// TestHDPV2CollisionResistance verifies F-10 framed H(d|p) prevents boundary collisions
+// and O-01 fail-closed originator signature enforcement.
 func TestHDPV2CollisionResistance(t *testing.T) {
-	p1 := Provenance{Source: "cd", Time: 1700000000, ModelID: "m"}
-	p2 := Provenance{Source: "bcd", Time: 1700000000, ModelID: "m"}
+	priv, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("NewPrivateKey: %v", err)
+	}
+	pubHex := hex.EncodeToString(priv.PubKey().Compressed())
+
+	// Unsigned provenance (missing SignerPub / Signature) MUST fail closed!
+	unsigned := Provenance{Source: "cd", Time: 1700000000, ModelID: "m"}
+	unsignedHDP := ComputeHDPV2([]byte("ab"), unsigned)
+	if VerifyProvenanceSignature([]byte("ab"), SerializeProvenance(unsigned), "") {
+		t.Fatal("VerifyProvenanceSignature accepted unsigned provenance without SignerPub")
+	}
+	if VerifyHDP([]byte("ab"), SerializeProvenance(unsigned), unsignedHDP) {
+		t.Fatal("VerifyHDP accepted unsigned provenance without SignerPub")
+	}
+
+	p1 := Provenance{Source: "cd", Time: 1700000000, ModelID: "m", SignerPub: pubHex}
+	sig1, err := priv.Sign(ProvenanceDigest([]byte("ab"), p1))
+	if err != nil {
+		t.Fatalf("Sign p1: %v", err)
+	}
+	p1.Signature = sig1.Serialize()
+
+	p2 := Provenance{Source: "bcd", Time: 1700000000, ModelID: "m", SignerPub: pubHex}
+	sig2, err := priv.Sign(ProvenanceDigest([]byte("a"), p2))
+	if err != nil {
+		t.Fatalf("Sign p2: %v", err)
+	}
+	p2.Signature = sig2.Serialize()
+
 	h1 := ComputeHDPV2([]byte("ab"), p1)
 	h2 := ComputeHDPV2([]byte("a"), p2)
 	if bytes.Equal(h1, h2) {
 		t.Fatal("F-10: ComputeHDPV2 collided across data/provenance boundary")
 	}
 	if !VerifyHDP([]byte("ab"), SerializeProvenance(p1), h1) {
-		t.Fatal("VerifyHDP failed on valid v2 HDP")
+		t.Fatal("VerifyHDP failed on valid signed v2 HDP")
+	}
+	// Mutating SignerEpoch MUST invalidate signature & HDP.
+	pEpoch := p1
+	pEpoch.SignerEpoch = 1
+	if VerifyProvenanceSignature([]byte("ab"), SerializeProvenance(pEpoch), "") {
+		t.Fatal("VerifyProvenanceSignature accepted tampered SignerEpoch")
 	}
 	// Legacy unframed v1 HDP (nektar:prov:v1) MUST be rejected now that framed v2 is the sole format.
 	legacyUnframed := SHA256(Concat([]byte("nektar:prov:v1"), []byte("ab"), SerializeProvenance(p1)))

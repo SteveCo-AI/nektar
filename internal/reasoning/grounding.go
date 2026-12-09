@@ -1,10 +1,13 @@
 package reasoning
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/kryptokrates/nektar/internal/core"
@@ -15,17 +18,98 @@ const (
 	ReceiptTokenPrefix = "nektarr1."
 )
 
-// FragmentRef identifies a cited record by (shard, seq).
-type FragmentRef struct {
-	Shard string `json:"shard"`
-	Seq   int64  `json:"seq"`
+// ClaimSelector is an optional, value-comparable 0-based atomic claim index inside a fragment.
+// Because it contains no pointers, FragmentRef remains safely comparable by value in Go map keys,
+// while encoding as a plain JSON integer (0, 1, ...) when set and omitting the field when unset.
+type ClaimSelector struct {
+	set   bool
+	index int
 }
 
-// QuoteCite names a verbatim substring inside a verified fragment.
+// ClaimAt selects the 0-based atomic claim at idx inside a fragment.
+func ClaimAt(idx int) ClaimSelector {
+	return ClaimSelector{set: true, index: idx}
+}
+
+// ClaimSelectorFromPtr converts an optional *int 0-based claim index into a value-comparable ClaimSelector.
+func ClaimSelectorFromPtr(p *int) ClaimSelector {
+	if p == nil || *p < 0 {
+		return ClaimSelector{}
+	}
+	return ClaimSelector{set: true, index: *p}
+}
+
+// IsZero implements encoding/json's omitzero contract: unset selectors are omitted from JSON output.
+func (c ClaimSelector) IsZero() bool { return !c.set }
+
+// HasIndex reports whether a specific 0-based atomic claim index is selected.
+func (c ClaimSelector) HasIndex() bool { return c.set }
+
+// Index returns the selected 0-based claim index (valid when HasIndex() is true).
+func (c ClaimSelector) Index() int { return c.index }
+
+// IntPtr converts c to *int (nil when unset).
+func (c ClaimSelector) IntPtr() *int {
+	if !c.set {
+		return nil
+	}
+	v := c.index
+	return &v
+}
+
+// MarshalJSON encodes a set ClaimSelector as a plain JSON integer and an unset one as null.
+func (c ClaimSelector) MarshalJSON() ([]byte, error) {
+	if !c.set {
+		return []byte("null"), nil
+	}
+	return []byte(strconv.Itoa(c.index)), nil
+}
+
+// UnmarshalJSON decodes a JSON integer (including 0) into a set ClaimSelector, or null into unset.
+func (c *ClaimSelector) UnmarshalJSON(b []byte) error {
+	trimmed := bytes.TrimSpace(b)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*c = ClaimSelector{}
+		return nil
+	}
+	var idx int
+	if err := json.Unmarshal(trimmed, &idx); err != nil {
+		return fmt.Errorf("reasoning: invalid claim index: %w", err)
+	}
+	if idx < 0 || idx >= core.MaxClaimsPerFragment {
+		return fmt.Errorf("reasoning: claim index %d out of bounds [0, %d)", idx, core.MaxClaimsPerFragment)
+	}
+	*c = ClaimSelector{set: true, index: idx}
+	return nil
+}
+
+// FragmentRef identifies a cited record by (shard, seq) and optionally a specific atomic claim index.
+type FragmentRef struct {
+	Shard     string        `json:"shard"`
+	Seq       int64         `json:"seq"`
+	Claim     ClaimSelector `json:"claim,omitzero"`
+	ClaimHash string        `json:"claimHash,omitempty"`
+}
+
+// BaseRef returns the fragment-level (Shard, Seq) coordinate without claim sub-selectors.
+func (r FragmentRef) BaseRef() FragmentRef {
+	return FragmentRef{Shard: r.Shard, Seq: r.Seq}
+}
+
+// String formats r as "shard#seq" or "shard#seq#claimIdx".
+func (r FragmentRef) String() string {
+	if r.Claim.HasIndex() {
+		return fmt.Sprintf("%s#%d#%d", r.Shard, r.Seq, r.Claim.Index())
+	}
+	return fmt.Sprintf("%s#%d", r.Shard, r.Seq)
+}
+
+// QuoteCite names a verbatim substring inside a verified fragment (or specific atomic claim).
 type QuoteCite struct {
-	Quote string `json:"quote"`
-	Shard string `json:"shard"`
-	Seq   int64  `json:"seq"`
+	Quote string        `json:"quote"`
+	Shard string        `json:"shard"`
+	Seq   int64         `json:"seq"`
+	Claim ClaimSelector `json:"claim,omitzero"`
 }
 
 // Claim is one atomic assertion in a model's answer.
@@ -408,7 +492,7 @@ func groundByQuotes(c Claim, fetch DetailedFragmentFetcher) GroundedClaim {
 	allMatch := true
 	verifiedQuotes := make([]string, 0, len(c.Quotes))
 	for _, q := range c.Quotes {
-		ok, txt, _ := fetch(FragmentRef{Shard: q.Shard, Seq: q.Seq})
+		ok, txt, _ := fetch(FragmentRef{Shard: q.Shard, Seq: q.Seq, Claim: q.Claim})
 		if !ok || txt == "" {
 			return GroundedClaim{Claim: c, Grounded: false, Reason: "citation-unverifiable"}
 		}

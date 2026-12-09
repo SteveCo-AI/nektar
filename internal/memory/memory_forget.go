@@ -67,6 +67,7 @@ func (s *Service) buildFragmentBlob(spec fragmentBlobSpec) (*memrepo.BlobObject,
 type fragmentMPESpec struct {
 	shard       string
 	hdpHex      string
+	hdpBytes    []byte
 	prov        core.Provenance
 	level       int
 	class       string
@@ -76,6 +77,9 @@ type fragmentMPESpec struct {
 	dataHashHex string
 	ontologyID  string
 	edgesRoot   string
+	claims      []core.AtomicClaim
+	encrypted   bool
+	data        []byte
 }
 
 func buildCommittedFragmentMPE(spec fragmentMPESpec) (*core.MPE, error) {
@@ -98,6 +102,15 @@ func buildCommittedFragmentMPE(spec fragmentMPESpec) (*core.MPE, error) {
 	}
 	if spec.edgesRoot != "" {
 		fields["edgesRoot"] = []byte(spec.edgesRoot)
+	}
+	if len(spec.claims) > 0 {
+		hdpB := spec.hdpBytes
+		if len(hdpB) == 0 && spec.hdpHex != "" {
+			hdpB, _ = hex.DecodeString(spec.hdpHex)
+		}
+		if err := core.AppendClaimsToMPEFields(fields, spec.claims, spec.encrypted, spec.data, hdpB); err != nil {
+			return nil, err
+		}
 	}
 	return core.BuildMPE(fields)
 }

@@ -747,11 +747,20 @@ func cmdExport(args []string) error {
 	branch := fs.String("branch", "", "branch name")
 	since := fs.String("since", "", "export incremental delta after commit/tag (e.g. anchor/0)")
 	outFile := fs.String("out", "", "optional .nkt file path")
+	outShort := fs.String("o", "", "alias for -out")
 	dataDir := fs.String("data-dir", "", "data directory override")
 	netName := fs.String("network", "", "network override")
 	pos, err := parseMemoryArgs(fs, args)
 	if err != nil {
 		return err
+	}
+	targetOut := strings.TrimSpace(*outFile)
+	shortOut := strings.TrimSpace(*outShort)
+	if targetOut != "" && shortOut != "" && targetOut != shortOut {
+		return errors.New("export: -out and -o cannot both be set to different paths")
+	}
+	if targetOut == "" {
+		targetOut = shortOut
 	}
 	dir := resolveMemoryDataDir(*dataDir, *netName)
 	targetMem := *memFlag
@@ -762,7 +771,7 @@ func cmdExport(args []string) error {
 	br := resolveActiveBranch(dir, *branch)
 
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		return exportLiveMemoryCapsule(info, targetMem, br, *since, *outFile)
+		return exportLiveMemoryCapsule(info, targetMem, br, *since, targetOut)
 	}
 	ctx := context.Background()
 	mem, cleanup, err := openMemoryNode(ctx, *netName, dir)
@@ -775,8 +784,8 @@ func cmdExport(args []string) error {
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(*outFile) != "" {
-		if err := os.WriteFile(*outFile, raw, 0o640); err != nil {
+	if targetOut != "" {
+		if err := os.WriteFile(targetOut, raw, 0o600); err != nil { //nolint:gosec // G703: explicit CLI -o/-out output path chosen by the user
 			return err
 		}
 	}

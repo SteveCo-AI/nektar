@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,6 +28,7 @@ type skillOwnershipRecord struct {
 type DetectOptions struct {
 	Home         string
 	ExpectedExe  string
+	ClientID     string // optional: restrict scan to one client ID
 	CheckMarket  bool
 	ExpectMarket bool
 	CheckPath    *bool // nil => auto (true only when Home is the real user home dir)
@@ -59,13 +61,124 @@ var clientBinaryNames = map[string][]string{
 	"openbot":  {"openbot"},
 }
 
+var (
+	pathBinCacheMu   sync.Mutex
+	pathBinCacheKey  string
+	pathBinCacheAt   time.Time
+	pathBinCacheHits map[string]bool
+)
+
+const pathBinCacheTTL = 5 * time.Second
+
 func lookupClientBinary(clientID string) bool {
-	for _, name := range clientBinaryNames[clientID] {
-		if _, err := exec.LookPath(name); err == nil {
-			return true
+	return lookupInstalledClientBinaries()[clientID]
+}
+
+func lookupInstalledClientBinaries() map[string]bool {
+	pathEnv := os.Getenv("PATH")
+	pathExt := ""
+	if runtime.GOOS == "windows" {
+		pathExt = os.Getenv("PATHEXT")
+	}
+	cacheKey := pathEnv + "\x00" + pathExt
+
+	pathBinCacheMu.Lock()
+	if pathBinCacheHits != nil && pathBinCacheKey == cacheKey && time.Since(pathBinCacheAt) < pathBinCacheTTL {
+		hits := pathBinCacheHits
+		pathBinCacheMu.Unlock()
+		return hits
+	}
+	pathBinCacheMu.Unlock()
+
+	hits := scanClientBinariesInPath(pathEnv, pathExt)
+
+	pathBinCacheMu.Lock()
+	pathBinCacheKey = cacheKey
+	pathBinCacheAt = time.Now()
+	pathBinCacheHits = hits
+	pathBinCacheMu.Unlock()
+	return hits
+}
+
+func buildWantedClientBinaryFiles(pathExt string) map[string]string {
+	want := make(map[string]string, len(clientBinaryNames)*8)
+	if runtime.GOOS != "windows" {
+		for cid, names := range clientBinaryNames {
+			for _, n := range names {
+				want[n] = cid
+			}
+		}
+		return want
+	}
+	var exts []string
+	for raw := range strings.SplitSeq(pathExt, ";") {
+		e := strings.ToLower(strings.TrimSpace(raw))
+		if e == "" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		exts = append(exts, e)
+	}
+	if len(exts) == 0 {
+		exts = []string{".com", ".exe", ".bat", ".cmd"}
+	}
+	for cid, names := range clientBinaryNames {
+		for _, n := range names {
+			low := strings.ToLower(n)
+			want[low] = cid
+			for _, ext := range exts {
+				want[low+ext] = cid
+			}
 		}
 	}
-	return false
+	return want
+}
+
+func isRunnableClientFile(dir, name string, isDir bool) bool {
+	if isDir {
+		return false
+	}
+	st, err := os.Stat(filepath.Join(dir, filepath.Base(name))) //nolint:gosec // G703: dir is from PATH and name is an os.ReadDir entry
+	if err != nil || st.IsDir() {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return true
+	}
+	return st.Mode()&0o111 != 0
+}
+
+func scanClientBinariesInPath(pathEnv, pathExt string) map[string]bool {
+	found := make(map[string]bool, len(clientBinaryNames))
+	want := buildWantedClientBinaryFiles(pathExt)
+	remaining := len(clientBinaryNames)
+	for _, dir := range filepath.SplitList(pathEnv) {
+		if dir == "" || remaining == 0 {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			key := name
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(name)
+			}
+			cid, ok := want[key]
+			if !ok || found[cid] {
+				continue
+			}
+			if isRunnableClientFile(dir, name, ent.IsDir()) {
+				found[cid] = true
+				remaining--
+			}
+		}
+	}
+	return found
 }
 
 func pathsEqual(a, b string) bool {

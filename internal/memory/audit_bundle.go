@@ -36,10 +36,13 @@ type AuditFragmentEvidence struct {
 	TransitionHash string                 `json:"transitionHash,omitempty"`
 	Data            []byte                      `json:"data,omitempty"`
 	Provenance      []byte                      `json:"provenance,omitempty"`
-	AcceptedAtoms   []string                    `json:"acceptedAtoms,omitempty"`
-	UnanchoredDraft bool                        `json:"unanchoredDraft,omitempty"`
-	Proof           *contracts.ProofBundle      `json:"proof,omitempty"`
-	Authorship      *contracts.AnchorAuthorship `json:"authorship,omitempty"`
+	AcceptedAtoms     []string                       `json:"acceptedAtoms,omitempty"`
+	UnanchoredDraft   bool                           `json:"unanchoredDraft,omitempty"`
+	RedactedPlaintext bool                           `json:"redactedPlaintext,omitempty"`
+	ClaimProof        *core.SelectiveDisclosureProof `json:"claimProof,omitempty"`
+	DisclosedOpenings []DisclosedClaimOpening        `json:"disclosedOpenings,omitempty"`
+	Proof             *contracts.ProofBundle         `json:"proof,omitempty"`
+	Authorship        *contracts.AnchorAuthorship    `json:"authorship,omitempty"`
 }
 
 // AuditRevocationProof binds a 256-bit Sparse Merkle non-inclusion proof to an anchored batch's
@@ -63,8 +66,9 @@ type AuditBundle struct {
 	ReceiptToken     string                           `json:"receiptToken"`
 	Receipt          reasoning.Receipt                `json:"receipt"`
 	ReceiptProof     *contracts.ProofBundle           `json:"receiptProof,omitempty"`
-	Citations        map[string]AuditFragmentEvidence `json:"citations,omitempty"`
-	Rules            map[string]AuditFragmentEvidence `json:"rules,omitempty"`
+	Citations        map[string]AuditFragmentEvidence  `json:"citations,omitempty"`
+	PremiseAncestors map[string]AuditFragmentEvidence  `json:"premiseAncestors,omitempty"`
+	Rules            map[string]AuditFragmentEvidence  `json:"rules,omitempty"`
 	PolicyFragment   *AuditFragmentEvidence           `json:"policyFragment,omitempty"`
 	PolicyDAGRoot    string                           `json:"policyDagRoot,omitempty"`
 	PolicyPrincipal  policy.Principal                 `json:"policyPrincipal,omitempty"`
@@ -108,9 +112,11 @@ type AuditBundleVerification struct {
 	CitationsDraft      int    `json:"citationsDraft,omitempty"`
 	RulesVerified       int    `json:"rulesVerified"`
 	DerivationsVerified int    `json:"derivationsVerified"`
-	PolicyDAGVerified   int    `json:"policyDagVerified"`
-	RevocationsVerified int    `json:"revocationsVerified"`
-	RotationVerified    bool   `json:"rotationVerified,omitempty"`
+	PolicyDAGVerified        int    `json:"policyDagVerified"`
+	RevocationsVerified      int    `json:"revocationsVerified"`
+	PremiseAncestorsVerified int    `json:"premiseAncestorsVerified,omitempty"`
+	ClaimProofsVerified      int    `json:"claimProofsVerified,omitempty"`
+	RotationVerified         bool   `json:"rotationVerified,omitempty"`
 	TruthNote           string `json:"truthNote"`
 }
 
@@ -323,12 +329,22 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 		TruthNote:       reasoning.TruthNote,
 	}
 	s.attachAuditLawAndReceiptProofs(ctx, &bundle, rec.ShardSeq, rcp, principal)
+	claimIdxByKey := collectCitedClaimIndices(rcp)
 	for _, ref := range rcp.FragmentRefs {
-		ev, err := s.buildAuditFragmentEvidence(ctx, ref, principal, opts.AllowUnanchored)
+		key := refKeyStr(ref)
+		if _, exists := bundle.Citations[key]; exists {
+			continue
+		}
+		ev, err := s.buildAuditFragmentEvidence(ctx, ref.BaseRef(), principal, opts.AllowUnanchored)
 		if err != nil {
 			return nil, err
 		}
-		key := refKeyStr(ref)
+		if idxs := claimIdxByKey[key]; len(idxs) > 0 && !ev.UnanchoredDraft {
+			if fp, fpErr := s.ProveFragmentClaimsAuthorized(ctx, ref.Shard, ref.Seq, idxs, principal); fpErr == nil && fp != nil && fp.Proof != nil {
+				ev.ClaimProof = fp.Proof
+				ev.DisclosedOpenings = fp.DisclosedClaims
+			}
+		}
 		bundle.Citations[key] = ev
 		if dagProof, pErr := s.ProvePolicyAuthorization(principal, "read", policy.Resource{
 			Type:      "Fragment",
@@ -340,6 +356,9 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 		}); pErr == nil && dagProof != nil {
 			bundle.PolicyDAGProofs[key] = dagProof
 		}
+	}
+	if err := s.populateAuditPremiseAncestors(ctx, &bundle, principal, opts.AllowUnanchored); err != nil {
+		return nil, err
 	}
 	if err := s.populateAuditRuleEvidence(ctx, &bundle, rcp, principal, opts.AllowUnanchored); err != nil {
 		return nil, err
@@ -418,7 +437,179 @@ func pad32Zero(b []byte) []byte {
 	return make([]byte, 32)
 }
 
-func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
+const maxAuditPremiseAncestors = 64
+
+func collectCitedClaimIndices(rcp *reasoning.Receipt) map[string][]int {
+	if rcp == nil {
+		return nil
+	}
+	byKey := make(map[string]map[int]bool)
+	add := func(shard string, seq int64, sel reasoning.ClaimSelector) {
+		if !sel.HasIndex() || shard == "" || seq <= 0 {
+			return
+		}
+		k := fmt.Sprintf("%s#%d", shard, seq)
+		if byKey[k] == nil {
+			byKey[k] = make(map[int]bool)
+		}
+		byKey[k][sel.Index()] = true
+	}
+	for _, ref := range rcp.FragmentRefs {
+		add(ref.Shard, ref.Seq, ref.Claim)
+	}
+	for _, gc := range rcp.GroundedClaims {
+		for _, ref := range gc.Cites {
+			add(ref.Shard, ref.Seq, ref.Claim)
+		}
+		for _, q := range gc.Quotes {
+			add(q.Shard, q.Seq, q.Claim)
+		}
+	}
+	if len(byKey) == 0 {
+		return nil
+	}
+	out := make(map[string][]int, len(byKey))
+	for k, set := range byKey {
+		idxs := make([]int, 0, len(set))
+		for idx := range set {
+			idxs = append(idxs, idx)
+		}
+		out[k] = idxs
+	}
+	return out
+}
+
+func (s *Service) buildAuditAncestorEvidence(ctx context.Context, shard string, seq int64, principal policy.Principal, allowUnanchored bool) (AuditFragmentEvidence, error) {
+	f, err := s.db.GetFragment(shard, seq)
+	if err != nil || f.Forgotten {
+		return AuditFragmentEvidence{}, fmt.Errorf("memory: premise ancestor %s#%d missing or forgotten", shard, seq)
+	}
+	unanchored := f.BatchN < 0
+	pb, err := s.proveFragmentForAuditBundle(ctx, reasoning.FragmentRef{Shard: shard, Seq: seq}, principal, unanchored, allowUnanchored)
+	if err != nil {
+		return AuditFragmentEvidence{}, err
+	}
+	var ctHashHex string
+	if len(f.Ciphertext) > 0 {
+		ctHashHex = core.ToHex(core.ComputeEH(f.Ciphertext))
+	}
+	isPrivate := f.LatticeEpoch > 0 || f.BorgGroup != ""
+	ev := AuditFragmentEvidence{
+		Shard:            f.Shard,
+		Seq:              f.Seq,
+		Level:            f.Level,
+		Class:            f.Class,
+		Distilled:        f.Distilled,
+		HDP:              f.HDP,
+		Leaf:             f.Leaf,
+		MPERoot:          f.MPERoot,
+		ContentSHA256:    f.ContentSHA256,
+		CiphertextSHA256: ctHashHex,
+		CommitHash:       f.CommitHash,
+		TransitionHash:   f.TransitionHash,
+		Provenance:       f.Provenance,
+		UnanchoredDraft:  unanchored,
+		Proof:            pb,
+		Authorship:       extractProofTailAuthorship(pb),
+	}
+	if isPrivate {
+		// Preserve zero-plaintext confidentiality on private CLKA/Borg upstream premises while committing
+		// CiphertextSHA256 + HDP + MPERoot + SPV ProofBundle for full offline leaf & DAG verification.
+		ev.RedactedPlaintext = true
+	} else {
+		ev.Data = f.Data
+		ev.AcceptedAtoms = s.collectAcceptedFragmentAtoms(shard, seq, f.Data)
+	}
+	return ev, nil
+}
+
+type auditBFSNode struct {
+	shard string
+	seq   int64
+	prov  []byte
+}
+
+func (s *Service) enqueueAuditPremiseTargets(
+	ctx context.Context,
+	cur auditBFSNode,
+	principal policy.Principal,
+	allowUnanchored bool,
+	visited map[string]bool,
+	ancestors map[string]AuditFragmentEvidence,
+) ([]auditBFSNode, error) {
+	var edges []core.RefinementEdge
+	if prov, pErr := core.ParseProvenance(cur.prov); pErr == nil {
+		edges = prov.Refines
+	}
+	var next []auditBFSNode
+	for _, e := range edges {
+		if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
+			continue
+		}
+		tShard := strings.TrimSpace(e.TargetShard)
+		if tShard == "" {
+			tShard = cur.shard
+		}
+		if IsSystemShard(tShard) {
+			continue
+		}
+		tKey := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
+		if visited[tKey] {
+			continue
+		}
+		visited[tKey] = true
+		if len(ancestors) >= maxAuditPremiseAncestors {
+			break
+		}
+		ancEv, aErr := s.buildAuditAncestorEvidence(ctx, tShard, e.TargetSeq, principal, allowUnanchored)
+		if aErr != nil {
+			return nil, aErr
+		}
+		ancestors[tKey] = ancEv
+		if len(ancEv.Provenance) > 0 {
+			next = append(next, auditBFSNode{shard: ancEv.Shard, seq: ancEv.Seq, prov: ancEv.Provenance})
+		}
+	}
+	return next, nil
+}
+
+func (s *Service) populateAuditPremiseAncestors(ctx context.Context, bundle *AuditBundle, principal policy.Principal, allowUnanchored bool) error {
+	if bundle == nil || len(bundle.Citations) == 0 {
+		return nil
+	}
+	visited := make(map[string]bool, len(bundle.Citations))
+	var queue []auditBFSNode
+	for k, ev := range bundle.Citations {
+		visited[k] = true
+		if len(ev.Provenance) > 0 {
+			queue = append(queue, auditBFSNode{shard: ev.Shard, seq: ev.Seq, prov: ev.Provenance})
+		}
+	}
+	ancestors := make(map[string]AuditFragmentEvidence)
+	for len(queue) > 0 && len(ancestors) < maxAuditPremiseAncestors {
+		cur := queue[0]
+		queue = queue[1:]
+		next, err := s.enqueueAuditPremiseTargets(ctx, cur, principal, allowUnanchored, visited, ancestors)
+		if err != nil {
+			return err
+		}
+		queue = append(queue, next...)
+	}
+	if len(ancestors) > 0 {
+		bundle.PremiseAncestors = ancestors
+	}
+	return nil
+}
+
+func recomputeAuditEvidenceLeafWithPolicy(ev AuditFragmentEvidence, allowRedactedPlaintext bool) (string, error) {
+	if ev.RedactedPlaintext {
+		if !allowRedactedPlaintext {
+			return "", fmt.Errorf("fragment %s#%d redactedPlaintext is forbidden on direct citations/rules", ev.Shard, ev.Seq)
+		}
+		if strings.TrimSpace(ev.CiphertextSHA256) == "" || len(ev.Data) > 0 {
+			return "", fmt.Errorf("fragment %s#%d invalid redactedPlaintext ancestor envelope", ev.Shard, ev.Seq)
+		}
+	}
 	hdpBytes, err := hex.DecodeString(strings.TrimSpace(ev.HDP))
 	if err != nil || len(hdpBytes) != 32 {
 		return "", fmt.Errorf("fragment %s#%d invalid 32-byte HDP", ev.Shard, ev.Seq)
@@ -426,7 +617,7 @@ func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
 	if ev.UnanchoredDraft && len(ev.Provenance) == 0 {
 		return "", fmt.Errorf("fragment %s#%d unanchored draft missing signed provenance", ev.Shard, ev.Seq)
 	}
-	if len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
+	if !ev.RedactedPlaintext && len(ev.Provenance) > 0 && !core.VerifyHDP(ev.Data, ev.Provenance, hdpBytes) {
 		return "", fmt.Errorf("fragment %s#%d plaintext/provenance HDP verification failed", ev.Shard, ev.Seq)
 	}
 	mpeBytes, err := hex.DecodeString(strings.TrimSpace(ev.MPERoot))
@@ -436,7 +627,7 @@ func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
 	contentB, _ := hex.DecodeString(ev.ContentSHA256)
 	commitB, _ := hex.DecodeString(ev.CommitHash)
 	transB, _ := hex.DecodeString(ev.TransitionHash)
-	if len(contentB) == 32 && !core.EqualBytes(core.SHA256(ev.Data), contentB) {
+	if !ev.RedactedPlaintext && len(contentB) == 32 && !core.EqualBytes(core.SHA256(ev.Data), contentB) {
 		return "", fmt.Errorf("fragment %s#%d decrypted data SHA-256 mismatches ContentSHA256", ev.Shard, ev.Seq)
 	}
 	ehBytes := core.ComputeEH(nil)
@@ -445,7 +636,7 @@ func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
 		if ehErr != nil || len(decodedEH) != 32 {
 			return "", fmt.Errorf("fragment %s#%d invalid 32-byte CiphertextSHA256", ev.Shard, ev.Seq)
 		}
-		if len(ev.Provenance) == 0 && len(contentB) != 32 {
+		if !ev.RedactedPlaintext && len(ev.Provenance) == 0 && len(contentB) != 32 {
 			return "", fmt.Errorf("fragment %s#%d encrypted citation missing signed provenance/contentSha256", ev.Shard, ev.Seq)
 		}
 		ehBytes = decodedEH
@@ -461,7 +652,7 @@ func recomputeAuditEvidenceLeaf(ev AuditFragmentEvidence) (string, error) {
 	))), nil
 }
 
-func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions) (string, string, error) {
+func verifyAuditFragmentEvidenceWithPolicy(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions, allowRedactedPlaintext bool) (string, string, error) {
 	if !ev.UnanchoredDraft {
 		if ev.Proof == nil || !strings.EqualFold(ev.Leaf, ev.Proof.Leaf) {
 			return "", "", fmt.Errorf("fragment %s#%d leaf does not match SPV ProofBundle leaf", ev.Shard, ev.Seq)
@@ -469,12 +660,17 @@ func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, 
 	} else if !opts.AllowUnanchored {
 		return "", "", fmt.Errorf("fragment %s#%d is unanchored (pass --offline-structural to accept signed draft)", ev.Shard, ev.Seq)
 	}
-	gotLeaf, err := recomputeAuditEvidenceLeaf(ev)
+	gotLeaf, err := recomputeAuditEvidenceLeafWithPolicy(ev, allowRedactedPlaintext)
 	if err != nil {
 		return "", "", err
 	}
 	if !strings.EqualFold(gotLeaf, ev.Leaf) {
 		return "", "", fmt.Errorf("fragment %s#%d recomputed Leaf mismatch", ev.Shard, ev.Seq)
+	}
+	if ev.ClaimProof != nil {
+		if err := verifyAuditEvidenceClaimProofs(ev); err != nil {
+			return "", "", fmt.Errorf("fragment %s#%d %w", ev.Shard, ev.Seq, err)
+		}
 	}
 	anchorState := "draft"
 	if !ev.UnanchoredDraft {
@@ -495,6 +691,121 @@ func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, 
 		}
 	}
 	return txt, anchorState, nil
+}
+
+func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions) (string, string, error) {
+	return verifyAuditFragmentEvidenceWithPolicy(ctx, ev, opts, false)
+}
+
+func verifyAuditEvidenceClaimProofs(ev AuditFragmentEvidence) error {
+	if ev.ClaimProof == nil {
+		return nil
+	}
+	if err := core.VerifySelectiveDisclosure(ev.MPERoot, ev.ClaimProof); err != nil {
+		return fmt.Errorf("selective MPE claim proof failed: %w", err)
+	}
+	fieldByKey := make(map[string]core.DisclosedField, len(ev.ClaimProof.Fields))
+	for _, f := range ev.ClaimProof.Fields {
+		fieldByKey[f.Key] = f
+	}
+	for _, op := range ev.DisclosedOpenings {
+		key := core.MPEClaimKey(op.Claim.Index)
+		df, ok := fieldByKey[key]
+		if !ok {
+			return fmt.Errorf("missing MPE disclosed field %s for opening", key)
+		}
+		if err := core.VerifyDisclosedClaimField(df, op.Claim, op.BlindingTokenHex); err != nil {
+			return err
+		}
+		if !ev.RedactedPlaintext && len(ev.Data) > 0 && op.Claim.EndOffset > op.Claim.StartOffset {
+			if op.Claim.StartOffset < 0 || op.Claim.EndOffset > len(ev.Data) ||
+				string(ev.Data[op.Claim.StartOffset:op.Claim.EndOffset]) != op.Claim.Text {
+				return fmt.Errorf("disclosed claim %d span mismatches fragment plaintext", op.Claim.Index)
+			}
+		}
+	}
+	return nil
+}
+
+func verifySingleNodePremiseEdge(nodeKey string, ev AuditFragmentEvidence, e core.RefinementEdge, allNodes map[string]AuditFragmentEvidence, requireAncestors bool) error {
+	if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
+		return nil
+	}
+	tShard := strings.TrimSpace(e.TargetShard)
+	if tShard == "" {
+		tShard = ev.Shard
+	}
+	if IsSystemShard(tShard) {
+		return nil
+	}
+	tKey := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
+	tgt, present := allNodes[tKey]
+	if !present {
+		if requireAncestors || e.Kind == core.RefinementDerivedFrom {
+			return fmt.Errorf("node %s missing committed AORG premise ancestor %s in AuditBundle", nodeKey, tKey)
+		}
+		return nil
+	}
+	if e.TargetHDP != "" && !strings.EqualFold(e.TargetHDP, tgt.HDP) {
+		return fmt.Errorf("node %s edge to %s TargetHDP mismatch", nodeKey, tKey)
+	}
+	if e.TargetLeaf != "" && !strings.EqualFold(e.TargetLeaf, tgt.Leaf) {
+		return fmt.Errorf("node %s edge to %s TargetLeaf mismatch", nodeKey, tKey)
+	}
+	if e.TargetClaim != nil && e.TargetClaimHash != "" && !tgt.RedactedPlaintext && len(tgt.Data) > 0 {
+		tgtClaims := core.SegmentAtomicClaims(string(tgt.Data))
+		cIdx := *e.TargetClaim
+		if cIdx < 0 || cIdx >= len(tgtClaims) || !strings.EqualFold(tgtClaims[cIdx].ClaimHash, e.TargetClaimHash) {
+			return fmt.Errorf("node %s edge to %s#%d TargetClaimHash mismatch", nodeKey, tKey, cIdx)
+		}
+	}
+	return nil
+}
+
+func resolveOfflineCitedFactInfo(ev AuditFragmentEvidence, ref reasoning.FragmentRef, baseInfo verifiedFactInfo) (verifiedFactInfo, bool) {
+	if !ref.Claim.HasIndex() {
+		return baseInfo, true
+	}
+	claimTxt, okC := extractOfflineAuditClaimText(ev, ref)
+	if !okC {
+		return verifiedFactInfo{}, false
+	}
+	if ev.Proof != nil {
+		if bh := extractBlockHeightFromBEEF(ev.Proof.AnchorBEEF); bh > 0 {
+			claimTxt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, 0), claimTxt)
+		}
+	}
+	return verifiedFactInfo{text: claimTxt, hdp: ev.HDP}, true
+}
+
+func verifyAuditPremiseAncestryOffline(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) error {
+	allNodes := make(map[string]AuditFragmentEvidence, len(bundle.Citations)+len(bundle.PremiseAncestors))
+	for k, ev := range bundle.Citations {
+		allNodes[k] = ev
+	}
+	for k, ancEv := range bundle.PremiseAncestors {
+		if _, _, err := verifyAuditFragmentEvidenceWithPolicy(ctx, ancEv, opts, true); err != nil {
+			return fmt.Errorf("premise ancestor %s: %w", k, err)
+		}
+		allNodes[k] = ancEv
+		out.PremiseAncestorsVerified++
+	}
+	requireAncestors := len(bundle.PremiseAncestors) > 0
+	for k, ev := range allNodes {
+		if len(ev.Provenance) == 0 {
+			continue
+		}
+		prov, err := core.ParseProvenance(ev.Provenance)
+		if err != nil {
+			return fmt.Errorf("node %s invalid provenance: %w", k, err)
+		}
+		for _, e := range prov.Refines {
+			if err := verifySingleNodePremiseEdge(k, ev, e, allNodes, requireAncestors); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // VerifyAuditBundle verifies an §16 AuditBundle completely offline without any SQLite store:
@@ -669,25 +980,43 @@ func verifyAuditCitationsRulesAndClaims(
 		return out, nil
 	}
 	factsByRef := make(map[reasoning.FragmentRef]verifiedFactInfo, len(bundle.Citations))
+	verifiedEvByKey := make(map[string]verifiedFactInfo, len(bundle.Citations))
 	for _, ref := range bundle.Receipt.FragmentRefs {
-		ev, ok := bundle.Citations[refKeyStr(ref)]
+		key := refKeyStr(ref)
+		ev, ok := bundle.Citations[key]
 		if !ok {
 			return fail(fmt.Sprintf("missing citation %s#%d in AuditBundle", ref.Shard, ref.Seq))
 		}
-		txt, anchorState, err := verifyAuditFragmentEvidence(ctx, ev, opts)
-		if err != nil {
-			return fail(err.Error())
+		baseInfo, already := verifiedEvByKey[key]
+		if !already {
+			txt, anchorState, err := verifyAuditFragmentEvidence(ctx, ev, opts)
+			if err != nil {
+				return fail(err.Error())
+			}
+			switch anchorState {
+			case "mined":
+				out.CitationsMined++
+			case "broadcast":
+				out.CitationsBroadcast++
+			case "draft":
+				out.CitationsDraft++
+			}
+			if ev.ClaimProof != nil {
+				out.ClaimProofsVerified += len(ev.DisclosedOpenings)
+			}
+			baseInfo = verifiedFactInfo{text: txt, hdp: ev.HDP}
+			verifiedEvByKey[key] = baseInfo
+			factsByRef[ref.BaseRef()] = baseInfo
+			out.CitationsVerified++
 		}
-		switch anchorState {
-		case "mined":
-			out.CitationsMined++
-		case "broadcast":
-			out.CitationsBroadcast++
-		case "draft":
-			out.CitationsDraft++
+		resolvedInfo, okInfo := resolveOfflineCitedFactInfo(ev, ref, baseInfo)
+		if !okInfo {
+			return fail(fmt.Sprintf("citation %s claim index out of bounds or hash mismatch", ref.String()))
 		}
-		factsByRef[ref] = verifiedFactInfo{text: txt, hdp: ev.HDP}
-		out.CitationsVerified++
+		factsByRef[ref] = resolvedInfo
+	}
+	if err := verifyAuditPremiseAncestryOffline(ctx, bundle, opts, out); err != nil {
+		return fail(err.Error())
 	}
 
 	ruleHashesByRef := make(map[reasoning.FragmentRef]map[string]bool, len(bundle.Rules))
@@ -796,4 +1125,32 @@ func verifyAuditDerivationsOffline(
 		out.DerivationsVerified++
 	}
 	return nil
+}
+
+func extractOfflineAuditClaimText(ev AuditFragmentEvidence, ref reasoning.FragmentRef) (string, bool) {
+	if !ref.Claim.HasIndex() {
+		return string(ev.Data), true
+	}
+	idx := ref.Claim.Index()
+	for _, op := range ev.DisclosedOpenings {
+		if op.Claim.Index == idx {
+			if ref.ClaimHash != "" && !strings.EqualFold(ref.ClaimHash, op.Claim.ClaimHash) {
+				return "", false
+			}
+			txt := op.Claim.Text
+			if op.Claim.Literal != "" && !strings.Contains(txt, op.Claim.Literal) {
+				txt = strings.TrimRight(txt, "\n") + "\n" + op.Claim.Literal
+			}
+			return txt, true
+		}
+	}
+	claims := core.SegmentAtomicClaims(string(ev.Data))
+	if idx < 0 || idx >= len(claims) {
+		return "", false
+	}
+	c := claims[idx]
+	if ref.ClaimHash != "" && !strings.EqualFold(ref.ClaimHash, c.ClaimHash) {
+		return "", false
+	}
+	return c.Text, true
 }

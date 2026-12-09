@@ -275,6 +275,9 @@ func (a *App) collectHubTelemetry(ctx context.Context, forceProbe bool, localSpo
 func (a *App) scrapeCatalogMetrics(ctx context.Context, catalog []discovery.HubCatalogEntry) map[string]hubMetricsSnapshot {
 	urls := make([]string, 0, len(catalog))
 	for _, c := range catalog {
+		if !c.Reachable || c.NetworkMismatch {
+			continue
+		}
 		if norm, ok := normalizeHubOriginURL(c.URL); ok {
 			urls = append(urls, norm)
 		}

@@ -320,7 +320,7 @@ func (tb *Toolbox) toolHandlers() map[string]func(context.Context, json.RawMessa
 func (tb *Toolbox) Call(ctx context.Context, name string, rawArgs json.RawMessage) (any, error) {
 	cc := CallerContextFor(ctx, policy.Principal{})
 	if !tb.IsAllowedTool(name) && !cc.IsOperator {
-		return nil, fmt.Errorf("tool %q is disabled under profile %q (set NEKTAR_TOOL_PROFILE=operator to enable)", name, tb.profile)
+		return nil, fmt.Errorf("%w: tool %q is disabled under profile %q (set NEKTAR_TOOL_PROFILE=operator to enable)", errToolForbidden, name, tb.profile)
 	}
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage(`{}`)

@@ -36,6 +36,11 @@ type GroundedAnswerInput struct {
 	AutoAnchor        bool                               `json:"autoAnchor,omitempty"`
 	PrivateMode       bool                      `json:"privateMode,omitempty"` // redact cited fragments & attach BN254 PLONK ZKAttestation
 	ZKClearance       *ZKClearanceInput         `json:"zkClearance,omitempty"`
+	PersistDerived    bool                      `json:"persistDerived,omitempty"` // when true (or DerivedMemory != ""), commit verified answer as a 'derived' AORG vertex
+	DerivedMemory     string                    `json:"derivedMemory,omitempty"`  // target Memory for derived AORG vertex (defaults to single cited Memory or "default")
+	DerivedBranch     string                    `json:"derivedBranch,omitempty"`  // optional target branch (default "main")
+	DerivedPath       string                    `json:"derivedPath,omitempty"`    // optional path (default "derived/<receiptHash12>.md")
+	DerivedPublic     bool                      `json:"derivedPublic,omitempty"`  // default false (CLKA-encrypted at rest)
 }
 
 // GroundedAnswerResult carries the grounded answer text and auditable receipt footer.
@@ -56,6 +61,8 @@ type GroundedAnswerResult struct {
 	Report           *reasoning.GroundingReport `json:"report"`
 	Receipt          *reasoning.Receipt         `json:"receipt,omitempty"`
 	AnchorTxID       string                     `json:"anchorTxid,omitempty"`
+	TruthNote        string                     `json:"truthNote,omitempty"`
+	DerivedVertex    *RememberResult            `json:"derivedVertex,omitempty"`
 }
 
 // verifyStoredFragmentLeaf checks that r's stored Leaf cryptographically matches unified core.ComputeLeaf.
@@ -343,16 +350,20 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if err != nil || r.Forgotten {
 		return false, "", ""
 	}
-	m, cached := gf.supCache[ref.Shard]
-	if !cached {
-		m = gf.svc.CollectSupersededSeqs(ref.Shard)
-		gf.supCache[ref.Shard] = m
-	}
-	if m[ref.Seq] > 0 {
-		return false, "", ""
-	}
-	if contra, _ := gf.svc.HasUnresolvedContradiction(ref.Shard, ref.Seq); contra {
-		return false, "", ""
+	val := gf.svc.EvaluateFragmentValidity(ref.Shard, ref.Seq)
+	if ref.Claim.HasIndex() {
+		if val.IsClaimInvalid(ref.Claim.Index()) {
+			return false, "", ""
+		}
+	} else {
+		m, cached := gf.supCache[ref.Shard]
+		if !cached {
+			m = gf.svc.CollectSupersededSeqs(ref.Shard)
+			gf.supCache[ref.Shard] = m
+		}
+		if m[ref.Seq] > 0 || val.FragmentInvalid() {
+			return false, "", ""
+		}
 	}
 	dec, err := gf.svc.AuthorizeAction(gf.principal, "read", policy.Resource{
 		Type:  "Fragment",
@@ -384,6 +395,10 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	if !ok {
 		return false, "", ""
 	}
+	filteredPlain, okClaim := gf.svc.filterPlaintextForClaimRef(r, pt, ref, val)
+	if !okClaim {
+		return false, "", ""
+	}
 	if !r.Public || r.Level > 0 || r.BorgGroup != "" || r.LatticeEpoch > 0 {
 		gf.hasPrivateCite = true
 	}
@@ -393,8 +408,11 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 			quarantineFacts = true
 		}
 	}
-	sanitizedPT := reasoning.SanitizeFragmentTextForMangle(string(pt), quarantineFacts)
-	fullText := gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, sanitizedPT)
+	sanitizedPT := reasoning.SanitizeFragmentTextForMangle(filteredPlain, quarantineFacts)
+	fullText := sanitizedPT
+	if !ref.Claim.HasIndex() {
+		fullText = gf.svc.appendAcceptedEdgeAtoms(ref.Shard, ref.Seq, sanitizedPT)
+	}
 	if bh, tc := gf.svc.resolveFragmentConsensusTime(r.Shard, r.BatchN); bh > 0 {
 		fullText = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, fullText)
 		if tc > gf.maxConsensusTime {
@@ -560,6 +578,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 			ReceiptStatus:    status,
 			UngroundedReason: reason,
 			Report:           report,
+			TruthNote:        reasoning.TruthNote,
 		}, nil
 	}
 
@@ -610,23 +629,86 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	refLinkedAnswer := BuildReferenceLinkedAnswer(answer, spans, sources, verifyURL)
 	traceText := BuildReasoningTraceText(report, sources, verifyURL, in.PrivateMode)
 
+	derivedVertex, dErr := s.maybePersistGroundedDerivedVertex(ctx, in, rcp.FragmentRefs, tok, callerPub, principal)
+	if dErr != nil {
+		return nil, dErr
+	}
+
 	return &GroundedAnswerResult{
 		Answer:          answer,
 		LinkedAnswer:    linkedAnswer,
 		RefLinkedAnswer: refLinkedAnswer,
 		TraceText:       traceText,
-		Sources:       sources,
-		VerifiedSpans: spans,
-		Ungrounded:    false,
-		ReceiptStatus: "ok",
-		ReceiptHash:   rcpHash,
-		ReceiptToken:  tok,
-		VerifyURL:     verifyURL,
-		Footer:        footer,
-		Report:        report,
-		Receipt:       &rcp,
-		AnchorTxID:    anchorTxID,
+		Sources:         sources,
+		VerifiedSpans:   spans,
+		Ungrounded:      false,
+		ReceiptStatus:   "ok",
+		ReceiptHash:     rcpHash,
+		ReceiptToken:    tok,
+		VerifyURL:       verifyURL,
+		Footer:          footer,
+		Report:          report,
+		Receipt:         &rcp,
+		AnchorTxID:      anchorTxID,
+		TruthNote:       reasoning.TruthNote,
+		DerivedVertex:   derivedVertex,
 	}, nil
+}
+
+func resolveDefaultDerivedMemory(explicit string, refs []reasoning.FragmentRef) string {
+	if target := strings.TrimSpace(explicit); target != "" {
+		return target
+	}
+	target := ""
+	for _, ref := range refs {
+		if IsSystemShard(ref.Shard) || IsPrivilegedSchemaShard(ref.Shard) {
+			continue
+		}
+		if target == "" {
+			target = ref.Shard
+		} else if target != ref.Shard {
+			return "default"
+		}
+	}
+	if target == "" {
+		return "default"
+	}
+	return target
+}
+
+func (s *Service) maybePersistGroundedDerivedVertex(
+	ctx context.Context,
+	in GroundedAnswerInput,
+	refs []reasoning.FragmentRef,
+	tok, callerPub string,
+	principal policy.Principal,
+) (*RememberResult, error) {
+	if in.PrivateMode || (!in.PersistDerived && strings.TrimSpace(in.DerivedMemory) == "") {
+		return nil, nil
+	}
+	targetMem := resolveDefaultDerivedMemory(in.DerivedMemory, refs)
+	derivedPath := strings.TrimSpace(in.DerivedPath)
+	if derivedPath == "" {
+		shortH, _ := reasoning.ParseReceiptToken(tok)
+		if len(shortH) > 12 {
+			shortH = shortH[:12]
+		}
+		derivedPath = fmt.Sprintf("derived/%s.md", shortH)
+	}
+	remRes, remErr := s.Remember(ctx, RememberInput{
+		Shard:       targetMem,
+		Branch:      in.DerivedBranch,
+		Path:        derivedPath,
+		FromReceipt: tok,
+		Public:      in.DerivedPublic,
+		AutoAnchor:  in.AutoAnchor,
+		CallerPub:   callerPub,
+		Principal:   &principal,
+	})
+	if remErr != nil {
+		return nil, fmt.Errorf("memory: persist derived AORG vertex: %w", remErr)
+	}
+	return remRes, nil
 }
 
 func formatVerifyURL(base, tok string) string {
@@ -895,6 +977,42 @@ func (s *Service) checkJointCitationConsistency(
 	return nil
 }
 
+func (s *Service) recordCitationRefValidity(
+	ref reasoning.FragmentRef,
+	val FragmentValidity,
+	maxBlockHeight int64,
+	supCache map[string]map[int64]int64,
+	out *ReceiptVerification,
+) {
+	if ref.Claim.HasIndex() {
+		if supBy, okSup := val.IsClaimSuperseded(ref.Claim.Index()); okSup {
+			out.CitationsSuperseded++
+			out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s->%s", ref.String(), supBy))
+		}
+		if contraBy, okCon := val.IsClaimContradicted(ref.Claim.Index()); okCon {
+			out.CitationsContradicted++
+			out.ContradictedRefs = append(out.ContradictedRefs, contraBy)
+		}
+		return
+	}
+	m, cached := supCache[ref.Shard]
+	if !cached {
+		m = s.CollectSupersededSeqsAtHeight(ref.Shard, maxBlockHeight)
+		supCache[ref.Shard] = m
+	}
+	if newerSeq := m[ref.Seq]; newerSeq > 0 {
+		out.CitationsSuperseded++
+		out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s#%d->#%d", ref.Shard, ref.Seq, newerSeq))
+	} else if val.FragmentSupersededBy != "" {
+		out.CitationsSuperseded++
+		out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s#%d->%s", ref.Shard, ref.Seq, val.FragmentSupersededBy))
+	}
+	if val.FragmentContradicted != "" {
+		out.CitationsContradicted++
+		out.ContradictedRefs = append(out.ContradictedRefs, val.FragmentContradicted)
+	}
+}
+
 func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reasoning.Receipt, maxBlockHeight int64, out *ReceiptVerification) map[reasoning.FragmentRef]verifiedFactInfo {
 	spvMemos := make(map[recallBatchKey]*contracts.AnchorBatchMemo)
 	supCache := make(map[string]map[int64]int64)
@@ -929,27 +1047,17 @@ func (s *Service) verifyReceiptCitationsAtHeight(ctx context.Context, rcp *reaso
 			out.CitationsInvalid++
 			continue
 		}
+		val := s.EvaluateFragmentValidityAtHeight(ref.Shard, ref.Seq, maxBlockHeight)
+		s.recordCitationRefValidity(ref, val, maxBlockHeight, supCache, out)
 		if pt, ok := s.openFragmentPlaintext(ctx, f, openOpts); ok {
-			rawTxt := string(pt)
-			plaintexts[ref] = rawTxt
-			txt := rawTxt
-			if bh, tc := s.resolveFragmentConsensusTime(ref.Shard, f.BatchN); bh > 0 {
-				txt = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, txt)
+			if filteredTxt, okClaim := s.filterPlaintextForClaimRef(f, pt, ref, val); okClaim {
+				plaintexts[ref] = filteredTxt
+				txt := filteredTxt
+				if bh, tc := s.resolveFragmentConsensusTime(ref.Shard, f.BatchN); bh > 0 {
+					txt = reasoning.AppendConsensusTimeAtoms(ref, bh, tc, txt)
+				}
+				factPlaintextByRef[ref] = verifiedFactInfo{text: txt, hdp: f.HDP}
 			}
-			factPlaintextByRef[ref] = verifiedFactInfo{text: txt, hdp: f.HDP}
-		}
-		m, cached := supCache[ref.Shard]
-		if !cached {
-			m = s.CollectSupersededSeqsAtHeight(ref.Shard, maxBlockHeight)
-			supCache[ref.Shard] = m
-		}
-		if newerSeq := m[ref.Seq]; newerSeq > 0 {
-			out.CitationsSuperseded++
-			out.SupersededRefs = append(out.SupersededRefs, fmt.Sprintf("%s#%d->#%d", ref.Shard, ref.Seq, newerSeq))
-		}
-		if contra, reason := s.HasUnresolvedContradictionAtHeight(ref.Shard, ref.Seq, maxBlockHeight); contra {
-			out.CitationsContradicted++
-			out.ContradictedRefs = append(out.ContradictedRefs, reason)
 		}
 		if f.BatchN < 0 {
 			continue
@@ -1259,38 +1367,25 @@ func (s *Service) VerifyReceiptAtHeight(ctx context.Context, tokenOrHash string,
 	return out, nil
 }
 
-// OnRevision traverses the full unbounded transitive refinement/supersession descendant closure of (shard, seq),
-// reconciles any invalidated receipts by appending signed withdrawal vertices into __receipts__, and returns all impacted receipt hashes.
+// OnRevision traverses the full unbounded transitive cross-shard AORG descendant closure of (shard, seq)
+// via SQLite aorg_edges, reconciles any invalidated receipts by appending signed withdrawal vertices into
+// __receipts__, and returns all citing receipt hashes in the affected subgraph.
 func (s *Service) OnRevision(ctx context.Context, shard string, seq int64) ([]string, error) {
-	children := make(map[int64][]int64)
-	if frags, err := s.db.ListFragments(shard); err == nil {
-		for _, f := range frags {
-			if f.Forgotten {
-				continue
-			}
-			if f.Supersedes > 0 {
-				children[f.Supersedes] = append(children[f.Supersedes], f.Seq)
-			}
-			if len(f.Provenance) > 0 {
-				if prov, pErr := core.ParseProvenance(f.Provenance); pErr == nil {
-					for _, e := range prov.Refines {
-						if (e.TargetShard == "" || e.TargetShard == shard) && e.TargetSeq > 0 {
-							children[e.TargetSeq] = append(children[e.TargetSeq], f.Seq)
-						}
-					}
-				}
-			}
-		}
+	type coord struct {
+		shard string
+		seq   int64
 	}
-	visited := map[int64]bool{seq: true}
-	queue := []int64{seq}
+	startKey := fmt.Sprintf("%s#%d", shard, seq)
+	visited := map[string]bool{startKey: true}
+	queue := []coord{{shard: shard, seq: seq}}
 	seenReceipts := make(map[string]bool)
 	var out []string
+
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
-		rcps, err := s.db.CitingReceipts(shard, cur)
-		if err != nil && cur == seq {
+		rcps, err := s.db.CitingReceipts(cur.shard, cur.seq)
+		if err != nil && cur.shard == shard && cur.seq == seq {
 			return nil, err
 		}
 		for _, rh := range rcps {
@@ -1299,10 +1394,20 @@ func (s *Service) OnRevision(ctx context.Context, shard string, seq int64) ([]st
 				out = append(out, rh)
 			}
 		}
-		for _, ch := range children[cur] {
-			if !visited[ch] {
-				visited[ch] = true
-				queue = append(queue, ch)
+		var curHDP string
+		if f, fErr := s.db.GetFragment(cur.shard, cur.seq); fErr == nil {
+			curHDP = f.HDP
+		}
+		if children, cErr := s.db.ListAORGChildren(cur.shard, cur.seq, curHDP); cErr == nil {
+			for _, ch := range children {
+				if IsSystemShard(ch.FromShard) {
+					continue
+				}
+				k := fmt.Sprintf("%s#%d", ch.FromShard, ch.FromSeq)
+				if !visited[k] {
+					visited[k] = true
+					queue = append(queue, coord{shard: ch.FromShard, seq: ch.FromSeq})
+				}
 			}
 		}
 	}

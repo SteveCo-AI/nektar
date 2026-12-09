@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,64 @@ import (
 	"github.com/kryptokrates/nektar/internal/zk/ceremony"
 )
 
+type repeatableStringFlag []string
+
+func (f *repeatableStringFlag) String() string { return strings.Join(*f, ",") }
+func (f *repeatableStringFlag) Set(v string) error {
+	*f = append(*f, v)
+	return nil
+}
+
+// parseCLIAORGEdgeRef parses "<memory>#<seq>[#<claim>][:<kind>]" (or "#<seq>[#<claim>][:<kind>]" using defaultMem).
+func parseCLIAORGEdgeRef(raw, defaultMem string, defaultKind core.RefinementKind) (core.RefinementEdge, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return core.RefinementEdge{}, errors.New("empty edge reference")
+	}
+	kind := defaultKind
+	if colon := strings.LastIndexByte(s, ':'); colon > 0 {
+		cand := core.RefinementKind(strings.ToLower(strings.TrimSpace(s[colon+1:])))
+		if core.ValidRefinementKind(cand) {
+			kind = cand
+			s = strings.TrimSpace(s[:colon])
+		}
+	}
+	parts := strings.Split(s, "#")
+	var memName string
+	var seqStr, claimStr string
+	switch len(parts) {
+	case 2:
+		memName = strings.TrimSpace(parts[0])
+		seqStr = strings.TrimSpace(parts[1])
+	case 3:
+		memName = strings.TrimSpace(parts[0])
+		seqStr = strings.TrimSpace(parts[1])
+		claimStr = strings.TrimSpace(parts[2])
+	default:
+		return core.RefinementEdge{}, fmt.Errorf("invalid AORG reference %q (want <memory>#<seq>[#<claim>][:<kind>])", raw)
+	}
+	if memName == "" {
+		memName = defaultMem
+	}
+	seq, err := strconv.ParseInt(seqStr, 10, 64)
+	if err != nil || seq <= 0 {
+		return core.RefinementEdge{}, fmt.Errorf("invalid seq in %q", raw)
+	}
+	edge := core.RefinementEdge{
+		TargetShard: memName,
+		TargetSeq:   seq,
+		Kind:        kind,
+	}
+	if claimStr != "" {
+		cIdx, cErr := strconv.Atoi(claimStr)
+		if cErr != nil || cIdx < 0 || cIdx >= core.MaxClaimsPerFragment {
+			return core.RefinementEdge{}, fmt.Errorf("invalid claim index in %q", raw)
+		}
+		edge.TargetClaim = core.IntPtr(cIdx)
+	}
+	return edge, nil
+}
+
 func cmdRemember(args []string) error {
 	for _, a := range args {
 		if a == "-text" || a == "--text" || strings.HasPrefix(a, "-text=") || strings.HasPrefix(a, "--text=") ||
@@ -46,6 +105,16 @@ func cmdRemember(args []string) error {
 	group := fs.String("group", "", "Optional Borg group ID for BRC-369 encryption")
 	publicFlag := fs.Bool("public", false, "Opt out of private-by-default CLKA encryption")
 	anchor := fs.Bool("anchor", false, "Anchor immediately on BSV")
+	fromReceipt := fs.String("from-receipt", "", "Commit verified nektarr1.* receipt as a derived AORG vertex")
+	supersedesSeq := fs.Int64("supersedes", 0, "Supersede prior fragment seq in target memory")
+	contradictsSeq := fs.Int64("contradicts", 0, "Contradict prior fragment seq in target memory")
+	targetClaimIdx := fs.Int("target-claim", -1, "Optional 0-based atomic claim index targeted by -supersedes or -contradicts")
+	var explicitClaims repeatableStringFlag
+	var derivedFromRefs repeatableStringFlag
+	var refineRefs repeatableStringFlag
+	fs.Var(&explicitClaims, "claim", "Explicit atomic claim (repeatable; default: deterministic sentence segmentation)")
+	fs.Var(&derivedFromRefs, "derived-from", "AORG premise reference <memory>#<seq>[#<claim>] (repeatable)")
+	fs.Var(&refineRefs, "refines", "AORG edge reference <memory>#<seq>[#<claim>][:<kind>] (repeatable)")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	asJSON := fs.Bool("json", false, "Emit machine-readable JSON output")
@@ -54,15 +123,55 @@ func cmdRemember(args []string) error {
 		return err
 	}
 	bodyText := strings.TrimSpace(strings.Join(pos, " "))
-	if bodyText == "" {
-		return errors.New("usage: nektar remember \"<fact or decision>\" [-memory <name>] [-public] [-anchor] [--json]")
+	if bodyText == "" && strings.TrimSpace(*fromReceipt) == "" && len(explicitClaims) == 0 && *contradictsSeq <= 0 {
+		return errors.New("usage: nektar remember \"<fact or decision>\" [-memory <name>] [-claim \"...\"] [-from-receipt nektarr1...] [-derived-from mem#seq[#claim]] [-supersedes <seq>] [-target-claim <idx>] [-public] [-anchor] [--json]")
 	}
 	dir := resolveMemoryDataDir(*dataDir, *netName)
 	targetMem := resolveActiveMemory(dir, firstNonEmptyCLI(*memFlag, *shardAlias, *repoAlias))
 	targetBr := resolveActiveBranch(dir, *branch)
 
+	var edges []core.RefinementEdge
+	for _, rawRef := range derivedFromRefs {
+		ed, pErr := parseCLIAORGEdgeRef(rawRef, targetMem, core.RefinementDerivedFrom)
+		if pErr != nil {
+			return pErr
+		}
+		edges = append(edges, ed)
+	}
+	for _, rawRef := range refineRefs {
+		ed, pErr := parseCLIAORGEdgeRef(rawRef, targetMem, core.RefinementRefines)
+		if pErr != nil {
+			return pErr
+		}
+		edges = append(edges, ed)
+	}
+	var targetClaimPtr *int
+	if *targetClaimIdx >= 0 {
+		targetClaimPtr = core.IntPtr(*targetClaimIdx)
+	}
+	if *contradictsSeq > 0 {
+		reason := bodyText
+		if reason == "" {
+			reason = fmt.Sprintf("Operator flagged %s#%d as contradicted", targetMem, *contradictsSeq)
+			bodyText = reason
+		}
+		edges = append(edges, core.RefinementEdge{
+			TargetShard: targetMem,
+			TargetSeq:   *contradictsSeq,
+			TargetClaim: targetClaimPtr,
+			Kind:        core.RefinementContradicts,
+			Reason:      reason,
+		})
+	}
+	var claimSpecs []memory.ClaimSpec
+	for _, ct := range explicitClaims {
+		if trimmed := strings.TrimSpace(ct); trimmed != "" {
+			claimSpecs = append(claimSpecs, memory.ClaimSpec{Text: trimmed})
+		}
+	}
+
 	if info, ok := detectDaemon(*dataDir, *netName); ok {
-		out, cErr := callLiveTool(info, "remember", map[string]any{
+		payload := map[string]any{
 			"memory":        targetMem,
 			"shard":         targetMem,
 			"branch":        targetBr,
@@ -72,7 +181,23 @@ func cmdRemember(args []string) error {
 			"borgGroup":     *group,
 			"public":        *publicFlag,
 			"autoAnchor":    *anchor,
-		})
+		}
+		if len(claimSpecs) > 0 {
+			payload["claims"] = claimSpecs
+		}
+		if strings.TrimSpace(*fromReceipt) != "" {
+			payload["fromReceipt"] = strings.TrimSpace(*fromReceipt)
+		}
+		if len(edges) > 0 {
+			payload["refines"] = edges
+		}
+		if *supersedesSeq > 0 {
+			payload["supersedes"] = *supersedesSeq
+		}
+		if targetClaimPtr != nil {
+			payload["targetClaim"] = *targetClaimPtr
+		}
+		out, cErr := callLiveTool(info, "remember", payload)
 		if cErr != nil {
 			return cErr
 		}
@@ -93,6 +218,11 @@ func cmdRemember(args []string) error {
 		Branch:        targetBr,
 		Path:          strings.TrimSpace(*treePath),
 		Text:          bodyText,
+		Claims:        claimSpecs,
+		FromReceipt:   strings.TrimSpace(*fromReceipt),
+		Refines:       edges,
+		Supersedes:    *supersedesSeq,
+		TargetClaim:   targetClaimPtr,
 		CommitMessage: strings.TrimSpace(*msg),
 		BorgGroup:     *group,
 		Public:        *publicFlag,
@@ -137,8 +267,17 @@ func printRememberHumanSummary(out any, fallbackMem string) error {
 		if txid, _ := anc["txId"].(string); txid != "" {
 			anchorNote = "anchored on BSV tx " + txid
 		}
+	} else if txid, _ := m["anchorTxid"].(string); txid != "" {
+		anchorNote = "anchored on BSV tx " + txid
 	}
-	fmt.Printf("✓ Remembered %s#%d (commit %s, %s, %s)\n", memName, seq, shortCommit, vis, anchorNote)
+	aorgTag := ""
+	if kind, _ := m["aorgKind"].(string); kind != "" {
+		aorgTag = ", " + kind
+	}
+	if claimsArr, ok := m["claims"].([]any); ok && len(claimsArr) > 0 {
+		aorgTag += fmt.Sprintf(", %d claim(s)", len(claimsArr))
+	}
+	fmt.Printf("✓ Remembered %s#%d (commit %s, %s%s, %s)\n", memName, seq, shortCommit, vis, aorgTag, anchorNote)
 	return nil
 }
 
@@ -149,6 +288,7 @@ func cmdProve(args []string) error {
 	memFlag := fs.String("memory", "", "Restrict query resolution to a specific memory")
 	shardAlias := fs.String("shard", "", "Alias for -memory")
 	seqFlag := fs.Int64("seq", 0, "Specific fragment sequence number within -memory")
+	claimFlag := fs.Int("claim", -1, "Optional 0-based atomic claim index within the matched fragment")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override (testnet|main|memory)")
 	allowUnanchored := fs.Bool("allow-unanchored", false, "Allow exporting a signed unanchored draft bundle")
@@ -169,6 +309,9 @@ func cmdProve(args []string) error {
 		Memory:          memFilter,
 		Seq:             *seqFlag,
 		AllowUnanchored: *allowUnanchored,
+	}
+	if *claimFlag >= 0 {
+		reqInput.Claim = core.IntPtr(*claimFlag)
 	}
 	if strings.HasPrefix(target, "nektarr1.") {
 		reqInput.Token = target

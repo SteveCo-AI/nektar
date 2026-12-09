@@ -220,6 +220,9 @@ func appendFragmentTx(tx *sql.Tx, rec FragmentRecord) (FragmentRecord, bool, err
 	if err != nil {
 		return FragmentRecord{}, false, err
 	}
+	if err := indexFragmentAORGEdgesTx(tx, rec); err != nil {
+		return FragmentRecord{}, false, err
+	}
 	if !rec.Forgotten && rec.BorgGroup == "" && rec.LatticeEpoch == 0 && len(rec.Data) > 0 {
 		tags := ExtractIndexTags(rec.Class, rec.OntologyID, rec.Data)
 		if _, err := tx.ExecContext(context.Background(),

@@ -13,9 +13,9 @@ import (
 
 	"github.com/kryptokrates/nektar/internal/bstack"
 	"github.com/kryptokrates/nektar/internal/chain"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
-	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
@@ -143,13 +143,16 @@ func TestMCPMECESurfaceAndTokenBudget(t *testing.T) {
 	gaRes, err := tbMem.ExecGroundedAnswerMECE(ctx, MCPGroundedAnswerInput{
 		Claims: []MCPClaim{{
 			Text:  "Refund cap is $500 under policy v2.3",
-			Cites: []reasoning.FragmentRef{{Shard: "audit", Seq: remRes.Seq}},
-			Quotes: []reasoning.QuoteCite{{
+			Cites: []MCPCite{{Shard: "audit", Seq: remRes.Seq, Claim: core.IntPtr(0)}},
+			Quotes: []MCPQuoteCite{{
 				Quote: "Refund cap is $500 under policy v2.3",
 				Shard: "audit",
 				Seq:   remRes.Seq,
+				Claim: core.IntPtr(0),
 			}},
 		}},
+		PersistDerived: true,
+		DerivedMemory:  "audit-derived",
 	})
 	if err != nil {
 		t.Fatalf("ExecGroundedAnswerMECE: %v", err)

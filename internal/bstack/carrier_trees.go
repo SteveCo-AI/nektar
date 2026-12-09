@@ -370,7 +370,7 @@ func (p *CarrierPostage) scheduleCursorSaveLocked() {
 func (p *CarrierPostage) flushDirtySave() {
 	p.mu.Lock()
 	p.saveTimer = nil
-	if !p.saveDirty || p.cfg.SaveState == nil {
+	if p.closed || !p.saveDirty || p.cfg.SaveState == nil {
 		p.mu.Unlock()
 		return
 	}

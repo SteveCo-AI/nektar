@@ -15,6 +15,7 @@ import (
 type LineageNode struct {
 	Shard          string                `json:"shard"`
 	Seq            int64                 `json:"seq"`
+	AORGKind       core.AORGKind         `json:"aorgKind,omitempty"`
 	HDP            string                `json:"hdp"`
 	Leaf           string                `json:"leaf"`
 	CommitHash     string                `json:"commitHash,omitempty"`
@@ -34,15 +35,18 @@ type LineageNode struct {
 
 // LineageGraphEdge is one verified directed refinement edge in a LineageReport.
 type LineageGraphEdge struct {
-	FromShard  string              `json:"fromShard"`
-	FromSeq    int64               `json:"fromSeq"`
-	ToShard    string              `json:"toShard"`
-	ToSeq      int64               `json:"toSeq"`
-	Kind       core.RefinementKind `json:"kind"`
-	Reason     string              `json:"reason,omitempty"`
-	TargetHDP  string              `json:"targetHdp"`
-	TargetLeaf string              `json:"targetLeaf,omitempty"`
-	Verified   bool                `json:"verified"`
+	FromShard       string              `json:"fromShard"`
+	FromSeq         int64               `json:"fromSeq"`
+	SourceClaim     *int                `json:"sourceClaim,omitempty"`
+	ToShard         string              `json:"toShard"`
+	ToSeq           int64               `json:"toSeq"`
+	TargetClaim     *int                `json:"targetClaim,omitempty"`
+	TargetClaimHash string              `json:"targetClaimHash,omitempty"`
+	Kind            core.RefinementKind `json:"kind"`
+	Reason          string              `json:"reason,omitempty"`
+	TargetHDP       string              `json:"targetHdp"`
+	TargetLeaf      string              `json:"targetLeaf,omitempty"`
+	Verified        bool                `json:"verified"`
 }
 
 // LineageReport returns the verified ancestor & descendant refinement DAG for a fragment.
@@ -103,10 +107,23 @@ func (s *Service) ResolveAndValidateRefinements(defaultShard string, edges []cor
 		e.TargetSeq = target.Seq
 		e.TargetHDP = target.HDP
 		e.TargetLeaf = target.Leaf
+		if e.TargetClaim != nil {
+			if err := s.resolveAndVerifyEdgeTargetClaim(target, &e, i); err != nil {
+				return nil, err
+			}
+		}
 		if err := e.Validate(); err != nil {
 			return nil, fmt.Errorf("memory: refinement edge %d invalid: %w", i, err)
 		}
-		dedupKey := fmt.Sprintf("%s#%d|%s", e.TargetShard, e.TargetSeq, e.Kind)
+		srcClaimKey := -1
+		if e.SourceClaim != nil {
+			srcClaimKey = *e.SourceClaim
+		}
+		tgtClaimKey := -1
+		if e.TargetClaim != nil {
+			tgtClaimKey = *e.TargetClaim
+		}
+		dedupKey := fmt.Sprintf("%s#%d#%d<-%d|%s", e.TargetShard, e.TargetSeq, tgtClaimKey, srcClaimKey, e.Kind)
 		if seen[dedupKey] {
 			continue
 		}
@@ -119,6 +136,37 @@ func (s *Service) ResolveAndValidateRefinements(defaultShard string, edges []cor
 		resolved = append(resolved, e)
 	}
 	return resolved, nil
+}
+
+func (s *Service) resolveAndVerifyEdgeTargetClaim(target store.FragmentRecord, e *core.RefinementEdge, edgeIdx int) error {
+	if e == nil || e.TargetClaim == nil {
+		return nil
+	}
+	cIdx := *e.TargetClaim
+	if cIdx < 0 || cIdx >= core.MaxClaimsPerFragment {
+		return fmt.Errorf("memory: refinement edge %d targetClaim %d out of bounds", edgeIdx, cIdx)
+	}
+	if row, err := s.db.GetFragmentClaim(target.Shard, target.Seq, cIdx); err == nil {
+		if e.TargetClaimHash != "" && !strings.EqualFold(e.TargetClaimHash, row.ClaimHash) {
+			return fmt.Errorf("memory: refinement edge %d targetClaimHash mismatch for %s#%d#%d", edgeIdx, target.Shard, target.Seq, cIdx)
+		}
+		e.TargetClaimHash = row.ClaimHash
+		return nil
+	}
+	if rows, err := s.db.ListFragmentClaims(target.Shard, target.Seq); err == nil && len(rows) > 0 {
+		return fmt.Errorf("memory: refinement edge %d targetClaim %d out of range [0, %d) for %s#%d", edgeIdx, cIdx, len(rows), target.Shard, target.Seq)
+	}
+	if len(target.Data) > 0 {
+		claims := core.SegmentAtomicClaims(string(target.Data))
+		if cIdx >= len(claims) {
+			return fmt.Errorf("memory: refinement edge %d targetClaim %d out of range [0, %d) for %s#%d", edgeIdx, cIdx, len(claims), target.Shard, target.Seq)
+		}
+		if e.TargetClaimHash != "" && !strings.EqualFold(e.TargetClaimHash, claims[cIdx].ClaimHash) {
+			return fmt.Errorf("memory: refinement edge %d targetClaimHash mismatch for %s#%d#%d", edgeIdx, target.Shard, target.Seq, cIdx)
+		}
+		e.TargetClaimHash = claims[cIdx].ClaimHash
+	}
+	return nil
 }
 
 // ResolveSupersedesEdge turns a legacy Supersedes seq pointer into a cryptographically signed RefinementEdge.
@@ -202,7 +250,9 @@ func collectProvenanceKind(shard string, kind core.RefinementKind, r store.Fragm
 		return
 	}
 	for _, e := range prov.Refines {
-		if e.Kind != kind {
+		// Claim-specific refinements invalidate only the targeted sub-claim (unless all claims are invalidated,
+		// which is rolled up by EvaluateFragmentValidityAtHeight).
+		if e.Kind != kind || e.TargetClaim != nil {
 			continue
 		}
 		tShard := e.TargetShard
@@ -279,8 +329,76 @@ func (s *Service) CollectSupersededSeqsAtHeight(shard string, maxBlockHeight int
 	}
 	if shard != RevocationsShard {
 		s.collectCrossShardRetractions(shard, hdpToSeq, maxBlockHeight, out)
+		s.collectAORGViewSoundInvalidations(shard, records, maxBlockHeight, out)
 	}
 	return out
+}
+
+func fragmentNeedsAORGViewEval(r store.FragmentRecord, hasIncoming map[int64]bool) bool {
+	if hasIncoming[r.Seq] {
+		return true
+	}
+	if len(r.Provenance) == 0 {
+		return false
+	}
+	prov, err := core.ParseProvenance(r.Provenance)
+	return err == nil && len(prov.Refines) > 0
+}
+
+func parseSameShardSupersederSeq(shard, supersededBy string) int64 {
+	pfx := shard + "#"
+	if !strings.HasPrefix(supersededBy, pfx) {
+		return 1
+	}
+	var parsed int64
+	if _, err := fmt.Sscanf(strings.TrimPrefix(supersededBy, pfx), "%d", &parsed); err == nil && parsed > 0 {
+		return parsed
+	}
+	return 1
+}
+
+func recordAORGViewInvalidation(shard string, r store.FragmentRecord, val FragmentValidity, out map[int64]int64) {
+	if val.FragmentSupersededBy != "" {
+		out[r.Seq] = parseSameShardSupersederSeq(shard, val.FragmentSupersededBy)
+		return
+	}
+	if val.FragmentContradicted == "" || len(r.Provenance) == 0 {
+		return
+	}
+	// Derived AORG vertices whose premises are contradicted leave CurrentView (AORG.tla ViewSound).
+	if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil && core.ClassifyAORGKind(prov.Refines) == core.AORGDerived {
+		out[r.Seq] = 1
+	}
+}
+
+func (s *Service) collectAORGViewSoundInvalidations(shard string, records []store.FragmentRecord, maxBlockHeight int64, out map[int64]int64) {
+	if s == nil || s.db == nil || IsSystemShard(shard) {
+		return
+	}
+	hasIncoming := make(map[int64]bool)
+	if incoming, err := s.db.ListShardAORGIncomingEdges(shard); err == nil {
+		for _, e := range incoming {
+			if e.ToSeq > 0 {
+				hasIncoming[e.ToSeq] = true
+			}
+		}
+	}
+	var vc *validityEvalCtx
+	for _, r := range records {
+		if r.Forgotten || out[r.Seq] > 0 || !fragmentNeedsAORGViewEval(r, hasIncoming) {
+			continue
+		}
+		if vc == nil {
+			vc = &validityEvalCtx{
+				svc:            s,
+				maxBlockHeight: maxBlockHeight,
+				heightsByShard: make(map[string]map[int64]int64),
+				memo:           make(map[string]FragmentValidity),
+				visiting:       make(map[string]bool),
+			}
+		}
+		recordAORGViewInvalidation(shard, r, vc.eval(shard, r.Seq), out)
+	}
 }
 
 func (s *Service) collectCrossShardRetractions(shard string, hdpToSeq map[string]int64, maxBlockHeight int64, out map[int64]int64) {
@@ -326,44 +444,12 @@ func (s *Service) HasUnresolvedContradiction(shard string, seq int64) (bool, str
 	return s.HasUnresolvedContradictionAtHeight(shard, seq, 0)
 }
 
-// HasUnresolvedContradictionAtHeight evaluates §15 ancestor consistency at consensus height maxBlockHeight (0 = tip).
+// HasUnresolvedContradictionAtHeight evaluates §15 ancestor consistency at consensus height maxBlockHeight (0 = tip),
+// honoring both fragment-wide and claim-specific AORG premise dependencies across Memories.
 func (s *Service) HasUnresolvedContradictionAtHeight(shard string, seq int64, maxBlockHeight int64) (bool, string) {
-	visited := make(map[string]bool)
-	contraCache := make(map[string]map[int64]int64)
-	getContra := func(sh string) map[int64]int64 {
-		m, ok := contraCache[sh]
-		if !ok {
-			m = s.CollectContradictedSeqsAtHeight(sh, maxBlockHeight)
-			contraCache[sh] = m
-		}
-		return m
-	}
-	type node struct {
-		sh string
-		sq int64
-	}
-	queue := []node{{sh: shard, sq: seq}}
-	visited[fmt.Sprintf("%s#%d", shard, seq)] = true
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-		if bySeq := getContra(cur.sh)[cur.sq]; bySeq > 0 {
-			return true, fmt.Sprintf("%s#%d contradicted by %s#%d", cur.sh, cur.sq, cur.sh, bySeq)
-		}
-		for _, e := range s.loadFragmentRefines(cur.sh, cur.sq) {
-			if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
-				continue
-			}
-			tShard := e.TargetShard
-			if tShard == "" {
-				tShard = cur.sh
-			}
-			key := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
-			if !visited[key] {
-				visited[key] = true
-				queue = append(queue, node{sh: tShard, sq: e.TargetSeq})
-			}
-		}
+	val := s.EvaluateFragmentValidityAtHeight(shard, seq, maxBlockHeight)
+	if val.FragmentContradicted != "" {
+		return true, val.FragmentContradicted
 	}
 	return false, ""
 }
@@ -454,6 +540,7 @@ func (w *lineageWalker) toNode(r store.FragmentRecord) LineageNode {
 			})
 		}
 	}
+	node.AORGKind = core.ClassifyAORGKind(node.Refines)
 	return node
 }
 
@@ -479,15 +566,18 @@ func (w *lineageWalker) walkAncestors(cur LineageNode) {
 		verified := (e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, target.HDP)) &&
 			(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, target.Leaf))
 		w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
-			FromShard:  cur.Shard,
-			FromSeq:    cur.Seq,
-			ToShard:    tShard,
-			ToSeq:      target.Seq,
-			Kind:       e.Kind,
-			Reason:     e.Reason,
-			TargetHDP:  e.TargetHDP,
-			TargetLeaf: e.TargetLeaf,
-			Verified:   verified,
+			FromShard:       cur.Shard,
+			FromSeq:         cur.Seq,
+			SourceClaim:     e.SourceClaim,
+			ToShard:         tShard,
+			ToSeq:           target.Seq,
+			TargetClaim:     e.TargetClaim,
+			TargetClaimHash: e.TargetClaimHash,
+			Kind:            e.Kind,
+			Reason:          e.Reason,
+			TargetHDP:       e.TargetHDP,
+			TargetLeaf:      e.TargetLeaf,
+			Verified:        verified,
 		})
 		key := fmt.Sprintf("%s#%d", target.Shard, target.Seq)
 		if w.visitedAnc[key] {
@@ -500,62 +590,68 @@ func (w *lineageWalker) walkAncestors(cur LineageNode) {
 	}
 }
 
-func (w *lineageWalker) collectDescendants(shard string, rootRec store.FragmentRecord) {
-	allFrags, err := w.svc.db.ListFragments(shard)
-	if err != nil {
-		return
+func (w *lineageWalker) collectDescendants(_ string, rootRec store.FragmentRecord) {
+	type coord struct {
+		shard string
+		seq   int64
+		hdp   string
+		leaf  string
 	}
-	descSet := map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true}
-	changed := true
-	for changed {
-		changed = false
-		for _, f := range allFrags {
-			if w.tryMatchDescendant(f, rootRec.HDP, descSet) {
-				changed = true
+	rootKey := fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq)
+	descSet := map[string]bool{rootKey: true}
+	edgeSeen := make(map[string]bool)
+	queue := []coord{{shard: rootRec.Shard, seq: rootRec.Seq, hdp: rootRec.HDP, leaf: rootRec.Leaf}}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		children, err := w.svc.db.ListAORGChildren(cur.shard, cur.seq, cur.hdp)
+		if err != nil {
+			continue
+		}
+		for _, ch := range children {
+			if IsSystemShard(ch.FromShard) {
+				continue
+			}
+			f, fErr := w.svc.db.GetFragment(ch.FromShard, ch.FromSeq)
+			if fErr != nil || !w.canRead(f) {
+				continue
+			}
+			var srcClaim, tgtClaim *int
+			if ch.FromClaimIdx >= 0 {
+				srcClaim = core.IntPtr(ch.FromClaimIdx)
+			}
+			if ch.ToClaimIdx >= 0 {
+				tgtClaim = core.IntPtr(ch.ToClaimIdx)
+			}
+			eKey := fmt.Sprintf("%s#%d#%d->%s#%d#%d|%s", ch.FromShard, ch.FromSeq, ch.FromClaimIdx, cur.shard, cur.seq, ch.ToClaimIdx, ch.Kind)
+			if !edgeSeen[eKey] {
+				edgeSeen[eKey] = true
+				verified := (ch.TargetHDP == "" || strings.EqualFold(ch.TargetHDP, cur.hdp)) &&
+					(ch.TargetLeaf == "" || strings.EqualFold(ch.TargetLeaf, cur.leaf) || strings.HasPrefix(ch.TargetLeaf, "seq:"))
+				w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
+					FromShard:       ch.FromShard,
+					FromSeq:         ch.FromSeq,
+					SourceClaim:     srcClaim,
+					ToShard:         cur.shard,
+					ToSeq:           cur.seq,
+					TargetClaim:     tgtClaim,
+					TargetClaimHash: ch.TargetClaimHash,
+					Kind:            core.RefinementKind(ch.Kind),
+					Reason:          ch.Reason,
+					TargetHDP:       ch.TargetHDP,
+					TargetLeaf:      ch.TargetLeaf,
+					Verified:        verified,
+				})
+			}
+			fKey := fmt.Sprintf("%s#%d", f.Shard, f.Seq)
+			if !descSet[fKey] {
+				descSet[fKey] = true
+				w.rep.Descendants = append(w.rep.Descendants, w.toNode(f))
+				queue = append(queue, coord{shard: f.Shard, seq: f.Seq, hdp: f.HDP, leaf: f.Leaf})
 			}
 		}
 	}
-}
-
-func (w *lineageWalker) tryMatchDescendant(f store.FragmentRecord, rootHDP string, descSet map[string]bool) bool {
-	fkey := fmt.Sprintf("%s#%d", f.Shard, f.Seq)
-	if descSet[fkey] || !w.canRead(f) {
-		return false
-	}
-	node := w.toNode(f)
-	matched := false
-	for _, e := range node.Refines {
-		tShard := e.TargetShard
-		if tShard == "" {
-			tShard = f.Shard
-		}
-		tKey := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
-		if !descSet[tKey] && (!strings.EqualFold(e.TargetHDP, rootHDP) || e.TargetHDP == "") {
-			continue
-		}
-		matched = true
-		tRec, tErr := w.svc.db.GetFragment(tShard, e.TargetSeq)
-		verified := tErr == nil &&
-			(e.TargetHDP == "" || strings.EqualFold(e.TargetHDP, tRec.HDP)) &&
-			(e.TargetLeaf == "" || strings.EqualFold(e.TargetLeaf, tRec.Leaf))
-		w.rep.Edges = append(w.rep.Edges, LineageGraphEdge{
-			FromShard:  f.Shard,
-			FromSeq:    f.Seq,
-			ToShard:    tShard,
-			ToSeq:      e.TargetSeq,
-			Kind:       e.Kind,
-			Reason:     e.Reason,
-			TargetHDP:  e.TargetHDP,
-			TargetLeaf: e.TargetLeaf,
-			Verified:   verified,
-		})
-	}
-	if !matched {
-		return false
-	}
-	descSet[fkey] = true
-	w.rep.Descendants = append(w.rep.Descendants, node)
-	return true
 }
 
 // LineageAuthorized enforces Cedar read authorization and returns the verified cryptographic

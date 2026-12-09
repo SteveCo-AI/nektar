@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -33,7 +34,11 @@ func (a *App) handleToolCall(w http.ResponseWriter, r *http.Request) {
 		}
 		res, err := a.toolbox.Call(r.Context(), name, raw)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			status := http.StatusBadRequest
+			if errors.Is(err, errToolForbidden) {
+				status = http.StatusForbidden
+			}
+			writeJSON(w, status, map[string]string{"error": err.Error()})
 			return
 		}
 		if name == "recall" || name == "groundedAnswer" {

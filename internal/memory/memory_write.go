@@ -41,6 +41,9 @@ type RememberInput struct {
 	BorgGroup     string                `json:"borgGroup,omitempty"` // if set, seals via BRC-369 keyed under group epoch
 	Modality      *core.Modality          `json:"modality,omitempty"`
 	Refines       []core.RefinementEdge   `json:"refines,omitempty"`
+	Claims        []ClaimSpec             `json:"claims,omitempty"`      // optional explicit atomic claims (default: SegmentAtomicClaims)
+	FromReceipt   string                  `json:"fromReceipt,omitempty"` // optional nektarr1.* receipt token creating a 'derived' AORG vertex
+	TargetClaim   *int                    `json:"targetClaim,omitempty"` // optional 0-based claim index when Supersedes > 0 targets a single sub-claim
 	PremiseRefs   []reasoning.FragmentRef `json:"premiseRefs,omitempty"` // explicit premises elevating output classification floor (App E)
 	CodePins      []core.CodePinRef       `json:"codePins,omitempty"`
 	Triples       []reasoning.Triple    `json:"triples,omitempty"`
@@ -75,6 +78,8 @@ type RememberResult struct {
 	Branch           string                     `json:"branch,omitempty"`
 	Path             string                     `json:"path,omitempty"`
 	Seq              int64                      `json:"seq"`
+	AORGKind         core.AORGKind              `json:"aorgKind"`
+	Claims           []core.AtomicClaim         `json:"claims,omitempty"`
 	HDP              string                     `json:"hdp"`
 	Leaf             string                     `json:"leaf"`
 	MPERoot          string                     `json:"mpeRoot,omitempty"`
@@ -124,6 +129,144 @@ func appendRememberTriples(in *RememberInput) error {
 		in.Text = joined
 	} else {
 		in.Text = strings.TrimRight(in.Text, "\n") + "\n" + joined
+	}
+	return nil
+}
+
+func buildClaimSpecsFromGroundedClaims(claims []reasoning.Claim, reasonTag string) []ClaimSpec {
+	specs := make([]ClaimSpec, 0, len(claims))
+	for _, gc := range claims {
+		var prems []core.RefinementEdge
+		for _, cite := range gc.Cites {
+			if IsSystemShard(cite.Shard) {
+				continue
+			}
+			prems = append(prems, core.RefinementEdge{
+				TargetShard:     cite.Shard,
+				TargetSeq:       cite.Seq,
+				TargetClaim:     cite.Claim.IntPtr(),
+				TargetClaimHash: cite.ClaimHash,
+				Kind:            core.RefinementDerivedFrom,
+				Reason:          reasonTag,
+			})
+		}
+		specs = append(specs, ClaimSpec{
+			Text:     gc.Text,
+			Literal:  gc.Literal,
+			Premises: prems,
+		})
+	}
+	return specs
+}
+
+func appendDerivedEdgesFromFragmentRefs(dst []core.RefinementEdge, refs []reasoning.FragmentRef, reasonTag string) []core.RefinementEdge {
+	for _, ref := range refs {
+		if IsSystemShard(ref.Shard) {
+			continue
+		}
+		dst = append(dst, core.RefinementEdge{
+			TargetShard:     ref.Shard,
+			TargetSeq:       ref.Seq,
+			TargetClaim:     ref.Claim.IntPtr(),
+			TargetClaimHash: ref.ClaimHash,
+			Kind:            core.RefinementDerivedFrom,
+			Reason:          reasonTag,
+		})
+	}
+	return dst
+}
+
+func (s *Service) expandRememberFromReceipt(ctx context.Context, tok string, in *RememberInput) error {
+	vr, err := s.VerifyReceipt(ctx, tok)
+	if err != nil {
+		return fmt.Errorf("memory: verify fromReceipt: %w", err)
+	}
+	if vr == nil || !vr.OK || vr.Receipt == nil {
+		reason := "unknown or invalidated receipt"
+		if vr != nil && vr.Reason != "" {
+			reason = vr.Reason
+		}
+		return fmt.Errorf("memory: fromReceipt rejected (%s)", reason)
+	}
+	rcpHash, pErr := reasoning.ParseReceiptToken(tok)
+	if pErr != nil {
+		rcpHash = vr.ReceiptHash
+	}
+	shortHash := rcpHash
+	if len(shortHash) > 12 {
+		shortHash = shortHash[:12]
+	}
+	reasonTag := "derived_from_receipt:" + shortHash
+	in.PremiseRefs = append(in.PremiseRefs, vr.Receipt.RuleRefs...)
+
+	if len(in.Claims) == 0 && strings.TrimSpace(in.Text) == "" && len(vr.Receipt.GroundedClaims) > 0 {
+		in.Claims = buildClaimSpecsFromGroundedClaims(vr.Receipt.GroundedClaims, reasonTag)
+		in.Text = vr.Receipt.Answer
+	} else {
+		if strings.TrimSpace(in.Text) == "" {
+			in.Text = vr.Receipt.Answer
+		}
+		in.Refines = appendDerivedEdgesFromFragmentRefs(in.Refines, vr.Receipt.FragmentRefs, reasonTag)
+	}
+	if strings.TrimSpace(in.Source) == "" {
+		srcHash := rcpHash
+		if len(srcHash) > 16 {
+			srcHash = srcHash[:16]
+		}
+		in.Source = "receipt:" + srcHash
+	}
+	return nil
+}
+
+func expandRememberClaimSpecs(in *RememberInput) {
+	if len(in.Claims) == 0 {
+		return
+	}
+	var claimTexts []string
+	for idx, cs := range in.Claims {
+		if t := strings.TrimSpace(cs.Text); t != "" {
+			claimTexts = append(claimTexts, t)
+		}
+		for _, prem := range cs.Premises {
+			if prem.Kind == "" {
+				prem.Kind = core.RefinementDerivedFrom
+			}
+			if prem.SourceClaim == nil {
+				prem.SourceClaim = core.IntPtr(idx)
+			}
+			if len(in.Refines) < 32 {
+				in.Refines = append(in.Refines, prem)
+			}
+		}
+	}
+	if strings.TrimSpace(in.Text) == "" && len(claimTexts) > 0 {
+		in.Text = strings.Join(claimTexts, "\n")
+	}
+}
+
+func (s *Service) expandRememberAORGInputs(ctx context.Context, in *RememberInput) error {
+	if strings.TrimSpace(in.Shard) == "" {
+		in.Shard = "default"
+	}
+	if tok := strings.TrimSpace(in.FromReceipt); tok != "" {
+		if err := s.expandRememberFromReceipt(ctx, tok, in); err != nil {
+			return err
+		}
+	}
+	expandRememberClaimSpecs(in)
+
+	// When Supersedes targets a single sub-claim (TargetClaim != nil), emit a claim-scoped RefinementSupersedes
+	// edge and clear legacy whole-fragment Supersedes so sibling claims remain active in CurrentView.
+	if in.Supersedes > 0 && in.TargetClaim != nil {
+		supEdge, sErr := s.ResolveSupersedesEdge(in.Shard, in.Supersedes)
+		if sErr != nil {
+			return sErr
+		}
+		if supEdge != nil {
+			supEdge.TargetClaim = core.IntPtr(*in.TargetClaim)
+			in.Refines = append(in.Refines, *supEdge)
+		}
+		in.Supersedes = 0
 	}
 	return nil
 }
@@ -686,6 +829,7 @@ type rememberTxParams struct {
 	authorPubHex    string
 	policyHashHex   string
 	ontologyHashHex string
+	claims          []core.AtomicClaim
 }
 
 type rememberTxOutcome struct {
@@ -881,6 +1025,11 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		return rememberTxOutcome{}, aErr
 	}
 	if !dedup {
+		if len(p.claims) > 0 {
+			if cErr := rtx.SaveFragmentClaims(stored.Shard, stored.Seq, p.claims, p.isEncrypted, p.now); cErr != nil {
+				return rememberTxOutcome{}, cErr
+			}
+		}
 		if err := persistRememberGraphAndNMUTx(rtx, stored, p); err != nil {
 			return rememberTxOutcome{}, err
 		}
@@ -1130,8 +1279,13 @@ func (s *Service) checkRememberOntologyConsistency(ctx context.Context, in Remem
 func (s *Service) enforcePremiseLevelFloor(in *RememberInput, resolvedRefines []core.RefinementEdge) error {
 	minFloor := in.Level
 	if in.Supersedes > 0 {
-		if tgt, err := s.db.GetFragment(in.Shard, in.Supersedes); err == nil && tgt.Level > minFloor {
-			minFloor = tgt.Level
+		if tgt, err := s.db.GetFragment(in.Shard, in.Supersedes); err == nil {
+			if tgt.Level > minFloor {
+				minFloor = tgt.Level
+			}
+			if tgt.Tainted {
+				in.Tainted = true
+			}
 		}
 	}
 	for _, e := range resolvedRefines {
@@ -1140,8 +1294,13 @@ func (s *Service) enforcePremiseLevelFloor(in *RememberInput, resolvedRefines []
 			sh = in.Shard
 		}
 		if e.TargetSeq > 0 {
-			if tgt, err := s.db.GetFragment(sh, e.TargetSeq); err == nil && tgt.Level > minFloor {
-				minFloor = tgt.Level
+			if tgt, err := s.db.GetFragment(sh, e.TargetSeq); err == nil {
+				if tgt.Level > minFloor {
+					minFloor = tgt.Level
+				}
+				if tgt.Tainted && e.Kind != core.RefinementContradicts {
+					in.Tainted = true
+				}
 			}
 		}
 	}
@@ -1151,8 +1310,13 @@ func (s *Service) enforcePremiseLevelFloor(in *RememberInput, resolvedRefines []
 			sh = in.Shard
 		}
 		if pr.Seq > 0 {
-			if tgt, err := s.db.GetFragment(sh, pr.Seq); err == nil && tgt.Level > minFloor {
-				minFloor = tgt.Level
+			if tgt, err := s.db.GetFragment(sh, pr.Seq); err == nil {
+				if tgt.Level > minFloor {
+					minFloor = tgt.Level
+				}
+				if tgt.Tainted {
+					in.Tainted = true
+				}
 			}
 		}
 	}
@@ -1259,9 +1423,23 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	if len(contentSHA) == 32 {
 		dataHashHex = hex.EncodeToString(contentSHA)
 	}
+	var atomicClaims []core.AtomicClaim
+	if !IsSystemShard(in.Shard) && len(in.Blob) == 0 && len(data) > 0 {
+		if len(in.Claims) > 0 {
+			explicit := make([]core.ExplicitClaimInput, len(in.Claims))
+			for i, cs := range in.Claims {
+				explicit[i] = core.ExplicitClaimInput{Text: cs.Text, Literal: cs.Literal}
+			}
+			atomicClaims = core.BuildExplicitAtomicClaims(string(data), explicit)
+		} else {
+			atomicClaims = core.SegmentAtomicClaims(string(data))
+		}
+	}
+
 	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
 		shard:       in.Shard,
 		hdpHex:      hdpHex,
+		hdpBytes:    hdp,
 		prov:        prov,
 		level:       in.Level,
 		class:       class,
@@ -1271,6 +1449,9 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 		dataHashHex: dataHashHex,
 		ontologyID:  graph.ontologyID,
 		edgesRoot:   graph.edgesRoot,
+		claims:      atomicClaims,
+		encrypted:   isEncrypted,
+		data:        data,
 	})
 	if mErr != nil || mpe == nil {
 		return rememberTxParams{}, fmt.Errorf("memory: build L1 MPE commitment: %w", mErr)
@@ -1304,6 +1485,7 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 		mpeRootBytes: mpe.Root, rec: rec, graph: graph, computedNMU: computedNMU,
 		preBuiltBlob: preBuiltBlob, genPub: genPub, genID: genID,
 		authorPubHex: s.commitAuthorPubHex(ctx), policyHashHex: policyHashHex, ontologyHashHex: s.OntologyHead(),
+		claims: atomicClaims,
 	}, nil
 }
 
@@ -1313,6 +1495,9 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 // and optional immediate BSV NektarAnchor.Append().
 func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResult, error) {
 	s.TouchActivity()
+	if err := s.expandRememberAORGInputs(ctx, &in); err != nil {
+		return nil, err
+	}
 	branch, normPath, err := s.validateAndAuthorizeRemember(&in)
 	if err != nil {
 		return nil, err
@@ -1365,6 +1550,8 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		Branch:           branch,
 		Path:             out.finalPath,
 		Seq:              out.stored.Seq,
+		AORGKind:         core.ClassifyAORGKind(resolvedRefines),
+		Claims:           txParams.claims,
 		HDP:              out.stored.HDP,
 		Leaf:             out.stored.Leaf,
 		MPERoot:          out.stored.MPERoot,

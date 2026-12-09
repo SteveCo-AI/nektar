@@ -48,6 +48,10 @@ func (a *App) handleEmbedStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, snap)
 }
 
+func (a *App) embedConfigBaseDir() string {
+	return vector.EmbedConfigBaseDir(a.cfg.DataDir)
+}
+
 func (a *App) handleEmbedConfig(w http.ResponseWriter, r *http.Request) {
 	if a.mem == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "memory service unavailable"})
@@ -62,19 +66,20 @@ func (a *App) handleEmbedConfig(w http.ResponseWriter, r *http.Request) {
 	if cfg.Provider == "" {
 		cfg.Provider = "auto"
 	}
+	baseDir := a.embedConfigBaseDir()
 	// Preserve existing stored API key if caller sent masked sentinel or omitted key while keeping same provider.
 	if cfg.APIKey == "***configured***" || cfg.APIKey == "" {
-		if existing, ok, err := vector.ReadEmbedConfig(""); err == nil && ok && existing.Provider == cfg.Provider && existing.APIKey != "" {
+		if existing, ok, err := vector.ReadEmbedConfig(baseDir); err == nil && ok && existing.Provider == cfg.Provider && existing.APIKey != "" {
 			cfg.APIKey = existing.APIKey
 		}
 	}
-	if err := vector.WriteEmbedConfig("", cfg); err != nil {
+	if err := vector.WriteEmbedConfig(baseDir, cfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist embed.json: " + err.Error()})
 		return
 	}
 	ae, ok := a.mem.HybridEmbedder().(*vector.AdaptiveEmbedder)
 	if !ok || ae == nil {
-		ae = vector.NewAdaptiveEmbedder(r.Context(), "", a.embedSecretResolver())
+		ae = vector.NewAdaptiveEmbedder(r.Context(), baseDir, a.embedSecretResolver())
 		a.mem.SetHybridEmbedder(ae)
 	}
 	if err := ae.ApplyConfig(r.Context(), cfg, true); err != nil {
@@ -156,10 +161,14 @@ func (a *App) handleEmbedPull(w http.ResponseWriter, r *http.Request) {
 		BaseURL:  baseURL,
 		Model:    model,
 	}
-	_ = vector.WriteEmbedConfig("", cfg)
+	baseDir := a.embedConfigBaseDir()
+	if err := vector.WriteEmbedConfig(baseDir, cfg); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "persist embed.json: " + err.Error()})
+		return
+	}
 	ae, ok := a.mem.HybridEmbedder().(*vector.AdaptiveEmbedder)
 	if !ok || ae == nil {
-		ae = vector.NewAdaptiveEmbedder(r.Context(), "", a.embedSecretResolver())
+		ae = vector.NewAdaptiveEmbedder(r.Context(), baseDir, a.embedSecretResolver())
 		a.mem.SetHybridEmbedder(ae)
 	}
 	if err := ae.ApplyConfig(r.Context(), cfg, true); err != nil {

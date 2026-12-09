@@ -47,6 +47,9 @@ type RememberToolInput struct {
 	BorgGroup      string                `json:"borgGroup,omitempty"`
 	Modality       *core.Modality        `json:"modality,omitempty"`
 	Refines        []core.RefinementEdge `json:"refines,omitempty"`
+	Claims         []memory.ClaimSpec    `json:"claims,omitempty"`
+	FromReceipt    string                `json:"fromReceipt,omitempty"`
+	TargetClaim    *int                  `json:"targetClaim,omitempty"`
 	Triples        []reasoning.Triple    `json:"triples,omitempty"`
 	CallerPub      string                `json:"callerPub,omitempty"`
 	Supersedes     int64                 `json:"supersedes,omitempty"`
@@ -177,6 +180,9 @@ func (tb *Toolbox) ExecRemember(ctx context.Context, raw RememberToolInput) (*me
 		BorgGroup:      raw.BorgGroup,
 		Modality:       raw.Modality,
 		Refines:        raw.Refines,
+		Claims:         raw.Claims,
+		FromReceipt:    raw.FromReceipt,
+		TargetClaim:    raw.TargetClaim,
 		Triples:        raw.Triples,
 		CallerPub:      raw.CallerPub,
 		Supersedes:     raw.Supersedes,
@@ -236,6 +242,9 @@ func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage
 		BorgGroup      string                `json:"borgGroup,omitempty"`
 		Modality       *core.Modality        `json:"modality,omitempty"`
 		Refines        []core.RefinementEdge `json:"refines,omitempty"`
+		Claims         []memory.ClaimSpec    `json:"claims,omitempty"`
+		FromReceipt    string                `json:"fromReceipt,omitempty"`
+		TargetClaim    *int                  `json:"targetClaim,omitempty"`
 		Triples        []reasoning.Triple    `json:"triples,omitempty"`
 		CallerPub      string                `json:"callerPub,omitempty"`
 		Supersedes     json.RawMessage       `json:"supersedes,omitempty"`
@@ -270,6 +279,9 @@ func (tb *Toolbox) callRememberTool(ctx context.Context, rawArgs json.RawMessage
 		BorgGroup:      wire.BorgGroup,
 		Modality:       wire.Modality,
 		Refines:        wire.Refines,
+		Claims:         wire.Claims,
+		FromReceipt:    wire.FromReceipt,
+		TargetClaim:    wire.TargetClaim,
 		Triples:        wire.Triples,
 		CallerPub:      wire.CallerPub,
 		AutoAnchor:     wire.AutoAnchor,

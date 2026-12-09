@@ -15,6 +15,10 @@ import (
 // single SHA256 is reserved strictly for BRC-167 CHIRP chunk addressing and raw contentSha256 digests.
 var (
 	TagLeaf               = []byte("nektar:leaf:v1")
+	TagLogicalLeaf        = []byte("nektar:leaf:logical:v1")
+	TagAnchorAuthV1       = []byte("nektar:anchor:auth:v1")
+	TagSuperBatchV1       = []byte("nektar:super-batch:v1")
+	TagRotationCertV2     = []byte("nektar:rotcert:v2")
 	TagCommitV1           = []byte("nektar:commit:v1")
 	TagTreeV1             = []byte("nektar:tree:v1")
 	TagTreeV2             = []byte("nektar:tree:v2")

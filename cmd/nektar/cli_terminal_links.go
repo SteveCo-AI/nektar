@@ -139,40 +139,63 @@ func RenderTerminalGroundedAnswerWithSources(
 }
 
 type cliAskPayload struct {
-	Grounded        bool                  `json:"grounded"`
-	Verdict         string                `json:"verdict"`
-	Answer          string                `json:"answer"`
-	LinkedAnswer    string                `json:"linkedAnswer"`
-	RefLinkedAnswer string                `json:"refLinkedAnswer"`
-	ReceiptToken    string                `json:"receiptToken"`
-	VerifyURL       string                `json:"verifyUrl"`
-	Footer          string                `json:"footer"`
-	TruthNote       string                `json:"truthNote"`
-	VerifiedSpans   []memory.VerifiedSpan `json:"verifiedSpans"`
-	Sources         []memory.CitedSource  `json:"sources"`
+	Grounded        bool                   `json:"grounded"`
+	Verdict         string                 `json:"verdict"`
+	Answer          string                 `json:"answer"`
+	LinkedAnswer    string                 `json:"linkedAnswer"`
+	RefLinkedAnswer string                 `json:"refLinkedAnswer"`
+	ReceiptToken    string                 `json:"receiptToken"`
+	VerifyURL       string                 `json:"verifyUrl"`
+	Footer          string                 `json:"footer"`
+	TruthNote       string                 `json:"truthNote"`
+	VerifiedSpans   []memory.VerifiedSpan  `json:"verifiedSpans"`
+	Sources         []memory.CitedSource   `json:"sources"`
+	DerivedVertex   *memory.RememberResult `json:"derivedVertex,omitempty"`
 }
 
-func runAskQuery(q, memName, scope, dataDir, netName string) (any, error) {
-	if info, ok := detectDaemon(dataDir, netName); ok {
+type askQueryOpts struct {
+	question       string
+	memName        string
+	scope          string
+	persistDerived bool
+	derivedMemory  string
+	dataDir        string
+	netName        string
+}
+
+func runAskQuery(opts askQueryOpts) (any, error) {
+	if info, ok := detectDaemon(opts.dataDir, opts.netName); ok {
 		payload := map[string]any{
-			"question": q,
-			"scope":    scope,
+			"question": opts.question,
+			"scope":    opts.scope,
 		}
-		if memName != "" {
-			payload["memory"] = memName
+		if opts.memName != "" {
+			payload["memory"] = opts.memName
+		}
+		if opts.persistDerived {
+			payload["persistDerived"] = true
+		}
+		if opts.derivedMemory != "" {
+			payload["derivedMemory"] = opts.derivedMemory
 		}
 		return callLiveTool(info, "groundedAnswer", payload)
 	}
-	dir := resolveMemoryDataDir(dataDir, netName)
+	dir := resolveMemoryDataDir(opts.dataDir, opts.netName)
 	ctx := context.Background()
-	rt, err := openRuntime(ctx, netName, dir, DefaultLocalPort)
+	rt, err := openRuntime(ctx, opts.netName, dir, DefaultLocalPort)
 	if err != nil {
 		return nil, err
 	}
 	defer rt.closeFn()
 	attachOfflineCLIEmbedder(rt)
 	tb := server.NewToolbox(rt.mem, rt.mkt, nil, rt.disc, nil, "memory")
-	return tb.RunPlaygroundLocal(ctx, q, scope, memName)
+	return tb.ExecGroundedAnswerMECE(ctx, server.MCPGroundedAnswerInput{
+		Question:       opts.question,
+		Scope:          opts.scope,
+		Memory:         opts.memName,
+		PersistDerived: opts.persistDerived,
+		DerivedMemory:  opts.derivedMemory,
+	})
 }
 
 func printAskMarkdown(parsed cliAskPayload) {
@@ -184,6 +207,9 @@ func printAskMarkdown(parsed cliAskPayload) {
 	fmt.Printf("\nreceipt: %s\n", parsed.ReceiptToken)
 	if parsed.VerifyURL != "" {
 		fmt.Printf("verify: %s\n", parsed.VerifyURL)
+	}
+	if parsed.DerivedVertex != nil {
+		fmt.Printf("derived: %s#%d (%d claim(s))\n", parsed.DerivedVertex.Shard, parsed.DerivedVertex.Seq, len(parsed.DerivedVertex.Claims))
 	}
 }
 
@@ -198,16 +224,21 @@ func printAskTerminal(parsed cliAskPayload) {
 	if parsed.VerifyURL != "" {
 		fmt.Printf("verify: %s\n", RenderTerminalHyperlink(parsed.VerifyURL, parsed.VerifyURL, styled))
 	}
+	if parsed.DerivedVertex != nil {
+		fmt.Printf("derived: %s#%d (%d claim(s))\n", parsed.DerivedVertex.Shard, parsed.DerivedVertex.Seq, len(parsed.DerivedVertex.Claims))
+	}
 }
 
 func cmdAsk(args []string) error {
 	fs := flag.NewFlagSet("ask", flag.ContinueOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "Usage: nektar ask <question> [-memory <name>] [-scope all|mine|bought] [-markdown] [-json]\n\nFlags:\n")
+		fmt.Fprintf(fs.Output(), "Usage: nektar ask <question> [-memory <name>] [-scope all|mine|bought] [-persist] [-derived-memory <name>] [-markdown] [-json]\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	memFlag := fs.String("memory", "", "Restrict recall to a specific Memory")
 	scopeFlag := fs.String("scope", "all", "Recall scope: all | mine | bought")
+	persistFlag := fs.Bool("persist", false, "Commit verified answer as a derived AORG vertex")
+	derivedMemFlag := fs.String("derived-memory", "", "Target Memory name for derived AORG vertex (implies -persist)")
 	asMarkdown := fs.Bool("markdown", false, "Output reference-style Markdown links (refLinkedAnswer) + receipt footer")
 	asJSON := fs.Bool("json", false, "Emit full machine-readable JSON output")
 	dataDir := fs.String("data-dir", "", "Data directory override")
@@ -218,10 +249,18 @@ func cmdAsk(args []string) error {
 	}
 	q := strings.TrimSpace(strings.Join(pos, " "))
 	if q == "" {
-		return errors.New("usage: nektar ask \"<question>\" [-memory <name>] [-scope all|mine|bought] [-markdown] [-json]")
+		return errors.New("usage: nektar ask \"<question>\" [-memory <name>] [-scope all|mine|bought] [-persist] [-derived-memory <name>] [-markdown] [-json]")
 	}
 
-	rawOut, err := runAskQuery(q, strings.TrimSpace(*memFlag), strings.TrimSpace(*scopeFlag), *dataDir, *netName)
+	rawOut, err := runAskQuery(askQueryOpts{
+		question:       q,
+		memName:        strings.TrimSpace(*memFlag),
+		scope:          strings.TrimSpace(*scopeFlag),
+		persistDerived: *persistFlag,
+		derivedMemory:  strings.TrimSpace(*derivedMemFlag),
+		dataDir:        *dataDir,
+		netName:        *netName,
+	})
 	if err != nil {
 		return err
 	}

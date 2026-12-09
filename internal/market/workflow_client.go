@@ -891,12 +891,73 @@ func (c *WorkflowClient) KillInvocation(_ context.Context, id string) error {
 	return nil
 }
 
-// ResumeInvocation is a no-op compatibility helper.
-func (c *WorkflowClient) ResumeInvocation(_ context.Context, _ string) error {
+// ErrInvocationNotFound is returned when ResumeInvocation targets an unknown invocation ID.
+var ErrInvocationNotFound = errors.New("workflows: invocation not found")
+
+// ResumeInvocation validates that the invocation exists in active runs or persisted DB state.
+func (c *WorkflowClient) ResumeInvocation(_ context.Context, id string) error {
 	if !c.IsRunning() {
 		return errors.New("workflows: runtime not running")
 	}
-	return nil
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return fmt.Errorf("%w: empty id", ErrInvocationNotFound)
+	}
+	if c.invocationExists(target) {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrInvocationNotFound, target)
+}
+
+func (c *WorkflowClient) hasActiveInvocation(target string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, r := range c.buyerRuns {
+		if k == target || r.execID == target {
+			return true
+		}
+	}
+	for k, r := range c.sellerRuns {
+		if k == target || strings.TrimPrefix(k, sellerWorkflowPrefix) == target || r.execID == target {
+			return true
+		}
+	}
+	for k, r := range c.standing {
+		if k == target || r.execID == target {
+			return true
+		}
+	}
+	for k, r := range c.guardians {
+		if k == target || strings.TrimPrefix(k, escrowWorkflowPrefix) == target || r.execID == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *WorkflowClient) invocationExists(target string) bool {
+	if c.hasActiveInvocation(target) {
+		return true
+	}
+	if c.eng == nil || c.eng.mem == nil || c.eng.mem.DB() == nil {
+		return false
+	}
+	db := c.eng.mem.DB()
+	trimmed := strings.TrimPrefix(target, "sqlite-")
+	if _, err := db.GetDeal(target); err == nil {
+		return true
+	}
+	if trimmed != target {
+		if _, err := db.GetDeal(trimmed); err == nil {
+			return true
+		}
+	}
+	for _, so := range LoadStandingOrderIndex(db) {
+		if so.OrderID == target || so.OrderID == trimmed {
+			return true
+		}
+	}
+	return false
 }
 
 // ErrRestartNotSupported is returned when RestartInvocationAsNew is invoked on one-shot executions.

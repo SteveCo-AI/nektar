@@ -125,8 +125,8 @@ func TestServerSecurityOAuthProxyAdaptersMetricsAndBadge(t *testing.T) {
 	reqTool, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/tools/borgGroup", strings.NewReader(`{"action":"list"}`))
 	reqTool.Header.Set("Authorization", "Bearer agent-secret-tok")
 	respTool, _ := http.DefaultClient.Do(reqTool)
-	if respTool.StatusCode != http.StatusBadRequest {
-		t.Fatalf("expected agent profile to block borgGroup, got %d", respTool.StatusCode)
+	if respTool.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected agent profile to block borgGroup with 403, got %d", respTool.StatusCode)
 	}
 	respTool.Body.Close()
 

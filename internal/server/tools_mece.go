@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/ingest"
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
@@ -20,64 +21,94 @@ import (
 // and unused nested structs so MCP tools/list stays compact (~2.8k tokens vs ~10.5k before).
 
 type MCPRecallInput struct {
-	Memory            string `json:"memory,omitempty" jsonschema:"Memory name (omit to search across all readable memories)"`
-	Query             string `json:"query,omitempty" jsonschema:"Natural language or keyword search query"`
-	Limit             int    `json:"limit,omitempty" jsonschema:"Maximum matching facts to return"`
-	Branch            string `json:"branch,omitempty" jsonschema:"Optional branch name (default main)"`
-	AtCommit          string `json:"atCommit,omitempty" jsonschema:"Optional commit hash or anchor/<N> for time-travel recall"`
-	IncludeSuperseded bool   `json:"includeSuperseded,omitempty" jsonschema:"Include superseded historical revisions"`
-	IncludeCode       bool   `json:"includeCode,omitempty" jsonschema:"Include indexed repo-* code shards"`
-	LineageSeq        int64  `json:"lineageSeq,omitempty" jsonschema:"When > 0 with memory, return Knowledge DAG lineage for that fragment seq"`
-	IncludeText       bool   `json:"includeText,omitempty" jsonschema:"Include fragment plaintext when querying lineageSeq"`
+	Memory            string `json:"memory,omitempty" jsonschema:"Memory name (omit for all)"`
+	Query             string `json:"query,omitempty" jsonschema:"Search query"`
+	Limit             int    `json:"limit,omitempty" jsonschema:"Max results"`
+	Branch            string `json:"branch,omitempty" jsonschema:"Branch (default main)"`
+	AtCommit          string `json:"atCommit,omitempty" jsonschema:"Commit hash or anchor/<N>"`
+	IncludeSuperseded bool   `json:"includeSuperseded,omitempty" jsonschema:"Include superseded revisions"`
+	IncludeCode       bool   `json:"includeCode,omitempty" jsonschema:"Include repo-* code shards"`
+	LineageSeq        int64  `json:"lineageSeq,omitempty" jsonschema:"Return DAG lineage for seq"`
+	IncludeText       bool   `json:"includeText,omitempty" jsonschema:"Include plaintext in lineage"`
+}
+
+type MCPEdgeSpec struct {
+	Memory      string `json:"memory,omitempty" jsonschema:"Target Memory"`
+	Seq         int64  `json:"seq" jsonschema:"Target seq"`
+	Claim       *int   `json:"claim,omitempty" jsonschema:"Target 0-based claim index"`
+	SourceClaim *int   `json:"sourceClaim,omitempty" jsonschema:"Source 0-based claim index"`
+	Kind        string `json:"kind,omitempty" jsonschema:"derived_from|refines|supersedes|qualifies|contradicts|corroborates"`
+	Reason      string `json:"reason,omitempty" jsonschema:"Edge rationale"`
 }
 
 type MCPRememberInput struct {
-	Memory        string `json:"memory" jsonschema:"Target Memory name (e.g. notes, ops, project-x)"`
-	Text          string `json:"text,omitempty" jsonschema:"Fact, note, or file content to store"`
-	Path          string `json:"path,omitempty" jsonschema:"Optional file path inside the Memory (e.g. runbook/deploy.md)"`
-	Branch        string `json:"branch,omitempty" jsonschema:"Optional branch name (default main)"`
-	CommitMessage string `json:"commitMessage,omitempty" jsonschema:"Short revision message"`
-	Public        bool   `json:"public,omitempty" jsonschema:"Store plaintext publicly (default false = private CLKA)"`
-	AutoAnchor    bool   `json:"autoAnchor,omitempty" jsonschema:"Anchor immediately on BSV after committing"`
-	Supersedes    int64  `json:"supersedes,omitempty" jsonschema:"Optional prior seq in this Memory superseded by this revision"`
-	Contradicts   int64  `json:"contradicts,omitempty" jsonschema:"Optional prior seq in this Memory contradicted by this entry"`
-	BlobBase64    string `json:"blobBase64,omitempty" jsonschema:"Optional base64 binary payload"`
-	MediaType     string `json:"mediaType,omitempty" jsonschema:"Optional MIME type for binary payload"`
-	BorgGroup     string `json:"borgGroup,omitempty" jsonschema:"Optional BRC-369 Borg group ID for shared team encryption"`
+	Memory        string        `json:"memory" jsonschema:"Target Memory name"`
+	Text          string        `json:"text,omitempty" jsonschema:"Fact, note, or file content"`
+	Claims        []string      `json:"claims,omitempty" jsonschema:"Explicit atomic claims"`
+	FromReceipt   string        `json:"fromReceipt,omitempty" jsonschema:"nektarr1.* receipt to store as derived vertex"`
+	Refines       []MCPEdgeSpec `json:"refines,omitempty" jsonschema:"Parent/premise AORG edges"`
+	Path          string        `json:"path,omitempty" jsonschema:"File path inside Memory"`
+	Branch        string        `json:"branch,omitempty" jsonschema:"Branch (default main)"`
+	CommitMessage string        `json:"commitMessage,omitempty" jsonschema:"Revision message"`
+	Public        bool          `json:"public,omitempty" jsonschema:"Public plaintext (default false = CLKA)"`
+	AutoAnchor    bool          `json:"autoAnchor,omitempty" jsonschema:"Anchor immediately on BSV"`
+	Supersedes    int64         `json:"supersedes,omitempty" jsonschema:"Prior seq superseded"`
+	Contradicts   int64         `json:"contradicts,omitempty" jsonschema:"Prior seq contradicted"`
+	TargetClaim   *int          `json:"targetClaim,omitempty" jsonschema:"0-based claim index for supersedes/contradicts"`
+	BlobBase64    string        `json:"blobBase64,omitempty" jsonschema:"Base64 binary payload"`
+	MediaType     string        `json:"mediaType,omitempty" jsonschema:"Binary MIME type"`
+	BorgGroup     string        `json:"borgGroup,omitempty" jsonschema:"BRC-369 Borg group ID"`
+}
+
+type MCPCite struct {
+	Shard string `json:"shard" jsonschema:"Cited Memory"`
+	Seq   int64  `json:"seq" jsonschema:"Cited seq"`
+	Claim *int   `json:"claim,omitempty" jsonschema:"0-based claim index"`
+}
+
+type MCPQuoteCite struct {
+	Quote string `json:"quote" jsonschema:"Verbatim quote"`
+	Shard string `json:"shard" jsonschema:"Cited Memory"`
+	Seq   int64  `json:"seq" jsonschema:"Cited seq"`
+	Claim *int   `json:"claim,omitempty" jsonschema:"0-based claim index"`
 }
 
 type MCPClaim struct {
-	Text    string                  `json:"text" jsonschema:"Atomic factual claim to verify"`
-	Literal string                  `json:"literal,omitempty" jsonschema:"Optional Mangle Datalog goal atom"`
-	Cites   []reasoning.FragmentRef `json:"cites" jsonschema:"Cited memory fragment references [{shard, seq}]"`
-	Quotes  []reasoning.QuoteCite   `json:"quotes,omitempty" jsonschema:"Verbatim quotes supporting the claim"`
+	Text    string         `json:"text" jsonschema:"Atomic factual claim"`
+	Literal string         `json:"literal,omitempty" jsonschema:"Mangle Datalog goal atom"`
+	Cites   []MCPCite      `json:"cites" jsonschema:"Cited fragment/claim refs"`
+	Quotes  []MCPQuoteCite `json:"quotes,omitempty" jsonschema:"Supporting verbatim quotes"`
 }
 
 type MCPGroundedAnswerInput struct {
 	Claims               []MCPClaim `json:"claims,omitempty" jsonschema:"Claims grounded to recalled fragments"`
-	Question             string     `json:"question,omitempty" jsonschema:"Optional factual question to recall and ground automatically"`
-	Scope                string     `json:"scope,omitempty" jsonschema:"Optional memory scope when question is provided: all | mine | bought"`
-	Memory               string     `json:"memory,omitempty" jsonschema:"Optional Memory name filter when question is provided"`
-	Mode                 string     `json:"mode,omitempty" jsonschema:"remove (strip ungrounded, default) | flag"`
-	AutoAnchor           bool       `json:"autoAnchor,omitempty" jsonschema:"Anchor receipt and cited memories on BSV"`
-	AllowUnanchoredDraft bool       `json:"allowUnanchoredDraft,omitempty" jsonschema:"Allow local unanchored fragments"`
-	RequireSettledSPV    bool       `json:"requireSettledSPV,omitempty" jsonschema:"Require mined BSV SPV proofs for every citation"`
-	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"[Experimental, disabled by default] Attach Gear 1 BN254 PLONK ZK attestation hiding cited plaintext (requires --enable-zk)"`
-	IncludeBundle        bool       `json:"includeBundle,omitempty" jsonschema:"Include standalone .receipt.json AuditBundle in response"`
+	Question             string     `json:"question,omitempty" jsonschema:"Factual question to auto-recall and ground"`
+	Scope                string     `json:"scope,omitempty" jsonschema:"all|mine|bought"`
+	Memory               string     `json:"memory,omitempty" jsonschema:"Memory filter for question"`
+	Mode                 string     `json:"mode,omitempty" jsonschema:"remove (default)|flag"`
+	AutoAnchor           bool       `json:"autoAnchor,omitempty" jsonschema:"Anchor receipt on BSV"`
+	AllowUnanchoredDraft bool       `json:"allowUnanchoredDraft,omitempty" jsonschema:"Allow unanchored drafts"`
+	RequireSettledSPV    bool       `json:"requireSettledSPV,omitempty" jsonschema:"Require mined SPV proofs"`
+	PrivateMode          bool       `json:"privateMode,omitempty" jsonschema:"[Experimental] Gear 1 PLONK ZK attestation (--enable-zk)"`
+	IncludeBundle        bool       `json:"includeBundle,omitempty" jsonschema:"Include .receipt.json AuditBundle"`
+	PersistDerived       bool       `json:"persistDerived,omitempty" jsonschema:"Persist verified answer as derived AORG vertex"`
+	DerivedMemory        string     `json:"derivedMemory,omitempty" jsonschema:"Target Memory for persistDerived"`
 }
 
 type MCPVerifyInput struct {
-	Action          string   `json:"action,omitempty" jsonschema:"receipt (default) | prove | spv | compact | consistency | fields | zk (experimental)"`
-	Token           string   `json:"token,omitempty" jsonschema:"nektarr1.* Memory Receipt or nektarx1.* Box Receipt token"`
-	Query           string   `json:"query,omitempty" jsonschema:"Query or claim text to prove into a standalone .receipt.json bundle (action=prove)"`
-	Memory          string   `json:"memory,omitempty" jsonschema:"Memory name filter for prove/spv/compact/consistency/fields/zk"`
-	Seq             int64    `json:"seq,omitempty" jsonschema:"Fragment seq number for prove/spv/compact/fields/zk"`
-	AllowUnanchored bool     `json:"allowUnanchored,omitempty" jsonschema:"Allow signed unanchored draft bundle (action=prove)"`
-	FromN           int64    `json:"fromN,omitempty" jsonschema:"Start anchor batch for consistency proof"`
-	ToN             int64    `json:"toN,omitempty" jsonschema:"End anchor batch for consistency proof"`
-	Fields          []string `json:"fields,omitempty" jsonschema:"Selective-disclosure MPE fields for action=fields"`
-	ZKMode          string   `json:"zkMode,omitempty" jsonschema:"[Experimental] membership_clearance (default, requires --enable-zk) | status"`
-	Level           uint8    `json:"level,omitempty" jsonschema:"[Experimental] Required clearance level for Gear 1 PLONK membership proof"`
+	Action          string   `json:"action,omitempty" jsonschema:"receipt (default)|prove|spv|compact|consistency|fields|claims|zk"`
+	Token           string   `json:"token,omitempty" jsonschema:"nektarr1.* or nektarx1.* receipt token"`
+	Query           string   `json:"query,omitempty" jsonschema:"Query/claim to prove into .receipt.json (action=prove)"`
+	Memory          string   `json:"memory,omitempty" jsonschema:"Memory filter"`
+	Seq             int64    `json:"seq,omitempty" jsonschema:"Fragment seq"`
+	Claim           *int     `json:"claim,omitempty" jsonschema:"0-based claim index (action=prove)"`
+	Claims          []int    `json:"claims,omitempty" jsonschema:"0-based claim indices (action=claims|fields)"`
+	AllowUnanchored bool     `json:"allowUnanchored,omitempty" jsonschema:"Allow unanchored draft (action=prove)"`
+	FromN           int64    `json:"fromN,omitempty" jsonschema:"Start anchor batch"`
+	ToN             int64    `json:"toN,omitempty" jsonschema:"End anchor batch"`
+	Fields          []string `json:"fields,omitempty" jsonschema:"MPE fields (action=fields)"`
+	ZKMode          string   `json:"zkMode,omitempty" jsonschema:"[Experimental] membership_clearance|status"`
+	Level           uint8    `json:"level,omitempty" jsonschema:"[Experimental] Clearance level for ZK proof"`
 }
 
 type MCPMemoryInput struct {
@@ -223,20 +254,50 @@ func (tb *Toolbox) ExecRecallMECE(ctx context.Context, in MCPRecallInput) (any, 
 func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (any, error) {
 	if in.Contradicts > 0 {
 		return tb.ExecFeedbackContradicts(ctx, FeedbackContradictsInput{
-			Shard:  in.Memory,
-			Seq:    in.Contradicts,
-			Reason: in.Text,
+			Shard:       in.Memory,
+			Seq:         in.Contradicts,
+			TargetClaim: in.TargetClaim,
+			Reason:      in.Text,
+		})
+	}
+	var claimSpecs []memory.ClaimSpec
+	for _, ct := range in.Claims {
+		if trimmed := strings.TrimSpace(ct); trimmed != "" {
+			claimSpecs = append(claimSpecs, memory.ClaimSpec{Text: trimmed})
+		}
+	}
+	var edges []core.RefinementEdge
+	for _, es := range in.Refines {
+		kind := core.RefinementKind(strings.ToLower(strings.TrimSpace(es.Kind)))
+		if kind == "" {
+			kind = core.RefinementDerivedFrom
+		}
+		tShard := strings.TrimSpace(es.Memory)
+		if tShard == "" {
+			tShard = strings.TrimSpace(in.Memory)
+		}
+		edges = append(edges, core.RefinementEdge{
+			TargetShard: tShard,
+			TargetSeq:   es.Seq,
+			TargetClaim: es.Claim,
+			SourceClaim: es.SourceClaim,
+			Kind:        kind,
+			Reason:      es.Reason,
 		})
 	}
 	return tb.ExecRemember(ctx, RememberToolInput{
 		Memory:        in.Memory,
 		Text:          in.Text,
+		Claims:        claimSpecs,
+		FromReceipt:   in.FromReceipt,
+		Refines:       edges,
 		Path:          in.Path,
 		Branch:        in.Branch,
 		CommitMessage: in.CommitMessage,
 		Public:        in.Public,
 		AutoAnchor:    in.AutoAnchor,
 		Supersedes:    in.Supersedes,
+		TargetClaim:   in.TargetClaim,
 		BlobBase64:    in.BlobBase64,
 		MediaType:     in.MediaType,
 		BorgGroup:     in.BorgGroup,
@@ -245,15 +306,48 @@ func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (a
 
 func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAnswerInput) (any, error) {
 	if len(in.Claims) == 0 && strings.TrimSpace(in.Question) != "" {
-		return tb.RunPlaygroundLocal(ctx, in.Question, in.Scope, in.Memory)
+		playRes, err := tb.RunPlaygroundLocal(ctx, in.Question, in.Scope, in.Memory)
+		if err != nil || playRes == nil {
+			return playRes, err
+		}
+		if playRes.Grounded && playRes.ReceiptToken != "" && (in.PersistDerived || strings.TrimSpace(in.DerivedMemory) != "") {
+			targetMem := firstNonEmpty(strings.TrimSpace(in.DerivedMemory), strings.TrimSpace(in.Memory), "default")
+			remRes, rErr := tb.ExecRemember(ctx, RememberToolInput{
+				Memory:      targetMem,
+				FromReceipt: playRes.ReceiptToken,
+				AutoAnchor:  in.AutoAnchor,
+			})
+			if rErr != nil {
+				return nil, rErr
+			}
+			playRes.DerivedVertex = remRes
+		}
+		return playRes, nil
 	}
 	claims := make([]reasoning.Claim, 0, len(in.Claims))
 	for _, c := range in.Claims {
+		cites := make([]reasoning.FragmentRef, len(c.Cites))
+		for i, ct := range c.Cites {
+			cites[i] = reasoning.FragmentRef{
+				Shard: ct.Shard,
+				Seq:   ct.Seq,
+				Claim: reasoning.ClaimSelectorFromPtr(ct.Claim),
+			}
+		}
+		quotes := make([]reasoning.QuoteCite, len(c.Quotes))
+		for i, qc := range c.Quotes {
+			quotes[i] = reasoning.QuoteCite{
+				Quote: qc.Quote,
+				Shard: qc.Shard,
+				Seq:   qc.Seq,
+				Claim: reasoning.ClaimSelectorFromPtr(qc.Claim),
+			}
+		}
 		claims = append(claims, reasoning.Claim{
 			Text:    c.Text,
 			Literal: c.Literal,
-			Cites:   c.Cites,
-			Quotes:  c.Quotes,
+			Cites:   cites,
+			Quotes:  quotes,
 		})
 	}
 	res, err := tb.ExecGroundedAnswer(ctx, memory.GroundedAnswerInput{
@@ -263,6 +357,8 @@ func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAns
 		AllowUnanchoredDraft: in.AllowUnanchoredDraft,
 		RequireSettledSPV:    in.RequireSettledSPV,
 		PrivateMode:          in.PrivateMode,
+		PersistDerived:       in.PersistDerived,
+		DerivedMemory:        in.DerivedMemory,
 	})
 	if err != nil || !in.IncludeBundle || res == nil || res.ReceiptToken == "" {
 		return res, err
@@ -311,7 +407,14 @@ func (tb *Toolbox) ExecVerifyMECE(ctx context.Context, in MCPVerifyInput) (any, 
 	case "consistency":
 		return tb.ExecConsistencyProof(ctx, ConsistencyProofInput{Shard: in.Memory, FromN: in.FromN, ToN: in.ToN})
 	case "fields":
-		return tb.ExecRepo(ctx, RepoToolInput{Action: "prove", Memory: in.Memory, Seq: in.Seq, Fields: in.Fields})
+		fields := append([]string(nil), in.Fields...)
+		for _, cIdx := range in.Claims {
+			fields = append(fields, core.MPEClaimKey(cIdx))
+		}
+		return tb.ExecRepo(ctx, RepoToolInput{Action: "prove", Memory: in.Memory, Seq: in.Seq, Fields: fields})
+	case "claims":
+		cc := CallerContextFor(ctx, policy.Principal{})
+		return tb.mem.ProveFragmentClaimsAuthorized(ctx, in.Memory, in.Seq, in.Claims, cc.Principal)
 	case "zk":
 		return tb.ExecProveZK(ctx, ProveZKInput{
 			Mode:          in.ZKMode,
@@ -428,19 +531,35 @@ func (tb *Toolbox) ExecProveBundle(ctx context.Context, in MCPVerifyInput) (*mem
 
 	chosen := candidates[0]
 	ref := reasoning.FragmentRef{Shard: chosen.Shard, Seq: chosen.Seq}
+	quoteText := strings.TrimSpace(chosen.Text)
+	quoteCite := reasoning.QuoteCite{
+		Quote: quoteText,
+		Shard: chosen.Shard,
+		Seq:   chosen.Seq,
+	}
+	if in.Claim != nil {
+		cIdx := *in.Claim
+		if cIdx < 0 || cIdx >= len(chosen.Claims) {
+			return nil, fmt.Errorf("prove: claim index %d out of range [0, %d) for %s#%d", cIdx, len(chosen.Claims), chosen.Shard, chosen.Seq)
+		}
+		selectedClaim := chosen.Claims[cIdx]
+		if !selectedClaim.Active {
+			return nil, fmt.Errorf("prove: claim %s#%d#%d is invalidated (superseded or contradicted)", chosen.Shard, chosen.Seq, cIdx)
+		}
+		ref.Claim = reasoning.ClaimAt(cIdx)
+		ref.ClaimHash = selectedClaim.ClaimHash
+		quoteText = strings.TrimSpace(selectedClaim.Text)
+		quoteCite.Quote = quoteText
+		quoteCite.Claim = reasoning.ClaimAt(cIdx)
+	}
 	if err := tb.anchorRefsForProve(ctx, []reasoning.FragmentRef{ref}, in.AllowUnanchored); err != nil {
 		return nil, err
 	}
-	quoteText := strings.TrimSpace(chosen.Text)
 	ga, err := tb.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
 		Claims: []reasoning.Claim{{
-			Text:  quoteText,
-			Cites: []reasoning.FragmentRef{ref},
-			Quotes: []reasoning.QuoteCite{{
-				Quote: quoteText,
-				Shard: chosen.Shard,
-				Seq:   chosen.Seq,
-			}},
+			Text:   quoteText,
+			Cites:  []reasoning.FragmentRef{ref},
+			Quotes: []reasoning.QuoteCite{quoteCite},
 		}},
 		AutoAnchor:           false,
 		AllowUnanchoredDraft: in.AllowUnanchored,

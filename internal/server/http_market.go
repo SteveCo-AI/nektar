@@ -483,6 +483,10 @@ func (a *App) handleResumeInvocation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := rc.ResumeInvocation(r.Context(), id); err != nil {
+		if errors.Is(err, market.ErrInvocationNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}

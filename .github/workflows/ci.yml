@@ -221,9 +221,9 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
-      - name: check, knip & build Svelte 5 dashboard
+      - name: test, check, knip & build Svelte 5 dashboard
         working-directory: ui
-        run: npm install --no-audit --no-fund && npm run check && npm run knip && npm run build
+        run: npm install --no-audit --no-fund && npm test && npm run check && npm run knip && npm run build
       - name: verify embedded UI parity (ui/dist vs internal/server/ui_dist)
         run: |
           set -euo pipefail

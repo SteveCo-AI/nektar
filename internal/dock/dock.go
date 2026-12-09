@@ -170,15 +170,22 @@ func DetectAllWithOptions(opts DetectOptions) []ClientStatus {
 	checkPath := shouldCheckPath(opts)
 
 	specs := AllTargets(home)
+	filterID := strings.ToLower(strings.TrimSpace(opts.ClientID))
+	var installedBins map[string]bool
+	if checkPath {
+		installedBins = lookupInstalledClientBinaries()
+	}
 	out := make([]ClientStatus, 0, len(specs))
 	for _, t := range specs {
-		out = append(out, detectSpec(home, t, checkPath, opts))
+		if filterID != "" && t.ID != filterID {
+			continue
+		}
+		out = append(out, detectSpec(home, t, installedBins[t.ID], opts))
 	}
 	return out
 }
 
-func detectSpec(home string, t TargetSpec, checkPath bool, opts DetectOptions) ClientStatus {
-	binFound := checkPath && lookupClientBinary(t.ID)
+func detectSpec(home string, t TargetSpec, binFound bool, opts DetectOptions) ClientStatus {
 	cs := ClientStatus{
 		ID:              t.ID,
 		Label:           t.Label,

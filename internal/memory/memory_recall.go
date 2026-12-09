@@ -55,6 +55,8 @@ type RecallInput struct {
 type RecalledFragment struct {
 	Shard            string                   `json:"shard"`
 	Seq              int64                    `json:"seq"`
+	AORGKind         core.AORGKind            `json:"aorgKind,omitempty"`
+	Claims           []RecalledClaim          `json:"claims,omitempty"`
 	Path             string                   `json:"path,omitempty"`
 	CommitHash       string                   `json:"commitHash,omitempty"`
 	TransitionHash   string                   `json:"transitionHash,omitempty"`
@@ -300,9 +302,13 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 	if r.Tainted || originTier != "self" {
 		safeText = policy.ScanInboundKnowledge(text).SanitizedText
 	}
+	val := s.EvaluateFragmentValidity(r.Shard, r.Seq)
+	recalledClaims := s.buildRecalledClaims(r, []byte(safeText), val)
 	item := RecalledFragment{
 		Shard:            r.Shard,
 		Seq:              r.Seq,
+		AORGKind:         core.ClassifyAORGKind(refines),
+		Claims:           recalledClaims,
 		Path:             r.Path,
 		CommitHash:       r.CommitHash,
 		TransitionHash:   r.TransitionHash,

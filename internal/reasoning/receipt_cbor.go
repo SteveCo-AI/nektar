@@ -7,10 +7,17 @@ import (
 )
 
 func fragmentRefToCBOR(ref FragmentRef) cbor.Map {
-	return cbor.Map{
+	m := cbor.Map{
 		{Key: uint64(1), Val: ref.Shard},
 		{Key: uint64(2), Val: ref.Seq},
 	}
+	if ref.Claim.HasIndex() {
+		m = append(m, cbor.Pair{Key: uint64(3), Val: int64(ref.Claim.Index())})
+	}
+	if ref.ClaimHash != "" {
+		m = append(m, cbor.Pair{Key: uint64(5), Val: ref.ClaimHash})
+	}
+	return m
 }
 
 func fragmentRefsToCBOR(refs []FragmentRef) []cbor.Value {
@@ -76,11 +83,15 @@ func zkAttestationToCBOR(att ZKAttestation) cbor.Map {
 }
 
 func quoteCiteToCBOR(q QuoteCite) cbor.Map {
-	return cbor.Map{
+	m := cbor.Map{
 		{Key: uint64(1), Val: q.Quote},
 		{Key: uint64(2), Val: q.Shard},
 		{Key: uint64(3), Val: q.Seq},
 	}
+	if q.Claim.HasIndex() {
+		m = append(m, cbor.Pair{Key: uint64(5), Val: int64(q.Claim.Index())})
+	}
+	return m
 }
 
 func claimsToCBOR(claims []Claim) []cbor.Value {

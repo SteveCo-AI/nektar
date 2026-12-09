@@ -364,6 +364,27 @@ func verifyAnchorSettlement(ctx context.Context, anchorTx *transaction.Transacti
 	return VerifyResult{OK: true, Settled: true, AncestryVerified: true, AnchorState: "mined", BlockHeight: blockHeight, Depth: depth}
 }
 
+// VerifyAnchorTxBEEF parses an AtomicBEEF containing a NektarAnchor transaction, decodes output 0's
+// on-chain AnchorState, and verifies SPV settlement (or structural validity when checkHeaders is false).
+func VerifyAnchorTxBEEF(
+	ctx context.Context,
+	beef []byte,
+	tracker chaintracker.ChainTracker,
+	checkHeaders bool,
+	minDepth int,
+) (*AnchorState, VerifyResult) {
+	parsedBeef, anchorTx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
+	if err != nil || anchorTx == nil || len(anchorTx.Outputs) == 0 || anchorTx.Outputs[0] == nil || anchorTx.Outputs[0].LockingScript == nil {
+		return nil, VerifyResult{OK: false, Reason: "BEEFInvalid", Detail: "failed to parse anchor AtomicBEEF"}
+	}
+	st, err := DecodeNektarAnchor(*anchorTx.Outputs[0].LockingScript)
+	if err != nil {
+		return nil, VerifyResult{OK: false, Reason: "AnchorDecodeInvalid", Detail: err.Error()}
+	}
+	vr := verifyAnchorSettlement(ctx, anchorTx, parsedBeef, tracker, checkHeaders, minDepth)
+	return st, vr
+}
+
 func checkConfirmationDepth(ctx context.Context, tracker chaintracker.ChainTracker, blockHeight uint32, minDepth int) (int, *VerifyResult) {
 	if minDepth <= 1 {
 		return 1, nil

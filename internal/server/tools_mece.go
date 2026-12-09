@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/ingest"
 	"github.com/kryptokrates/nektar/internal/market"
@@ -214,17 +215,21 @@ type MCPNodeInput struct {
 }
 
 type MCPSecurityInput struct {
-	Action          string   `json:"action" jsonschema:"borg|clearance|rotateLattice|authorize"`
-	Op              string   `json:"op,omitempty" jsonschema:"Borg op: create|add|revoke|get|bindHall|exportEpoch|importEpoch"`
-	GroupID         string   `json:"groupId,omitempty" jsonschema:"Borg group ID"`
-	Memory          string   `json:"memory,omitempty" jsonschema:"Target Memory name for clearance/rotateLattice/authorize"`
-	PubHex          string   `json:"pubHex,omitempty" jsonschema:"Member or recipient compressed secp256k1 pubkey hex"`
-	MaxLevel        int      `json:"maxLevel,omitempty" jsonschema:"Max clearance level"`
-	Domains         []string `json:"domains,omitempty" jsonschema:"Clearance domains"`
-	PrincipalID     string   `json:"principalId,omitempty" jsonschema:"Principal ID for Cedar dry-run authorize"`
-	PrincipalLevel  int64    `json:"principalLevel,omitempty" jsonschema:"Principal clearance level for authorize"`
-	AuthAction      string   `json:"authAction,omitempty" jsonschema:"Cedar action name for authorize"`
-	ResourceID      string   `json:"resourceId,omitempty" jsonschema:"Cedar resource ID for authorize"`
+	Action          string                  `json:"action" jsonschema:"borg|clearance|rotateLattice|authorize|rotateKey|revokeKey"`
+	Op              string                  `json:"op,omitempty" jsonschema:"Borg op: create|add|revoke|get|bindHall|exportEpoch|importEpoch"`
+	GroupID         string                  `json:"groupId,omitempty" jsonschema:"Borg group ID"`
+	Memory          string                  `json:"memory,omitempty" jsonschema:"Target Memory name for clearance/rotateLattice/authorize/rotateKey"`
+	PubHex          string                  `json:"pubHex,omitempty" jsonschema:"Member, recipient, new owner, or revoked compressed secp256k1 pubkey hex"`
+	GenesisPubHex   string                  `json:"genesisPubHex,omitempty" jsonschema:"Genesis pubkey hex for dual-signed RotationCert"`
+	RotationCert    *contracts.RotationCert `json:"rotationCert,omitempty" jsonschema:"Dual-signed §19 RotationCert to append to __identity__"`
+	Reason          string                  `json:"reason,omitempty" jsonschema:"Revocation reason for action=revokeKey"`
+	AutoAnchor      bool                    `json:"autoAnchor,omitempty" jsonschema:"Anchor __identity__/__revocations__ immediately"`
+	MaxLevel        int                     `json:"maxLevel,omitempty" jsonschema:"Max clearance level"`
+	Domains         []string                `json:"domains,omitempty" jsonschema:"Clearance domains"`
+	PrincipalID     string                  `json:"principalId,omitempty" jsonschema:"Principal ID for Cedar dry-run authorize"`
+	PrincipalLevel  int64                   `json:"principalLevel,omitempty" jsonschema:"Principal clearance level for authorize"`
+	AuthAction      string                  `json:"authAction,omitempty" jsonschema:"Cedar action name for authorize"`
+	ResourceID      string                  `json:"resourceId,omitempty" jsonschema:"Cedar resource ID for authorize"`
 }
 
 // --- MECE Executors ---
@@ -934,7 +939,63 @@ func (tb *Toolbox) ExecSecurityMECE(ctx context.Context, in MCPSecurityInput) (a
 			Action:    in.AuthAction,
 			Resource:  policy.Resource{Type: "Fragment", ID: in.ResourceID, Shard: in.Memory},
 		})
+	case "rotatekey":
+		return tb.execSecurityRotateKey(ctx, in)
+	case "revokekey":
+		return tb.execSecurityRevokeKey(ctx, in)
 	default:
-		return nil, fmt.Errorf("security: unknown action %q (want borg|clearance|rotateLattice|authorize)", in.Action)
+		return nil, fmt.Errorf("security: unknown action %q (want borg|clearance|rotateLattice|authorize|rotateKey|revokeKey)", in.Action)
 	}
+}
+
+func (tb *Toolbox) execSecurityRotateKey(ctx context.Context, in MCPSecurityInput) (any, error) {
+	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required for rotateKey")
+	}
+	out := map[string]any{}
+	if in.RotationCert != nil {
+		genPub := strings.TrimSpace(in.GenesisPubHex)
+		if genPub == "" {
+			genPub = in.RotationCert.PrevPubHex
+		}
+		batch, err := tb.mem.AppendRotationCert(ctx, genPub, *in.RotationCert, in.AutoAnchor)
+		if err != nil {
+			return nil, err
+		}
+		out["epoch"] = in.RotationCert.Epoch
+		out["newPubHex"] = in.RotationCert.NewPubHex
+		out["revocationSmtRoot"] = tb.mem.RevocationSMTRoot()
+		if batch != nil {
+			out["identityAnchorTxid"] = batch.TxID
+		}
+	}
+	if strings.TrimSpace(in.Memory) != "" && strings.TrimSpace(in.PubHex) != "" {
+		rotBatch, err := tb.mem.RotateShardOwner(ctx, strings.TrimSpace(in.Memory), strings.TrimSpace(in.PubHex))
+		if err != nil {
+			return nil, err
+		}
+		out["memory"] = in.Memory
+		out["rotateTxid"] = rotBatch.TxID
+	}
+	if len(out) == 0 {
+		return nil, errors.New("security rotateKey requires rotationCert or (memory + pubHex)")
+	}
+	return out, nil
+}
+
+func (tb *Toolbox) execSecurityRevokeKey(ctx context.Context, in MCPSecurityInput) (any, error) {
+	if cc := CallerContextFor(ctx, policy.Principal{}); cc.FromHTTP && !cc.IsOperator {
+		return nil, errors.New("operator token required for revokeKey")
+	}
+	smtRoot, err := tb.mem.RevokeKey(ctx, in.PubHex, firstNonEmpty(strings.TrimSpace(in.Reason), "operator-revocation"))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"keyId": strings.ToLower(strings.TrimSpace(in.PubHex)), "revocationSmtRoot": smtRoot}
+	if in.AutoAnchor {
+		if batch, aErr := tb.mem.AnchorShard(ctx, memory.RevocationsShard); aErr == nil && batch != nil {
+			out["anchorTxid"] = batch.TxID
+		}
+	}
+	return out, nil
 }

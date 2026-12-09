@@ -169,8 +169,13 @@ func (s *Service) appendAcceptedEdgeAtoms(shard string, seq int64, textOut strin
 }
 
 func collectGroundedClaimOutputs(report *reasoning.GroundingReport) ([]string, []reasoning.FragmentRef, []reasoning.FragmentRef) {
+	type refCoord struct {
+		shard string
+		seq   int64
+		claim reasoning.ClaimSelector
+	}
 	var parts []string
-	seenRefs := make(map[reasoning.FragmentRef]bool)
+	seenCoords := make(map[refCoord]bool)
 	var refs []reasoning.FragmentRef
 	seenRuleRefs := make(map[reasoning.FragmentRef]bool)
 	var ruleRefs []reasoning.FragmentRef
@@ -180,15 +185,17 @@ func collectGroundedClaimOutputs(report *reasoning.GroundingReport) ([]string, [
 		}
 		parts = append(parts, gc.Text)
 		for _, r := range gc.Cites {
-			if !seenRefs[r] {
-				seenRefs[r] = true
+			rc := refCoord{shard: r.Shard, seq: r.Seq, claim: r.Claim}
+			if !seenCoords[rc] {
+				seenCoords[rc] = true
 				refs = append(refs, r)
 			}
 		}
 		for _, q := range gc.Quotes {
-			r := reasoning.FragmentRef{Shard: q.Shard, Seq: q.Seq}
-			if !seenRefs[r] {
-				seenRefs[r] = true
+			r := reasoning.FragmentRef{Shard: q.Shard, Seq: q.Seq, Claim: q.Claim}
+			rc := refCoord{shard: r.Shard, seq: r.Seq, claim: r.Claim}
+			if !seenCoords[rc] {
+				seenCoords[rc] = true
 				refs = append(refs, r)
 			}
 		}
@@ -800,6 +807,16 @@ func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.Receip
 				Receipt:      &rcp,
 				TruthNote:    reasoning.TruthNote,
 			}
+		}
+	}
+	if rcp.IssuerPub != "" && !s.IsKeyValidAt(rcp.IssuerPub, rcp.Timestamp) {
+		return nil, nil, &ReceiptVerification{
+			Verdict:      "red",
+			Reason:       "receipt issuer key is revoked or outside deprecation horizon (§19)",
+			ReceiptHash:  h,
+			ReceiptToken: tok,
+			Receipt:      &rcp,
+			TruthNote:    reasoning.TruthNote,
 		}
 	}
 	return &rec, &rcp, &ReceiptVerification{

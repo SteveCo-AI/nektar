@@ -168,7 +168,7 @@ func (s *Service) openFragmentPlaintext(ctx context.Context, r store.FragmentRec
 	if len(r.Provenance) == 0 || !core.VerifyHDP(plaintext, r.Provenance, hdpBytes) {
 		return nil, false
 	}
-	if prov, pErr := core.ParseProvenance(r.Provenance); pErr != nil || s.IsKeyRevoked(prov.SignerPub) {
+	if prov, pErr := core.ParseProvenance(r.Provenance); pErr != nil || !s.IsKeyValidAt(prov.SignerPub, prov.Time) {
 		return nil, false
 	}
 	return plaintext, true
@@ -284,6 +284,7 @@ type recallBuildState struct {
 	anchorSettled        map[int64]bool
 	verifySPV            bool
 	allowUnanchoredDraft bool
+	includeSuperseded    bool
 	spvMemos             map[recallBatchKey]*contracts.AnchorBatchMemo
 }
 
@@ -307,6 +308,7 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 	}
 	val := s.EvaluateFragmentValidity(r.Shard, r.Seq)
 	recalledClaims := s.buildRecalledClaims(r, []byte(safeText), val)
+	projectedText := projectActiveRecalledText(safeText, recalledClaims, val, st != nil && st.includeSuperseded)
 	item := RecalledFragment{
 		Shard:            r.Shard,
 		Seq:              r.Seq,
@@ -315,7 +317,7 @@ func (s *Service) buildRecalledFragment(ctx context.Context, r store.FragmentRec
 		Path:             r.Path,
 		CommitHash:       r.CommitHash,
 		TransitionHash:   r.TransitionHash,
-		Text:             safeText,
+		Text:             projectedText,
 		HDP:              r.HDP,
 		Leaf:             r.Leaf,
 		Level:            r.Level,

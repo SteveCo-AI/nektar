@@ -241,37 +241,6 @@ func (s *Service) visitRefinementParents(sh string, sq int64, dfs func(string, i
 	return nil
 }
 
-func collectProvenanceKind(shard string, kind core.RefinementKind, r store.FragmentRecord, hdpToSeq map[string]int64, out map[int64]int64) {
-	if len(r.Provenance) == 0 {
-		return
-	}
-	prov, pErr := core.ParseProvenance(r.Provenance)
-	if pErr != nil {
-		return
-	}
-	for _, e := range prov.Refines {
-		// Claim-specific refinements invalidate only the targeted sub-claim (unless all claims are invalidated,
-		// which is rolled up by EvaluateFragmentValidityAtHeight).
-		if e.Kind != kind || e.TargetClaim != nil {
-			continue
-		}
-		tShard := e.TargetShard
-		if tShard == "" {
-			tShard = r.Shard
-		}
-		if tShard != shard {
-			continue
-		}
-		tSeq := e.TargetSeq
-		if tSeq <= 0 && e.TargetHDP != "" {
-			tSeq = hdpToSeq[strings.ToLower(e.TargetHDP)]
-		}
-		if tSeq > 0 && r.Seq > out[tSeq] {
-			out[tSeq] = r.Seq
-		}
-	}
-}
-
 func (s *Service) anchorHeightMap(shard string) map[int64]int64 {
 	m := make(map[int64]int64)
 	if anchors, err := s.db.ListAnchors(shard); err == nil {
@@ -295,54 +264,69 @@ func visibleAtBlockHeight(r store.FragmentRecord, heights map[int64]int64, maxBl
 	return h > 0 && h <= maxBlockHeight
 }
 
-// CollectSupersededSeqs returns a map targetSeq -> newest superseding seq across both legacy
-// Supersedes columns, cryptographically signed Provenance.Refines edges of kind "supersedes",
-// and cross-shard __revocations__ retraction vertices.
+func aorgEdgeVisibleAtBlockHeight(e store.AORGEdgeRow, maxBlockHeight int64, heightsByShard map[string]map[int64]int64, svc *Service) bool {
+	if maxBlockHeight <= 0 {
+		return true
+	}
+	if e.FromBatchN < 0 {
+		return false
+	}
+	hm, ok := heightsByShard[e.FromShard]
+	if !ok {
+		hm = svc.anchorHeightMap(e.FromShard)
+		heightsByShard[e.FromShard] = hm
+	}
+	h := hm[e.FromBatchN]
+	return h > 0 && h <= maxBlockHeight
+}
+
+// CollectSupersededSeqs returns a map targetSeq -> newest superseding seq across intra-shard,
+// cross-shard (__revocations__), claim-rollup, and derived AORG ViewSound invalidations.
 func (s *Service) CollectSupersededSeqs(shard string) map[int64]int64 {
 	return s.CollectSupersededSeqsAtHeight(shard, 0)
 }
 
 // CollectSupersededSeqsAtHeight returns targetSeq -> superseding seq restricted to revisions
-// anchored at block height <= maxBlockHeight (or all active revisions when maxBlockHeight <= 0).
+// anchored at block height <= maxBlockHeight (or all active revisions when maxBlockHeight <= 0),
+// indexed directly via SQLite aorg_edges without scanning or CBOR-parsing the entire shard.
 func (s *Service) CollectSupersededSeqsAtHeight(shard string, maxBlockHeight int64) map[int64]int64 {
 	out := make(map[int64]int64)
-	records, err := s.db.ListFragments(shard)
+	if s == nil || s.db == nil {
+		return out
+	}
+	incoming, err := s.db.ListShardAORGIncomingEdgesOpts(shard, maxBlockHeight > 0)
 	if err != nil {
 		return out
 	}
-	heights := s.anchorHeightMap(shard)
-	hdpToSeq := make(map[string]int64, len(records))
-	for _, r := range records {
-		hdpToSeq[strings.ToLower(r.HDP)] = r.Seq
-	}
-	for _, r := range records {
-		if !visibleAtBlockHeight(r, heights, maxBlockHeight) {
+	heightsByShard := make(map[string]map[int64]int64)
+	candidateSeqs := make(map[int64]bool)
+	for _, e := range incoming {
+		if e.ToSeq <= 0 || !aorgEdgeVisibleAtBlockHeight(e, maxBlockHeight, heightsByShard, s) {
 			continue
 		}
-		if maxBlockHeight <= 0 && r.Forgotten {
+		if core.RefinementKind(e.Kind) == core.RefinementSupersedes && e.ToClaimIdx < 0 {
+			supSeq := e.FromSeq
+			if e.FromShard != shard || supSeq <= 0 {
+				supSeq = 1
+			}
+			if supSeq > out[e.ToSeq] {
+				out[e.ToSeq] = supSeq
+			}
 			continue
 		}
-		if r.Supersedes > 0 && r.Seq > out[r.Supersedes] {
-			out[r.Supersedes] = r.Seq
-		}
-		collectProvenanceKind(shard, core.RefinementSupersedes, r, hdpToSeq, out)
+		candidateSeqs[e.ToSeq] = true
 	}
-	if shard != RevocationsShard {
-		s.collectCrossShardRetractions(shard, hdpToSeq, maxBlockHeight, out)
-		s.collectAORGViewSoundInvalidations(shard, records, maxBlockHeight, out)
+	if shard != RevocationsShard && !IsSystemShard(shard) {
+		if outgoingSeqs, oErr := s.db.ListShardAORGOutgoingSeqs(shard); oErr == nil {
+			for _, sq := range outgoingSeqs {
+				if out[sq] == 0 {
+					candidateSeqs[sq] = true
+				}
+			}
+		}
+		s.collectAORGViewSoundForCandidates(shard, candidateSeqs, maxBlockHeight, heightsByShard, out)
 	}
 	return out
-}
-
-func fragmentNeedsAORGViewEval(r store.FragmentRecord, hasIncoming map[int64]bool) bool {
-	if hasIncoming[r.Seq] {
-		return true
-	}
-	if len(r.Provenance) == 0 {
-		return false
-	}
-	prov, err := core.ParseProvenance(r.Provenance)
-	return err == nil && len(prov.Refines) > 0
 }
 
 func parseSameShardSupersederSeq(shard, supersededBy string) int64 {
@@ -357,83 +341,85 @@ func parseSameShardSupersederSeq(shard, supersededBy string) int64 {
 	return 1
 }
 
-func recordAORGViewInvalidation(shard string, r store.FragmentRecord, val FragmentValidity, out map[int64]int64) {
-	if val.FragmentSupersededBy != "" {
-		out[r.Seq] = parseSameShardSupersederSeq(shard, val.FragmentSupersededBy)
+func (s *Service) collectAORGViewSoundForCandidates(
+	shard string,
+	candidates map[int64]bool,
+	maxBlockHeight int64,
+	heightsByShard map[string]map[int64]int64,
+	out map[int64]int64,
+) {
+	if len(candidates) == 0 {
 		return
 	}
-	if val.FragmentContradicted == "" || len(r.Provenance) == 0 {
-		return
+	vc := &validityEvalCtx{
+		svc:            s,
+		maxBlockHeight: maxBlockHeight,
+		heightsByShard: heightsByShard,
+		memo:           make(map[string]FragmentValidity),
+		visiting:       make(map[string]bool),
 	}
-	// Derived AORG vertices whose premises are contradicted leave CurrentView (AORG.tla ViewSound).
-	if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil && core.ClassifyAORGKind(prov.Refines) == core.AORGDerived {
-		out[r.Seq] = 1
-	}
-}
-
-func (s *Service) collectAORGViewSoundInvalidations(shard string, records []store.FragmentRecord, maxBlockHeight int64, out map[int64]int64) {
-	if s == nil || s.db == nil || IsSystemShard(shard) {
-		return
-	}
-	hasIncoming := make(map[int64]bool)
-	if incoming, err := s.db.ListShardAORGIncomingEdges(shard); err == nil {
-		for _, e := range incoming {
-			if e.ToSeq > 0 {
-				hasIncoming[e.ToSeq] = true
-			}
-		}
-	}
-	var vc *validityEvalCtx
-	for _, r := range records {
-		if r.Forgotten || out[r.Seq] > 0 || !fragmentNeedsAORGViewEval(r, hasIncoming) {
+	for sq := range candidates {
+		if out[sq] > 0 {
 			continue
 		}
-		if vc == nil {
-			vc = &validityEvalCtx{
-				svc:            s,
-				maxBlockHeight: maxBlockHeight,
-				heightsByShard: make(map[string]map[int64]int64),
-				memo:           make(map[string]FragmentValidity),
-				visiting:       make(map[string]bool),
-			}
-		}
-		recordAORGViewInvalidation(shard, r, vc.eval(shard, r.Seq), out)
-	}
-}
-
-func (s *Service) collectCrossShardRetractions(shard string, hdpToSeq map[string]int64, maxBlockHeight int64, out map[int64]int64) {
-	revs, err := s.db.ListFragments(RevocationsShard)
-	if err != nil || len(revs) == 0 {
-		return
-	}
-	revHeights := s.anchorHeightMap(RevocationsShard)
-	for _, rv := range revs {
-		if rv.Forgotten || !visibleAtBlockHeight(rv, revHeights, maxBlockHeight) {
+		val := vc.eval(shard, sq)
+		if val.FragmentSupersededBy != "" {
+			out[sq] = parseSameShardSupersederSeq(shard, val.FragmentSupersededBy)
 			continue
 		}
-		collectProvenanceKind(shard, core.RefinementSupersedes, rv, hdpToSeq, out)
+		if val.FragmentContradicted == "" {
+			continue
+		}
+		// Derived AORG vertices whose premises are contradicted leave CurrentView (AORG.tla ViewSound).
+		if parents, pErr := s.db.ListAORGParents(shard, sq); pErr == nil {
+			for _, p := range parents {
+				if core.RefinementKind(p.Kind) == core.RefinementDerivedFrom {
+					out[sq] = 1
+					break
+				}
+			}
+		}
 	}
 }
 
 // CollectContradictedSeqsAtHeight returns targetSeq -> newest active non-superseded contradicting seq
-// restricted to fragments anchored at <= maxBlockHeight (or all active fragments when maxBlockHeight <= 0).
+// restricted to fragments anchored at <= maxBlockHeight (or all active fragments when maxBlockHeight <= 0),
+// indexed directly via SQLite aorg_edges.
 func (s *Service) CollectContradictedSeqsAtHeight(shard string, maxBlockHeight int64) map[int64]int64 {
 	out := make(map[int64]int64)
-	records, err := s.db.ListFragments(shard)
-	if err != nil {
+	if s == nil || s.db == nil {
 		return out
 	}
-	sup := s.CollectSupersededSeqsAtHeight(shard, maxBlockHeight)
-	heights := s.anchorHeightMap(shard)
-	hdpToSeq := make(map[string]int64, len(records))
-	for _, r := range records {
-		hdpToSeq[strings.ToLower(r.HDP)] = r.Seq
+	incoming, err := s.db.ListShardAORGIncomingEdgesOpts(shard, false)
+	if err != nil || len(incoming) == 0 {
+		return out
 	}
-	for _, r := range records {
-		if r.Forgotten || sup[r.Seq] > 0 || !visibleAtBlockHeight(r, heights, maxBlockHeight) {
+	supByShard := map[string]map[int64]int64{
+		shard: s.CollectSupersededSeqsAtHeight(shard, maxBlockHeight),
+	}
+	heightsByShard := make(map[string]map[int64]int64)
+	for _, e := range incoming {
+		if core.RefinementKind(e.Kind) != core.RefinementContradicts || e.ToClaimIdx >= 0 || e.ToSeq <= 0 {
 			continue
 		}
-		collectProvenanceKind(shard, core.RefinementContradicts, r, hdpToSeq, out)
+		if !aorgEdgeVisibleAtBlockHeight(e, maxBlockHeight, heightsByShard, s) {
+			continue
+		}
+		fromSup, ok := supByShard[e.FromShard]
+		if !ok {
+			fromSup = s.CollectSupersededSeqsAtHeight(e.FromShard, maxBlockHeight)
+			supByShard[e.FromShard] = fromSup
+		}
+		if fromSup[e.FromSeq] > 0 {
+			continue
+		}
+		cSeq := e.FromSeq
+		if e.FromShard != shard || cSeq <= 0 {
+			cSeq = 1
+		}
+		if cSeq > out[e.ToSeq] {
+			out[e.ToSeq] = cSeq
+		}
 	}
 	return out
 }

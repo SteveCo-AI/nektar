@@ -198,7 +198,7 @@ func (vc *validityEvalCtx) isSourceActiveContradictor(fromShard string, fromSeq 
 }
 
 func (vc *validityEvalCtx) applyIncomingEdges(shard string, seq int64, hdp string, res *FragmentValidity) {
-	children, err := vc.svc.db.ListAORGChildren(shard, seq, hdp)
+	children, err := vc.svc.db.ListAORGChildrenOpts(shard, seq, hdp, vc.maxBlockHeight > 0)
 	if err != nil {
 		return
 	}

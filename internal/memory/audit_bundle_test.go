@@ -46,7 +46,7 @@ func TestConsensusTimeRevocationSMTRotationChainAndOfflineAuditBundle(t *testing
 		t.Fatal("expected oldPubHex to be revoked in 256-bit SMT")
 	}
 
-	// 2. Append a dual-signed RotationCert C_U^(1) from genesis identity -> active signing pubkey!
+	// 2. Append a dual-signed RotationCert C_U^(1) with §19 DeprecationHorizonSec delta_1 from genesis -> active signing pubkey!
 	signPub, err := port.SigningPubKey(ctx)
 	if err != nil {
 		t.Fatalf("SigningPubKey: %v", err)
@@ -54,11 +54,14 @@ func TestConsensusTimeRevocationSMTRotationChainAndOfflineAuditBundle(t *testing
 	activeSignPubHex := hex.EncodeToString(signPub.Compressed())
 	genKey, _ := ec.NewPrivateKey()
 	genPubHex := hex.EncodeToString(genKey.PubKey().Compressed())
-	rotCert, err := contracts.SignRotationCert(
-		1,
-		genPubHex,
-		activeSignPubHex,
-		1700010000,
+	rotCert, err := contracts.SignRotationCertWithHorizon(
+		contracts.RotationCertSpec{
+			Epoch:                 1,
+			PrevPubHex:            genPubHex,
+			NewPubHex:             activeSignPubHex,
+			Timestamp:             1700010000,
+			DeprecationHorizonSec: 200_000_000, // ~6.3 years horizon covering current wall clock
+		},
 		func(d []byte) ([]byte, error) {
 			sig, sErr := genKey.Sign(d)
 			if sErr != nil {
@@ -127,7 +130,14 @@ func TestConsensusTimeRevocationSMTRotationChainAndOfflineAuditBundle(t *testing
 		t.Fatalf("VerifyAuditBundle failed: err=%v ver=%+v", err, ver)
 	}
 
-	// 5. Negative checks: wrong TrustedPolicyDAGRoot or tampered RotationChain MUST fail closed!
+	// 5. Negative checks: wrong TrustedPolicyDAGRoot, SMT bypass, stripped Authorship, or expired DeprecationHorizon MUST fail closed!
+	if len(bundle.RotationProofs) == 0 {
+		t.Fatal("expected SPV RotationProofs from __identity__ in AuditBundle")
+	}
+	citeEv, okCite := bundle.Citations["chronos#1"]
+	if !okCite || citeEv.Authorship == nil || citeEv.Authorship.Method != "genesis" {
+		t.Fatalf("expected 1-batch genesis Authorship sigma_0 on chronos#1, got %+v", citeEv.Authorship)
+	}
 	verWrongPol, _ := VerifyAuditBundle(ctx, bundle, AuditVerifyOptions{
 		Tracker:              port.Tracker(),
 		TrustedPolicyDAGRoot: "ff" + svc.PolicyDAG().RootHex()[2:],
@@ -135,6 +145,37 @@ func TestConsensusTimeRevocationSMTRotationChainAndOfflineAuditBundle(t *testing
 	})
 	if verWrongPol.OK || verWrongPol.Verdict != "red" {
 		t.Fatalf("expected VerifyAuditBundle to reject untrusted PolicyDAG root, got %+v", verWrongPol)
+	}
+
+	// O-02 regression check: stripping AnchorBatchMeta from RevocationProofs MUST fail closed!
+	tamperedSMT := *bundle
+	tamperedSMT.RevocationProofs = append([]AuditRevocationProof(nil), bundle.RevocationProofs...)
+	tamperedSMT.RevocationProofs[0].AnchorBatchMeta = nil
+	tamperedSMT.BundleHash, _ = computeAuditBundleHash(tamperedSMT)
+	if verNoMeta, _ := VerifyAuditBundle(ctx, &tamperedSMT, AuditVerifyOptions{
+		Tracker:            port.Tracker(),
+		ExpectedGenesisPub: genPubHex,
+	}); verNoMeta.OK {
+		t.Fatalf("O-02 regression: VerifyAuditBundle accepted stripped AnchorBatchMeta: %+v", verNoMeta)
+	}
+
+	// O-03 regression check: stripping genesis Authorship sigma_0 MUST fail closed!
+	tamperedAuth := *bundle
+	tamperedAuth.Citations = map[string]AuditFragmentEvidence{"chronos#1": citeEv}
+	noAuth := citeEv
+	noAuth.Authorship = nil
+	tamperedAuth.Citations["chronos#1"] = noAuth
+	tamperedAuth.BundleHash, _ = computeAuditBundleHash(tamperedAuth)
+	if verNoAuth, _ := VerifyAuditBundle(ctx, &tamperedAuth, AuditVerifyOptions{
+		Tracker:            port.Tracker(),
+		ExpectedGenesisPub: genPubHex,
+	}); verNoAuth.OK {
+		t.Fatalf("O-03 regression: VerifyAuditBundle accepted missing genesis Authorship: %+v", verNoAuth)
+	}
+
+	// O-05 regression check: expired DeprecationHorizonSec delta_i MUST fail closed in VerifyRotationCertChainAt!
+	if _, hErr := contracts.VerifyRotationCertChainAt(genPubHex, bundle.RotationChain, 1700010000+200_000_001); hErr == nil {
+		t.Fatal("O-05 regression: VerifyRotationCertChainAt accepted usage beyond deprecation horizon delta_i")
 	}
 }
 

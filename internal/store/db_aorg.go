@@ -293,7 +293,11 @@ func (d *DB) GetFragmentClaim(shard string, seq int64, claimIdx int) (FragmentCl
 }
 
 const aorgEdgeSelectCols = `
-	e.from_shard, e.from_seq, e.from_claim_idx, e.to_shard, e.to_seq, e.to_claim_idx,
+	e.from_shard, e.from_seq, e.from_claim_idx, e.to_shard,
+	CASE WHEN e.to_seq > 0 THEN e.to_seq
+	     ELSE COALESCE((SELECT tf.seq FROM fragments tf WHERE tf.shard = e.to_shard AND lower(tf.hdp) = e.target_hdp LIMIT 1), 0)
+	END,
+	e.to_claim_idx,
 	e.target_hdp, e.target_leaf, e.target_claim_hash, e.kind, e.reason, e.created_at,
 	COALESCE(f.batch_n, -1)`
 
@@ -309,9 +313,18 @@ func scanAORGEdge(s scanner) (AORGEdgeRow, error) {
 
 // ListAORGChildren returns all active (non-forgotten) incoming edges targeting (toShard, toSeq) or toHDP across ALL shards.
 func (d *DB) ListAORGChildren(toShard string, toSeq int64, toHDP string) ([]AORGEdgeRow, error) {
+	return d.ListAORGChildrenOpts(toShard, toSeq, toHDP, false)
+}
+
+// ListAORGChildrenOpts returns incoming edges targeting (toShard, toSeq) or toHDP, optionally including forgotten sources (for historical height replay).
+func (d *DB) ListAORGChildrenOpts(toShard string, toSeq int64, toHDP string, includeForgotten bool) ([]AORGEdgeRow, error) {
 	rdb, release := d.rdb()
 	defer release()
 	normHDP := strings.ToLower(strings.TrimSpace(toHDP))
+	forgottenClause := "f.forgotten = 0 AND "
+	if includeForgotten {
+		forgottenClause = ""
+	}
 	var (
 		rows *sql.Rows
 		err  error
@@ -322,7 +335,7 @@ func (d *DB) ListAORGChildren(toShard string, toSeq int64, toHDP string) ([]AORG
 			SELECT `+aorgEdgeSelectCols+`
 			FROM aorg_edges e
 			JOIN fragments f ON f.shard = e.from_shard AND f.seq = e.from_seq
-			WHERE f.forgotten = 0 AND e.to_shard = ? AND (e.to_seq = ? OR e.target_hdp = ?)
+			WHERE `+forgottenClause+`e.to_shard = ? AND (e.to_seq = ? OR e.target_hdp = ?)
 			ORDER BY e.created_at ASC, e.from_shard ASC, e.from_seq ASC, e.from_claim_idx ASC`,
 			toShard, toSeq, normHDP)
 	case toSeq > 0:
@@ -330,7 +343,7 @@ func (d *DB) ListAORGChildren(toShard string, toSeq int64, toHDP string) ([]AORG
 			SELECT `+aorgEdgeSelectCols+`
 			FROM aorg_edges e
 			JOIN fragments f ON f.shard = e.from_shard AND f.seq = e.from_seq
-			WHERE f.forgotten = 0 AND e.to_shard = ? AND e.to_seq = ?
+			WHERE `+forgottenClause+`e.to_shard = ? AND e.to_seq = ?
 			ORDER BY e.created_at ASC, e.from_shard ASC, e.from_seq ASC, e.from_claim_idx ASC`,
 			toShard, toSeq)
 	default:
@@ -338,7 +351,7 @@ func (d *DB) ListAORGChildren(toShard string, toSeq int64, toHDP string) ([]AORG
 			SELECT `+aorgEdgeSelectCols+`
 			FROM aorg_edges e
 			JOIN fragments f ON f.shard = e.from_shard AND f.seq = e.from_seq
-			WHERE f.forgotten = 0 AND e.to_shard = ? AND e.target_hdp = ?
+			WHERE `+forgottenClause+`e.to_shard = ? AND e.target_hdp = ?
 			ORDER BY e.created_at ASC, e.from_shard ASC, e.from_seq ASC, e.from_claim_idx ASC`,
 			toShard, normHDP)
 	}
@@ -359,13 +372,22 @@ func (d *DB) ListAORGChildren(toShard string, toSeq int64, toHDP string) ([]AORG
 
 // ListShardAORGIncomingEdges returns all active incoming edges (from any shard) targeting fragments in toShard in 1 query.
 func (d *DB) ListShardAORGIncomingEdges(toShard string) ([]AORGEdgeRow, error) {
+	return d.ListShardAORGIncomingEdgesOpts(toShard, false)
+}
+
+// ListShardAORGIncomingEdgesOpts returns incoming edges targeting toShard, optionally including forgotten source fragments.
+func (d *DB) ListShardAORGIncomingEdgesOpts(toShard string, includeForgotten bool) ([]AORGEdgeRow, error) {
 	rdb, release := d.rdb()
 	defer release()
+	forgottenClause := "f.forgotten = 0 AND "
+	if includeForgotten {
+		forgottenClause = ""
+	}
 	rows, err := rdb.QueryContext(context.Background(), `
 		SELECT `+aorgEdgeSelectCols+`
 		FROM aorg_edges e
 		JOIN fragments f ON f.shard = e.from_shard AND f.seq = e.from_seq
-		WHERE f.forgotten = 0 AND e.to_shard = ?
+		WHERE `+forgottenClause+`e.to_shard = ?
 		ORDER BY e.created_at ASC, e.from_shard ASC, e.from_seq ASC, e.from_claim_idx ASC`,
 		toShard)
 	if err != nil {
@@ -379,6 +401,32 @@ func (d *DB) ListShardAORGIncomingEdges(toShard string) ([]AORGEdgeRow, error) {
 			return nil, sErr
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListShardAORGOutgoingSeqs returns distinct non-forgotten fragment seqs in fromShard that commit outgoing AORG edges.
+func (d *DB) ListShardAORGOutgoingSeqs(fromShard string) ([]int64, error) {
+	rdb, release := d.rdb()
+	defer release()
+	rows, err := rdb.QueryContext(context.Background(), `
+		SELECT DISTINCT e.from_seq
+		FROM aorg_edges e
+		JOIN fragments f ON f.shard = e.from_shard AND f.seq = e.from_seq
+		WHERE f.forgotten = 0 AND e.from_shard = ?
+		ORDER BY e.from_seq ASC`,
+		fromShard)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var sq int64
+		if sErr := rows.Scan(&sq); sErr != nil {
+			return nil, sErr
+		}
+		out = append(out, sq)
 	}
 	return out, rows.Err()
 }

@@ -162,6 +162,15 @@ func (s *Service) RotateShardOwner(ctx context.Context, shard string, newOwnerPu
 	if err := s.db.UpdateAnchorHead(shard, last.N, txid, beef, settled, height); err != nil {
 		return nil, err
 	}
+	_, _, _ = s.CommitSystemAuditRecord(ctx, IdentityShard, "shard-owner-rotation", map[string]any{
+		"kind":        "shard_owner_rotation",
+		"shard":       shard,
+		"batchN":      last.N,
+		"prevOwner":   hex.EncodeToString(prevSt.OwnerPKH),
+		"newOwnerPkh": hex.EncodeToString(newOwnerPKH),
+		"rotateTxid":  txid,
+		"timestamp":   time.Now().Unix(),
+	}, false)
 	updated := last
 	updated.TxID = txid
 	updated.Beef = beef

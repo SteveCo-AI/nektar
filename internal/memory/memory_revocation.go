@@ -15,7 +15,16 @@ import (
 	"github.com/kryptokrates/nektar/internal/store"
 )
 
-const kvRevocationSMTEntries = "revocation_smt_entries_v1"
+const (
+	kvRevocationSMTEntries = "revocation_smt_entries_v1"
+	kvRevocationMeta       = "revocation_meta_v1"
+)
+
+type revocationMetaEntry struct {
+	Reason    string `json:"reason"`
+	Timestamp int64  `json:"timestamp"`
+	RotatedAt int64  `json:"rotatedAt,omitempty"`
+}
 
 // RevocationKeyDigest maps an arbitrary public key or credential identifier hex/string
 // to its canonical 32-byte 256-bit Sparse Merkle Tree key `SHA256("nektar:smt:key:v1:" || lower(id))` (§19).
@@ -90,11 +99,17 @@ func (s *Service) ProveKeyRevocation(keyID string) (*core.SMTProof, string) {
 // RevokeKey records keyID as cryptographically revoked in the 256-bit Sparse Merkle Tree (§19),
 // persists the updated SMT map, and appends a signed revocation vertex to __revocations__.
 func (s *Service) RevokeKey(ctx context.Context, keyID string, reason string) (string, error) {
+	return s.revokeKeyAt(ctx, keyID, reason, time.Now().Unix(), 0)
+}
+
+func (s *Service) revokeKeyAt(ctx context.Context, keyID, reason string, now, rotatedAt int64) (string, error) {
 	clean := strings.ToLower(strings.TrimSpace(keyID))
 	if clean == "" {
 		return "", errors.New("memory: keyID is required for RevokeKey")
 	}
-	now := time.Now().Unix()
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
 	kd := RevocationKeyDigest(clean)
 	val := sha256.Sum256(fmt.Appendf(nil, "revoked:%s:%d:%s", clean, now, reason))
 
@@ -111,6 +126,15 @@ func (s *Service) RevokeKey(ctx context.Context, keyID string, reason string) (s
 	}
 	saved[hex.EncodeToString(kd[:])] = hex.EncodeToString(val[:])
 	pErr := s.db.SetJSON(kvRevocationSMTEntries, saved)
+	if pErr == nil {
+		var metaMap map[string]revocationMetaEntry
+		_, _ = s.db.GetJSON(kvRevocationMeta, &metaMap)
+		if metaMap == nil {
+			metaMap = make(map[string]revocationMetaEntry)
+		}
+		metaMap[clean] = revocationMetaEntry{Reason: reason, Timestamp: now, RotatedAt: rotatedAt}
+		pErr = s.db.SetJSON(kvRevocationMeta, metaMap)
+	}
 	s.revMu.Unlock()
 	if pErr != nil {
 		return "", fmt.Errorf("memory: persist revocation SMT: %w", pErr)
@@ -131,8 +155,61 @@ func (s *Service) RevokeKey(ctx context.Context, keyID string, reason string) (s
 	return newRoot, nil
 }
 
+// IsKeyValidAt checks whether keyID was valid at signedAtUnix (§19 Eq. 1118):
+//   - Compromise revocations invalidate the key fail-closed.
+//   - Scheduled key rotations (`AppendRotationCert`) allow historical signatures with signedAtUnix <= rotatedAt
+//     while rejecting post-rotation signatures (`signedAtUnix > rotatedAt`).
+//   - Incoming rotated keys with DeprecationHorizonSec > 0 enforce cert.Timestamp <= signedAtUnix <= cert.Timestamp + delta_i.
+func (s *Service) IsKeyValidAt(keyID string, signedAtUnix int64) bool {
+	clean := strings.ToLower(strings.TrimSpace(keyID))
+	if s == nil || clean == "" {
+		return false
+	}
+	if s.IsKeyRevoked(clean) {
+		var metaMap map[string]revocationMetaEntry
+		if s.db == nil {
+			return false
+		}
+		s.revMu.RLock()
+		ok, _ := s.db.GetJSON(kvRevocationMeta, &metaMap)
+		s.revMu.RUnlock()
+		if !ok {
+			return false
+		}
+		entry, hasMeta := metaMap[clean]
+		if !hasMeta || entry.RotatedAt <= 0 || !strings.HasPrefix(entry.Reason, "rotated-epoch-") {
+			return false
+		}
+		if signedAtUnix <= 0 || signedAtUnix > entry.RotatedAt {
+			return false
+		}
+	}
+	if s.db != nil && signedAtUnix > 0 {
+		if frags, err := s.db.ListFragments(IdentityShard); err == nil {
+			for _, f := range frags {
+				if f.Forgotten || len(f.Data) == 0 {
+					continue
+				}
+				var rec struct {
+					Kind string                 `json:"kind"`
+					Cert contracts.RotationCert `json:"cert"`
+				}
+				if json.Unmarshal(f.Data, &rec) == nil && rec.Kind == "rotation_cert" && strings.EqualFold(rec.Cert.NewPubHex, clean) {
+					if signedAtUnix < rec.Cert.Timestamp {
+						return false
+					}
+					if rec.Cert.DeprecationHorizonSec > 0 && signedAtUnix > rec.Cert.Timestamp+rec.Cert.DeprecationHorizonSec {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
 // AppendRotationCert verifies a dual-signed §19 RotationCert C_U^(i) against any prior chain in __identity__,
-// commits it to __identity__, revokes cert.PrevPubHex in the 256-bit SMT, and optionally anchors __identity__.
+// commits it to __identity__, deprecates cert.PrevPubHex in the 256-bit SMT at cert.Timestamp, and optionally anchors __identity__.
 func (s *Service) AppendRotationCert(ctx context.Context, genesisPubHex string, cert contracts.RotationCert, autoAnchor bool) (*store.BatchAnchor, error) {
 	existing, err := s.RotationCertChain(genesisPubHex)
 	if err != nil {
@@ -150,7 +227,7 @@ func (s *Service) AppendRotationCert(ctx context.Context, genesisPubHex string, 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.RevokeKey(ctx, cert.PrevPubHex, fmt.Sprintf("rotated-epoch-%d", cert.Epoch)); err != nil {
+	if _, err := s.revokeKeyAt(ctx, cert.PrevPubHex, fmt.Sprintf("rotated-epoch-%d", cert.Epoch), time.Now().Unix(), cert.Timestamp); err != nil {
 		return nil, err
 	}
 	if autoAnchor {
@@ -197,12 +274,19 @@ func (s *Service) activeSignerIdentity(ctx context.Context) (string, uint64) {
 
 // RotationCertChain loads the ordered §19 RotationCert chain rooted at genesisPubHex from __identity__.
 func (s *Service) RotationCertChain(genesisPubHex string) ([]contracts.RotationCert, error) {
+	certs, _, err := s.RotationCertChainWithSeqs(genesisPubHex)
+	return certs, err
+}
+
+// RotationCertChainWithSeqs loads the ordered §19 RotationCert chain and corresponding __identity__ fragment seqs.
+func (s *Service) RotationCertChainWithSeqs(genesisPubHex string) ([]contracts.RotationCert, []int64, error) {
 	wantGen := strings.ToLower(strings.TrimSpace(genesisPubHex))
 	frags, err := s.db.ListFragments(IdentityShard)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var out []contracts.RotationCert
+	var seqs []int64
 	for _, f := range frags {
 		if f.Forgotten || len(f.Data) == 0 {
 			continue
@@ -217,7 +301,8 @@ func (s *Service) RotationCertChain(genesisPubHex string) ([]contracts.RotationC
 				rec.Cert.AnchorTxID = f.AnchorTxID
 			}
 			out = append(out, rec.Cert)
+			seqs = append(seqs, f.Seq)
 		}
 	}
-	return out, nil
+	return out, seqs, nil
 }

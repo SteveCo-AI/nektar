@@ -113,6 +113,8 @@ func (s *Service) recallAtCommit(ctx context.Context, in RecallInput) ([]Recalle
 		out = append(out, RecalledFragment{
 			Shard:        in.Shard,
 			Seq:          int64(idx + 1),
+			AORGKind:     "episode",
+			Claims:       buildHistoricalRecalledClaims(txt),
 			Path:         e.Path,
 			CommitHash:   c.CommitHash,
 			Text:         txt,

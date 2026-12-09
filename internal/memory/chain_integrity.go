@@ -363,22 +363,15 @@ func (s *Service) reconstructCommittedMPEForRecord(f store.FragmentRecord, prov 
 		dataHashHex: dataHash,
 		ontologyID:  ontID,
 		edgesRoot:   edgesRoot,
+		claims:      claims,
 		encrypted:   isEncrypted,
 		data:        plain,
 	}
-	if len(claims) > 0 {
-		withClaims := baseSpec
-		withClaims.claims = claims
-		if mpe, err := buildCommittedFragmentMPE(withClaims); err == nil && strings.EqualFold(mpe.RootHex, f.MPERoot) {
-			return mpe, claims, nil
-		}
-	}
-	// Seamless fallback for pre-claims v0.1 fragments or binary blob fragments committed without claim/* leaves.
 	mpe, err := buildCommittedFragmentMPE(baseSpec)
 	if err != nil {
 		return nil, nil, err
 	}
-	return mpe, nil, nil
+	return mpe, claims, nil
 }
 
 // ProveFragmentFieldsAuthorized enforces system-shard denial and Cedar read authorization before proving fields.

@@ -48,12 +48,13 @@ type AuditFragmentEvidence struct {
 // AuditRevocationProof binds a 256-bit Sparse Merkle non-inclusion proof to an anchored batch's
 // BatchAnchorZKMeta (which commits RevocationSMTRoot inside NektarAnchor.StateHash, §19).
 type AuditRevocationProof struct {
-	KeyID          string                  `json:"keyId"`
-	SMTRootHex     string                  `json:"smtRootHex"`
-	SMTProof       *core.SMTProof          `json:"smtProof"`
-	AnchorBatchR   string                  `json:"anchorBatchR,omitempty"`
-	AnchorStateQ   string                  `json:"anchorStateQ,omitempty"`
+	KeyID           string                   `json:"keyId"`
+	SMTRootHex      string                   `json:"smtRootHex"`
+	SMTProof        *core.SMTProof           `json:"smtProof"`
+	AnchorBatchR    string                   `json:"anchorBatchR,omitempty"`
+	AnchorStateQ    string                   `json:"anchorStateQ,omitempty"`
 	AnchorBatchMeta *store.BatchAnchorZKMeta `json:"anchorBatchMeta,omitempty"`
+	AnchorBEEF      []byte                   `json:"anchorBeef,omitempty"`
 }
 
 // AuditBundle is a self-contained, SQLite-free verification artifact (§16) bundling a signed
@@ -66,15 +67,16 @@ type AuditBundle struct {
 	ReceiptToken     string                           `json:"receiptToken"`
 	Receipt          reasoning.Receipt                `json:"receipt"`
 	ReceiptProof     *contracts.ProofBundle           `json:"receiptProof,omitempty"`
-	Citations        map[string]AuditFragmentEvidence  `json:"citations,omitempty"`
-	PremiseAncestors map[string]AuditFragmentEvidence  `json:"premiseAncestors,omitempty"`
-	Rules            map[string]AuditFragmentEvidence  `json:"rules,omitempty"`
+	Citations        map[string]AuditFragmentEvidence `json:"citations,omitempty"`
+	PremiseAncestors map[string]AuditFragmentEvidence `json:"premiseAncestors,omitempty"`
+	Rules            map[string]AuditFragmentEvidence `json:"rules,omitempty"`
 	PolicyFragment   *AuditFragmentEvidence           `json:"policyFragment,omitempty"`
 	PolicyDAGRoot    string                           `json:"policyDagRoot,omitempty"`
 	PolicyPrincipal  policy.Principal                 `json:"policyPrincipal,omitempty"`
 	PolicyDAGProofs  map[string]*policy.PolicyDAGProof `json:"policyDagProofs,omitempty"`
 	GenesisIssuerPub string                           `json:"genesisIssuerPub,omitempty"`
 	RotationChain    []contracts.RotationCert         `json:"rotationChain,omitempty"`
+	RotationProofs   []*contracts.ProofBundle         `json:"rotationProofs,omitempty"`
 	RevocationProofs []AuditRevocationProof           `json:"revocationProofs,omitempty"`
 	TruthNote        string                           `json:"truthNote"`
 }
@@ -182,6 +184,48 @@ func extractProofTailAuthorship(pb *contracts.ProofBundle) *contracts.AnchorAuth
 	return auth
 }
 
+func (s *Service) resolveFragmentAuthorship(shard string, batchN int64, pb *contracts.ProofBundle) *contracts.AnchorAuthorship {
+	if auth := extractProofTailAuthorship(pb); auth != nil {
+		return auth
+	}
+	if pb == nil || batchN < 0 || s == nil || s.db == nil {
+		return nil
+	}
+	anchors, err := s.db.ListAnchors(shard)
+	if err != nil {
+		return nil
+	}
+	for _, a := range anchors {
+		if a.N != batchN || len(a.BatchMetaJSON) == 0 {
+			continue
+		}
+		var meta store.BatchAnchorZKMeta
+		if json.Unmarshal(a.BatchMetaJSON, &meta) != nil || meta.AuthorPubHex == "" || meta.AuthorSigHex == "" {
+			continue
+		}
+		method := "batch"
+		if batchN == 0 {
+			method = "genesis"
+		}
+		cand := contracts.AnchorAuthorship{
+			SpendTxID:     pb.Anchor.TxID,
+			Method:        method,
+			Shard:         pb.Shard,
+			N:             uint64(batchN),
+			TimestampUnix: meta.AuthorTimeUnix,
+			OwnerPubHex:   meta.AuthorPubHex,
+			SigDERHex:     meta.AuthorSigHex,
+			RHex:          pb.Anchor.R,
+			RpHex:         pb.Anchor.Rp,
+			StateHashHex:  a.StateHash,
+		}
+		if contracts.VerifyAnchorAuthorship(cand) == nil {
+			return &cand
+		}
+	}
+	return nil
+}
+
 func (s *Service) proveFragmentForAuditBundle(ctx context.Context, ref reasoning.FragmentRef, principal policy.Principal, unanchored, allowUnanchored bool) (*contracts.ProofBundle, error) {
 	if unanchored {
 		if !allowUnanchored {
@@ -243,7 +287,7 @@ func (s *Service) buildAuditFragmentEvidence(ctx context.Context, ref reasoning.
 		AcceptedAtoms:    s.collectAcceptedFragmentAtoms(ref.Shard, ref.Seq, plain),
 		UnanchoredDraft:  unanchored,
 		Proof:            pb,
-		Authorship:       extractProofTailAuthorship(pb),
+		Authorship:       s.resolveFragmentAuthorship(f.Shard, f.BatchN, pb),
 	}, nil
 }
 
@@ -302,7 +346,7 @@ func (s *Service) populateAuditRuleEvidence(ctx context.Context, bundle *AuditBu
 // ExportAuditBundleWithOpts constructs a self-contained §16 AuditBundle with configurable unanchored-draft handling.
 func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash string, opts ExportAuditOptions) (*AuditBundle, error) {
 	if opts.AutoAnchorLaw {
-		for _, lawShard := range []string{PoliciesShard, OntologyShard, ReceiptsShard} {
+		for _, lawShard := range []string{IdentityShard, RevocationsShard, PoliciesShard, OntologyShard, ReceiptsShard} {
 			if _, aErr := s.AnchorShard(ctx, lawShard); aErr != nil {
 				log.Printf("memory: auto-anchor %s for AuditBundle: %v", lawShard, aErr)
 			}
@@ -365,11 +409,30 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 	}
 	if strings.TrimSpace(opts.GenesisIssuerPub) != "" {
 		bundle.GenesisIssuerPub = strings.ToLower(strings.TrimSpace(opts.GenesisIssuerPub))
-		if chain, cErr := s.RotationCertChain(bundle.GenesisIssuerPub); cErr == nil && len(chain) > 0 {
+		if chain, seqs, cErr := s.RotationCertChainWithSeqs(bundle.GenesisIssuerPub); cErr == nil && len(chain) > 0 {
 			bundle.RotationChain = chain
+			for _, idSeq := range seqs {
+				if idFrag, fErr := s.db.GetFragment(IdentityShard, idSeq); fErr == nil && idFrag.BatchN >= 0 {
+					if pb, vr, _, pErr := s.proveWithMemo(ctx, IdentityShard, idSeq, principal, nil); pErr == nil && pb != nil && vr != nil && (vr.OK || vr.Reason == "Unsettled") {
+						bundle.RotationProofs = append(bundle.RotationProofs, pb)
+					}
+				}
+			}
 		}
 	}
-	bundle.RevocationProofs = append(bundle.RevocationProofs, s.buildAuditNonRevocationProof(rcp.IssuerPub))
+	revProof := s.buildAuditNonRevocationProof(rcp.IssuerPub)
+	if !opts.AllowUnanchored && len(revProof.AnchorBEEF) == 0 {
+		// Ensure the current RevocationSMTRoot is committed on-chain in an SPV-verifiable anchor before exporting.
+		if _, aErr := s.AnchorShard(ctx, ReceiptsShard); aErr == nil {
+			revProof = s.buildAuditNonRevocationProof(rcp.IssuerPub)
+		}
+		if len(revProof.AnchorBEEF) == 0 {
+			if _, aErr := s.AnchorShard(ctx, RevocationsShard); aErr == nil {
+				revProof = s.buildAuditNonRevocationProof(rcp.IssuerPub)
+			}
+		}
+	}
+	bundle.RevocationProofs = append(bundle.RevocationProofs, revProof)
 	bh, err := computeAuditBundleHash(bundle)
 	if err != nil {
 		return nil, err
@@ -394,10 +457,11 @@ func (s *Service) buildAuditNonRevocationProof(keyID string) AuditRevocationProo
 			}
 			last := anchors[len(anchors)-1]
 			var meta store.BatchAnchorZKMeta
-			if json.Unmarshal(last.BatchMetaJSON, &meta) == nil && strings.EqualFold(meta.RevocationSMTRoot, smtRoot) {
+			if json.Unmarshal(last.BatchMetaJSON, &meta) == nil && strings.EqualFold(meta.RevocationSMTRoot, smtRoot) && len(last.Beef) > 0 {
 				out.AnchorBatchR = last.RootHex
 				out.AnchorStateQ = last.StateHash
 				out.AnchorBatchMeta = &meta
+				out.AnchorBEEF = append([]byte(nil), last.Beef...)
 				break
 			}
 		}
@@ -510,7 +574,7 @@ func (s *Service) buildAuditAncestorEvidence(ctx context.Context, shard string, 
 		Provenance:       f.Provenance,
 		UnanchoredDraft:  unanchored,
 		Proof:            pb,
-		Authorship:       extractProofTailAuthorship(pb),
+		Authorship:       s.resolveFragmentAuthorship(f.Shard, f.BatchN, pb),
 	}
 	if isPrivate {
 		// Preserve zero-plaintext confidentiality on private CLKA/Borg upstream premises while committing
@@ -679,6 +743,9 @@ func verifyAuditFragmentEvidenceWithPolicy(ctx context.Context, ev AuditFragment
 		if spvErr != nil {
 			return "", "", fmt.Errorf("fragment %s#%d %w", ev.Shard, ev.Seq, spvErr)
 		}
+		if err := verifyAuditEvidenceAuthorship(ev); err != nil {
+			return "", "", fmt.Errorf("fragment %s#%d %w", ev.Shard, ev.Seq, err)
+		}
 	}
 	txt := string(ev.Data)
 	if len(ev.AcceptedAtoms) > 0 {
@@ -691,6 +758,34 @@ func verifyAuditFragmentEvidenceWithPolicy(ctx context.Context, ev AuditFragment
 		}
 	}
 	return txt, anchorState, nil
+}
+
+func verifyAuditEvidenceAuthorship(ev AuditFragmentEvidence) error {
+	if ev.Authorship == nil {
+		return errors.New("missing batch/spend anchor authorship signature (§4)")
+	}
+	if err := contracts.VerifyAnchorAuthorship(*ev.Authorship); err != nil {
+		return fmt.Errorf("anchor authorship verification failed: %w", err)
+	}
+	if ev.Proof == nil {
+		return nil
+	}
+	if !strings.EqualFold(ev.Authorship.Shard, ev.Proof.Shard) {
+		return errors.New("anchor authorship shard mismatches SPV ProofBundle shard")
+	}
+	if ev.Authorship.Method == "genesis" || ev.Authorship.Method == "batch" {
+		if ev.Authorship.N != ev.Proof.N || !strings.EqualFold(ev.Authorship.RHex, ev.Proof.Anchor.R) {
+			return errors.New("batch authorship (N, R) mismatches SPV ProofBundle anchor")
+		}
+		return nil
+	}
+	if len(ev.Proof.ChainTail) > 0 {
+		tail := ev.Proof.ChainTail[len(ev.Proof.ChainTail)-1]
+		if ev.Authorship.N != tail.N || !strings.EqualFold(ev.Authorship.RHex, tail.R) {
+			return errors.New("spend authorship (N, R) mismatches SPV ProofBundle tail")
+		}
+	}
+	return nil
 }
 
 func verifyAuditFragmentEvidence(ctx context.Context, ev AuditFragmentEvidence, opts AuditVerifyOptions) (string, string, error) {
@@ -861,7 +956,7 @@ func VerifyAuditBundle(ctx context.Context, bundle *AuditBundle, opts AuditVerif
 			return fail(fmt.Sprintf("%s: receipt network %q does not match verifier network %q", core.ErrCrossNetworkArtifact.Error(), gotNet, wantNet))
 		}
 	}
-	if okRot, reason := verifyAuditRotationAndRevocation(bundle, opts, out); !okRot {
+	if okRot, reason := verifyAuditRotationAndRevocation(ctx, bundle, opts, out); !okRot {
 		return fail(reason)
 	}
 	if bundle.ReceiptProof != nil {
@@ -875,7 +970,65 @@ func VerifyAuditBundle(ctx context.Context, bundle *AuditBundle, opts AuditVerif
 	return verifyAuditCitationsRulesAndClaims(ctx, bundle, opts, out)
 }
 
-func verifyAuditRotationAndRevocation(bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
+func bundleHasAnchoredEvidence(bundle *AuditBundle) bool {
+	if bundle == nil {
+		return false
+	}
+	if bundle.ReceiptProof != nil || len(bundle.RotationProofs) > 0 {
+		return true
+	}
+	if bundle.PolicyFragment != nil && !bundle.PolicyFragment.UnanchoredDraft {
+		return true
+	}
+	for _, ev := range bundle.Citations {
+		if !ev.UnanchoredDraft {
+			return true
+		}
+	}
+	for _, ev := range bundle.PremiseAncestors {
+		if !ev.UnanchoredDraft {
+			return true
+		}
+	}
+	for _, ev := range bundle.Rules {
+		if !ev.UnanchoredDraft {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyAuditRevocationAnchorBinding(ctx context.Context, rp AuditRevocationProof, opts AuditVerifyOptions) (bool, string) {
+	if rp.AnchorBatchMeta == nil || rp.AnchorBatchR == "" || rp.AnchorStateQ == "" || len(rp.AnchorBEEF) == 0 {
+		return false, "missing SPV-anchored BatchAnchorZKMeta / AnchorBEEF for RevocationSMTRoot (§19)"
+	}
+	if !strings.EqualFold(rp.AnchorBatchMeta.RevocationSMTRoot, rp.SMTRootHex) {
+		return false, "SMT root mismatches anchored BatchAnchorZKMeta.RevocationSMTRoot"
+	}
+	gotMeta, okM := store.RecomputeBatchMetaHashMust(rp.AnchorBatchMeta)
+	prevQ, _ := hex.DecodeString(rp.AnchorBatchMeta.PrevStateQ)
+	rootR, _ := hex.DecodeString(rp.AnchorBatchR)
+	mmrR, _ := hex.DecodeString(rp.AnchorBatchMeta.MmrRoot)
+	wantQ, _ := hex.DecodeString(rp.AnchorStateQ)
+	if !okM || len(rootR) != 32 || len(wantQ) != 32 || !core.EqualBytes(core.ChainStateQ(prevQ, rootR, gotMeta, mmrR), wantQ) {
+		return false, "anchored RevocationSMTRoot failed NektarAnchor.StateHash binding check"
+	}
+	minDepth := opts.MinDepth
+	if minDepth <= 0 {
+		minDepth = 1
+	}
+	st, vr := contracts.VerifyAnchorTxBEEF(ctx, rp.AnchorBEEF, opts.Tracker, !opts.OfflineStructural, minDepth)
+	validBroadcast := !opts.RequireMined && vr.Reason == "Unsettled" && vr.AncestryVerified
+	if st == nil || (!vr.OK && !validBroadcast) {
+		return false, fmt.Sprintf("revocation anchor SPV verification failed: %s", vr.Reason)
+	}
+	if !strings.EqualFold(core.ToHex(st.R), rp.AnchorBatchR) || !strings.EqualFold(core.ToHex(st.StateHash), rp.AnchorStateQ) {
+		return false, "revocation proof (AnchorBatchR, AnchorStateQ) mismatches on-chain NektarAnchor state"
+	}
+	return true, ""
+}
+
+func verifyAuditRotationAndRevocation(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
 	genPub := strings.TrimSpace(opts.ExpectedGenesisPub)
 	if genPub == "" {
 		genPub = strings.TrimSpace(bundle.GenesisIssuerPub)
@@ -886,17 +1039,30 @@ func verifyAuditRotationAndRevocation(bundle *AuditBundle, opts AuditVerifyOptio
 				return false, "receipt issuerPub mismatches expected genesis pubkey (missing RotationChain)"
 			}
 		} else {
-			tipPub, rErr := contracts.VerifyRotationCertChain(genPub, bundle.RotationChain)
+			tipPub, rErr := contracts.VerifyRotationCertChainAt(genPub, bundle.RotationChain, bundle.Receipt.Timestamp)
 			if rErr != nil {
 				return false, fmt.Sprintf("rotation certificate chain invalid: %v", rErr)
 			}
 			if !strings.EqualFold(tipPub, bundle.Receipt.IssuerPub) {
 				return false, "rotation certificate chain tip mismatches receipt issuerPub"
 			}
+			for i, rpb := range bundle.RotationProofs {
+				if _, err := verifyAuditSPVBundle(ctx, rpb, opts); err != nil {
+					return false, fmt.Sprintf("rotation proof %d %v", i, err)
+				}
+			}
 			out.RotationVerified = true
 		}
 	}
+	if len(bundle.RevocationProofs) == 0 {
+		return false, "missing §19 Sparse Merkle non-revocation proof for receipt issuer"
+	}
+	requireAnchoredSMT := !opts.AllowUnanchored || bundleHasAnchoredEvidence(bundle)
+	issuerCovered := false
 	for _, rp := range bundle.RevocationProofs {
+		if strings.EqualFold(rp.KeyID, bundle.Receipt.IssuerPub) {
+			issuerCovered = true
+		}
 		if rp.SMTProof == nil || rp.SMTProof.Included {
 			return false, fmt.Sprintf("key %s is revoked or missing SMT non-inclusion proof", rp.KeyID)
 		}
@@ -907,20 +1073,15 @@ func verifyAuditRotationAndRevocation(bundle *AuditBundle, opts AuditVerifyOptio
 		if err := core.VerifySMTProof(rp.SMTProof, rp.SMTRootHex); err != nil {
 			return false, fmt.Sprintf("SMT non-inclusion proof failed for %s: %v", rp.KeyID, err)
 		}
-		if rp.AnchorBatchMeta != nil && rp.AnchorBatchR != "" && rp.AnchorStateQ != "" {
-			if !strings.EqualFold(rp.AnchorBatchMeta.RevocationSMTRoot, rp.SMTRootHex) {
-				return false, "SMT root mismatches anchored BatchAnchorZKMeta.RevocationSMTRoot"
-			}
-			gotMeta, okM := store.RecomputeBatchMetaHashMust(rp.AnchorBatchMeta)
-			prevQ, _ := hex.DecodeString(rp.AnchorBatchMeta.PrevStateQ)
-			rootR, _ := hex.DecodeString(rp.AnchorBatchR)
-			mmrR, _ := hex.DecodeString(rp.AnchorBatchMeta.MmrRoot)
-			wantQ, _ := hex.DecodeString(rp.AnchorStateQ)
-			if !okM || !core.EqualBytes(core.ChainStateQ(prevQ, rootR, gotMeta, mmrR), wantQ) {
-				return false, "anchored RevocationSMTRoot failed NektarAnchor.StateHash binding check"
+		if requireAnchoredSMT || rp.AnchorBatchMeta != nil || len(rp.AnchorBEEF) > 0 {
+			if okB, reasonB := verifyAuditRevocationAnchorBinding(ctx, rp, opts); !okB {
+				return false, reasonB
 			}
 		}
 		out.RevocationsVerified++
+	}
+	if !issuerCovered {
+		return false, "receipt issuerPub missing from RevocationProofs"
 	}
 	return true, ""
 }

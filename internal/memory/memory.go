@@ -148,8 +148,10 @@ type Config struct {
 	VerifyBaseURL        string   // e.g. http://127.0.0.1:8080/v1/verify
 	ModelID                reasoning.ModelIdentity
 	JevEvaluator           jev.Evaluator
-	Embedder               vector.Embedder // optional pluggable semantic embedder (defaults to vector.NewFromEnv(); nil degrades cleanly)
-	EventBus               *eventbus.Bus
+	Embedder                   vector.Embedder // optional pluggable semantic embedder (defaults to vector.NewFromEnv(); nil degrades cleanly)
+	PinnedEmbedderModel        string          // optional §2 pinned embedder model ID (refuses unpinned 60s hot-swap drift)
+	DeterministicExtractorOnly bool            // §2 deterministic pure-Go jevgraph write boundary (disables external HTTP LLM extraction on write)
+	EventBus                   *eventbus.Bus
 	RequireCovenantAnchors bool // deprecated: Rúnar OP_PUSH_TX NektarAnchor covenants are now enabled by default
 	UseCompactAnchors      bool // explicit opt-in to compact LightBSV nk\x01 PushDrop state-token anchors
 }
@@ -226,8 +228,10 @@ type Service struct {
 	teeTrustedRoots  map[string][]*trust.AMDRootCerts
 	unsealNonces           map[string]int64
 	requireCovenantAnchors bool
+	detExtractorOnly       atomic.Bool
 	vecMu                  sync.RWMutex
 	hybridEmbedder         vector.Embedder
+	pinnedEmbedModel       string
 	vecIndex               *vector.HNSW
 	vecPrivate             map[string]bool
 	vecLevels              map[string]int
@@ -391,7 +395,9 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 		trustedZKAuths:         make(map[string]bool),
 		revocationSMT:          hydrateRevocationSMT(db),
 		requireCovenantAnchors: !cfg.UseCompactAnchors,
+		pinnedEmbedModel:       strings.TrimSpace(cfg.PinnedEmbedderModel),
 	}
+	svc.detExtractorOnly.Store(cfg.DeterministicExtractorOnly)
 	for _, ap := range cfg.TrustedZKAuthorities {
 		_ = svc.RegisterTrustedZKAuthority(ap)
 	}

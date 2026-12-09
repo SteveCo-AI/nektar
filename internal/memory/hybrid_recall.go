@@ -183,6 +183,33 @@ func (s *Service) HybridEmbedder() vector.Embedder {
 	return s.hybridEmbedder
 }
 
+// PinEmbedderModel pins the required embedder model ID (§2 deterministic retrieval boundary);
+// pass "" to clear the pin. Unpinned models are refused fail-closed during indexing and vector recall.
+func (s *Service) PinEmbedderModel(modelID string) {
+	s.vecMu.Lock()
+	s.pinnedEmbedModel = strings.TrimSpace(modelID)
+	s.vecMu.Unlock()
+}
+
+// PinnedEmbedderModel returns the pinned embedder model ID, or "" if unpinned.
+func (s *Service) PinnedEmbedderModel() string {
+	s.vecMu.RLock()
+	defer s.vecMu.RUnlock()
+	return s.pinnedEmbedModel
+}
+
+// SetDeterministicExtractorOnly toggles §2 deterministic pure-Go jevgraph write extraction (disabling external HTTP LLM calls on Remember).
+func (s *Service) SetDeterministicExtractorOnly(enabled bool) {
+	if s != nil {
+		s.detExtractorOnly.Store(enabled)
+	}
+}
+
+// DeterministicExtractorOnly reports whether external HTTP LLM extraction is disabled during Remember.
+func (s *Service) DeterministicExtractorOnly() bool {
+	return s != nil && s.detExtractorOnly.Load()
+}
+
 func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Embedder) {
 	s.vecMu.RLock()
 	emb := s.hybridEmbedder
@@ -191,7 +218,7 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 		return nil, nil, nil
 	}
 	modelID := emb.ModelID()
-	if modelID == "" {
+	if modelID == "" || (s.pinnedEmbedModel != "" && modelID != s.pinnedEmbedModel) {
 		s.vecMu.RUnlock()
 		return nil, nil, nil
 	}
@@ -211,7 +238,7 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 		return nil, nil, nil
 	}
 	modelID = emb.ModelID()
-	if modelID == "" {
+	if modelID == "" || (s.pinnedEmbedModel != "" && modelID != s.pinnedEmbedModel) {
 		return nil, nil, nil
 	}
 	retryPrivateOnly := s.vecLoaded && s.vecIndex != nil && s.vecModelID == modelID

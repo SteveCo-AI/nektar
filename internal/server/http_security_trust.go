@@ -73,6 +73,11 @@ type TrustReportSummary struct {
 	ClearanceSatisfied       bool   `json:"clearanceSatisfied"`
 	EnvelopeScheme           string `json:"envelopeScheme"`
 	PremiseAncestorsVerified int    `json:"premiseAncestorsVerified"`
+	ProofMode                string `json:"proofMode,omitempty"`
+	AutomatonVerified        bool   `json:"automatonVerified,omitempty"`
+	AutomatonState           string `json:"automatonState,omitempty"`
+	VerifiedAsOfBlock        int64  `json:"verifiedAsOfBlock,omitempty"`
+	CombinedPolicyHash       string `json:"combinedPolicyHash,omitempty"`
 }
 
 func (a *App) registerSecurityTrustRoutes(mux *http.ServeMux) {
@@ -447,11 +452,12 @@ func (a *App) tallyReceiptClaimValidity(ver *memory.ReceiptVerification) receipt
 	return t
 }
 
-func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification) *TrustReportSummary {
+func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification, asOfBlock int64) *TrustReportSummary {
 	if ver == nil {
 		return nil
 	}
 	kl := a.buildKeyLifecycleState()
+	gov := a.buildGovernanceConfig()
 	var logSize int64
 	if a.mem != nil && a.mem.DB() != nil {
 		if total, _, err := a.mem.DB().CountFragments(); err == nil {
@@ -465,6 +471,16 @@ func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification) *TrustRep
 	} else if len(kl.RevokedEpochs) > 0 && slices.Contains(kl.RevokedEpochs, kl.ActiveEpoch) {
 		keyStatus = "revoked"
 	}
+	autoState := "q_accept"
+	if !ver.OK {
+		autoState = "q_reject"
+	}
+	proofMode := "exact"
+	if ver.Receipt != nil && ver.Receipt.ZKAttestation != nil {
+		proofMode = "zk_private"
+	} else if ver.Receipt != nil && len(ver.Receipt.Derivations) > 0 {
+		proofMode = "derivation"
+	}
 	return &TrustReportSummary{
 		RFC9162LogSize:           logSize,
 		RFC9162Verified:          ver.OK,
@@ -477,6 +493,11 @@ func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification) *TrustRep
 		ClearanceSatisfied:       ver.OK || ver.Verdict != "red",
 		EnvelopeScheme:           tally.scheme,
 		PremiseAncestorsVerified: len(ver.Sources),
+		ProofMode:                proofMode,
+		AutomatonVerified:        ver.OK,
+		AutomatonState:           autoState,
+		VerifiedAsOfBlock:        asOfBlock,
+		CombinedPolicyHash:       gov.CombinedPolicyHash,
 	}
 }
 
@@ -485,6 +506,7 @@ func (a *App) buildBundleTrustReport(bundle *memory.AuditBundle, ver *memory.Aud
 		return nil
 	}
 	kl := a.buildKeyLifecycleState()
+	gov := a.buildGovernanceConfig()
 	scheme := "plaintext-spv"
 	for _, ev := range bundle.Citations {
 		if ev.CiphertextSHA256 != "" {
@@ -493,8 +515,10 @@ func (a *App) buildBundleTrustReport(bundle *memory.AuditBundle, ver *memory.Aud
 		}
 	}
 	keyStatus := "valid"
+	autoState := "q_accept"
 	if !ver.OK {
 		keyStatus = "invalid"
+		autoState = "q_reject"
 	}
 	return &TrustReportSummary{
 		RFC9162LogSize:           int64(len(bundle.Citations)),
@@ -508,5 +532,9 @@ func (a *App) buildBundleTrustReport(bundle *memory.AuditBundle, ver *memory.Aud
 		ClearanceSatisfied:       ver.OK,
 		EnvelopeScheme:           scheme,
 		PremiseAncestorsVerified: ver.PremiseAncestorsVerified,
+		ProofMode:                "exact",
+		AutomatonVerified:        ver.OK,
+		AutomatonState:           autoState,
+		CombinedPolicyHash:       gov.CombinedPolicyHash,
 	}
 }

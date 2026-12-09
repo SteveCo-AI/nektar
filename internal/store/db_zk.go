@@ -44,6 +44,8 @@ type BatchAnchorZKMeta struct {
 	OntologyHash      string `json:"ontologyHash,omitempty"`
 	HeadStepStateQ    string `json:"headStepStateQ,omitempty"`
 	ZKRoot            string `json:"zkRoot"`
+	ZKAccumulatorRoot string `json:"zkAccumulatorRoot,omitempty"` // recursive R_n = Poseidon2(DomZKAcc, R_{n-1}, ZKRoot_n)
+	ZKSuperRoot       string `json:"zkSuperRoot,omitempty"`       // depth-16 shard batch accumulator Poseidon2 super-root
 	RevocationSMTRoot string `json:"revocationSmtRoot,omitempty"`
 	IdentityRootHex   string `json:"identityRootHex,omitempty"`
 	PrevStateQ        string `json:"prevStateQ,omitempty"`

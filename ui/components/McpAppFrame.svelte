@@ -228,10 +228,7 @@
       .then((html) => {
         if (!alive) return
         const initialTheme = theme === 'light' ? 'light' : 'dark'
-        appHtml = html.replace(
-          '<html lang="en">',
-          `<html lang="en" data-theme="${initialTheme}" class="${initialTheme}">`
-        )
+        appHtml = html.replace('<html lang="en">', `<html lang="en" data-theme="${initialTheme}">`)
       })
       .catch((err) => {
         if (!alive) return

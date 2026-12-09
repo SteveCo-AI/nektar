@@ -202,6 +202,7 @@ func (s *Service) computeAnchorBatchMetaV2(shard string, zkRoot, prevStateQ, mmr
 }
 
 type batchAuthSignInput struct {
+	shard      string
 	shardID    string
 	nextN      int64
 	nowUnix    int64
@@ -216,6 +217,12 @@ func (s *Service) finalizeSignedBatchMetaJSON(ctx context.Context, meta store.Ba
 	meta.RpHex = core.ToHex(in.rp)
 	meta.StateHash = core.ToHex(in.nextStateQ)
 	meta.BatchSize = in.batchSize
+	if in.shard != "" {
+		if accHex, superHex, zErr := s.computePendingShardZKRoots(in.shard, meta.ZKRoot, in.batchSize); zErr == nil {
+			meta.ZKAccumulatorRoot = accHex
+			meta.ZKSuperRoot = superHex
+		}
+	}
 	if s.port != nil && in.shardID != "" {
 		ownerPub := strings.ToLower(strings.TrimSpace(s.commitAuthorPubHex(ctx)))
 		if ownerPub != "" {

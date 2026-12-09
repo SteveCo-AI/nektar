@@ -46,14 +46,14 @@ export type PolicySortPreference = 'policy_fit' | 'best_price' | 'domain_first'
 
 export type PiiScrubMode = 'redact' | 'block'
 
-export type CedarDecision = {
+type CedarDecision = {
   decision: 'ALLOW' | 'DENY'
   reasons: string[]
   violatedRules: string[]
   policyHash: string
 }
 
-export type ActivePolicySummary = {
+type ActivePolicySummary = {
   policyId: string
   policyHash: string
   roles: string[]
@@ -111,7 +111,7 @@ export type MarketQuoteEntry = {
   violatedRules: string[]
 }
 
-export type RealDealPoint = {
+type RealDealPoint = {
   id: string
   at: number
   role: 'seller' | 'buyer'
@@ -216,6 +216,15 @@ export type NetworkOffer = {
   sealed: boolean
   updatedAt: number
   deliveredText: string
+  jurisdiction?: 'global' | 'eu_gdpr' | 'ch_finma' | 'us_soc2'
+  clearanceLevel?: number
+  keyEpoch?: number
+  quorumSigned?: boolean
+  quorumLabel?: string
+  instanceDagSigned?: boolean
+  consensusBlockHeight?: number
+  consensusTimeUnix?: number
+  zkPrivateBuySupported?: boolean
 }
 
 type AnchorPolicy = {
@@ -290,6 +299,24 @@ type KeyLifecycleState = {
   events: KeyLifecycleEvent[]
 }
 
+export type MemoryModality = 'fact' | 'hypothesis' | 'obligation'
+export type ProofMode = 'exact' | 'derivation' | 'formal_derivation' | 'zk_private'
+
+type DecisionChainEntry = {
+  id: string
+  at: number
+  kind: 'ground' | 'market_buy' | 'box_call' | 'policy' | 'retract' | 'key_event'
+  automatonState: 'q_accept' | 'q_reject'
+  actor: string
+  summary: string
+  blockHeight: number
+  consensusTimeUnix: number
+  policyHash: string
+  receiptToken?: string
+  shard?: string
+  sats?: number
+}
+
 type TrustReportSummary = {
   rfc9162LogSize: number
   rfc9162Verified: boolean
@@ -302,6 +329,15 @@ type TrustReportSummary = {
   clearanceSatisfied: boolean
   envelopeScheme: string
   premiseAncestorsVerified: number
+  proofMode?: ProofMode
+  quorumLabel?: string
+  automatonVerified?: boolean
+  automatonState?: 'q_accept' | 'q_reject' | string
+  consensusBlockHeight?: number
+  consensusTimeUnix?: number
+  verifiedAsOfBlock?: number
+  zkClearanceHidden?: boolean
+  combinedPolicyHash?: string
 }
 
 export type FeedFragment = {
@@ -314,6 +350,15 @@ export type FeedFragment = {
   refines?: RefinementEdgeView[]
   keyEpoch?: number
   envelopeScheme?: string
+  modality?: MemoryModality
+  slaDeadline?: string
+  retracted?: boolean
+  retractedAtBlock?: number
+  retractionReason?: string
+  shredded?: boolean
+  quorumRequired?: number
+  quorumTotal?: number
+  quorumSigners?: string[]
   encrypted?: boolean
   borgGroup?: string
   level: number
@@ -321,6 +366,7 @@ export type FeedFragment = {
   batchN: number
   anchorTxid?: string
   blockHeight?: number
+  consensusTimeUnix?: number
   settled?: boolean
   tainted?: boolean
   createdAt: number
@@ -638,6 +684,8 @@ type ListedShard = {
   usageRights?: string
   description?: string
   previewSample?: string
+  jurisdiction?: 'global' | 'eu_gdpr' | 'ch_finma' | 'us_soc2'
+  clearanceLevel?: number
 }
 
 type CommodityTickerRow = {
@@ -1072,6 +1120,8 @@ export type State = {
   share: { enabled: boolean; url: string }
   accessAudit?: AccessAuditEntry[]
   keyLifecycle?: KeyLifecycleState
+  governance?: import('./governance').GovernanceRuntimeConfig
+  decisionChain?: DecisionChainEntry[]
   settings: {
     policies: PolicyRow[]
     hosts: { env: string[]; added: string[]; blocked: string[] }
@@ -1249,6 +1299,10 @@ export type PlaygroundTurn = {
   allowUnanchored?: boolean
   hiddenByClearance?: number
   blockedUnanchored?: number
+  proofMode?: ProofMode
+  pinnedSnapshot?: boolean
+  automatonSteps?: import('./governance').AutomatonStep[]
+  derivationSteps?: import('./governance').DerivationStepView[]
   mcpApp?: {
     resourceUri: string
     mimeType: string

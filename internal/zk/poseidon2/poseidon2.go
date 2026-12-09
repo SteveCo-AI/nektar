@@ -44,6 +44,9 @@ var (
 	DomZKDeriv     = HashTagToFr("nektar:zk:deriv:v1")
 	DomZKQuery   = HashTagToFr("nektar:zk:query:v1")
 	DomZKVerdict = HashTagToFr("nektar:zk:verdict:v1")
+	DomZKAcc     = HashTagToFr("nektar:zk:acc:v1")
+	DomZKBatch   = HashTagToFr("nektar:zk:batch:v1")
+	DomZKScope   = HashTagToFr("nektar:zk:scope-commit:v1")
 
 	hostPermOnce sync.Once
 	hostPerm     *p2.Permutation

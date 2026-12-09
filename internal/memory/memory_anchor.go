@@ -391,7 +391,7 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	// Persist pending_anchors intent BEFORE building/broadcasting so a crash after broadcast is recoverable!
 	now := time.Now().Unix()
 	batchMetaJSON, err := s.finalizeSignedBatchMetaJSON(ctx, batchMetaStruct, batchAuthSignInput{
-		shardID: shardID, nextN: step.nextN, nowUnix: now, batchSize: len(leaves),
+		shard: shard, shardID: shardID, nextN: step.nextN, nowUnix: now, batchSize: len(leaves),
 		root: root, rp: step.rp, nextStateQ: nextStateQ,
 	})
 	if err != nil {

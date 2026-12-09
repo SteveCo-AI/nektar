@@ -767,6 +767,7 @@ func (s *Service) ReviewKnowledgeEdge(ctx context.Context, shard string, seq int
 		}
 		row.Status = "rejected"
 		row.Reason = why
+		s.recordEdgeReviewAudit(ctx, row)
 		return &row, nil
 	}
 
@@ -842,7 +843,32 @@ func (s *Service) ReviewKnowledgeEdge(ctx context.Context, shard string, seq int
 	}
 	row.Status = "accepted"
 	row.Reason = why
+	s.recordEdgeReviewAudit(ctx, row)
 	return &row, nil
+}
+
+func (s *Service) recordEdgeReviewAudit(ctx context.Context, row store.KnowledgeEdgeRow) {
+	if s == nil || s.db == nil || s.port == nil {
+		return
+	}
+	level := 0
+	var targetHDP, targetLeaf string
+	if frag, err := s.db.GetFragment(row.Shard, row.Seq); err == nil {
+		level = frag.Level
+		targetHDP = frag.HDP
+		targetLeaf = frag.Leaf
+	}
+	_, _, _ = s.CommitSystemAuditRecordAtLevel(ctx, OntologyShard, "knowledge-edge-review", level, map[string]any{
+		"kind":       "knowledge-edge-review",
+		"shard":      row.Shard,
+		"seq":        row.Seq,
+		"targetHdp":  targetHDP,
+		"targetLeaf": targetLeaf,
+		"tripleHash": row.TripleHash,
+		"ontologyId": row.OntologyID,
+		"status":     row.Status,
+		"reason":     row.Reason,
+	}, false)
 }
 
 // ListKnowledgeEdgesAuthorized lists indexed knowledge edges filtered by Cedar read authorization on each fragment.

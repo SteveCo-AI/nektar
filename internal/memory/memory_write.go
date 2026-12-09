@@ -87,6 +87,7 @@ type RememberResult struct {
 	CommitHash       string                     `json:"commitHash,omitempty"`
 	TreeHash         string                     `json:"treeHash,omitempty"`
 	TransitionHash   string                     `json:"transitionHash,omitempty"`
+	DeltaPatchHash   string                     `json:"deltaPatchHash,omitempty"`
 	StateQ           string                     `json:"stateQ,omitempty"`
 	ChirpURL         string                     `json:"chirpUrl,omitempty"`
 	Encrypted        bool                       `json:"encrypted"`
@@ -602,6 +603,9 @@ func (s *Service) extractRememberGraph(ctx context.Context, in RememberInput, cl
 		return out, nil
 	}
 	eval := s.JevEvaluator()
+	if s.detExtractorOnly.Load() {
+		eval = nil
+	}
 	if eval != nil && isEncrypted {
 		// Encrypted fragments (CLKA or Borg) never leave the node to an external matcher unless explicitly permitted by Cedar.
 		if dec, aErr := s.AuthorizeAction(policy.JevMatcherPrincipal, "disclose", policy.Resource{
@@ -1294,8 +1298,83 @@ func appendEncryptedGraphAtoms(in *RememberInput, isEncrypted bool, graph rememb
 	}
 }
 
-func (s *Service) checkRememberOntologyConsistency(ctx context.Context, in RememberInput, graph rememberGraphResult) error {
-	if len(in.Triples) == 0 && (graph.extractionRes == nil || graph.extractionRes.AcceptedCount == 0) {
+func (s *Service) collectRefinementAncestorAtoms(ctx context.Context, refines []core.RefinementEdge) []string {
+	if len(refines) == 0 {
+		return nil
+	}
+	var out []string
+	visited := make(map[string]bool)
+	queue := append([]core.RefinementEdge(nil), refines...)
+	openOpts := openPlaintextOpts{principal: ownerPrincipal(), callerPub: s.port.IdentityPubHex()}
+	for steps := 0; len(queue) > 0 && steps < 32; steps++ {
+		e := queue[0]
+		queue = queue[1:]
+		if (e.Kind != core.RefinementRefines && e.Kind != core.RefinementDerivedFrom) || e.TargetSeq <= 0 {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", e.TargetShard, e.TargetSeq)
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		anc, err := s.db.GetFragment(e.TargetShard, e.TargetSeq)
+		if err != nil || anc.Forgotten {
+			continue
+		}
+		if pt, ok := s.openFragmentPlaintext(ctx, anc, openOpts); ok {
+			for line := range strings.SplitSeq(string(pt), "\n") {
+				if atom, okA := reasoning.ParseGroundFact(line); okA {
+					out = append(out, atom.String())
+				}
+			}
+		}
+		queue = append(queue, s.loadFragmentRefines(e.TargetShard, e.TargetSeq)...)
+	}
+	return out
+}
+
+func (s *Service) collectRememberConsistencyFacts(
+	ctx context.Context,
+	in RememberInput,
+	graph rememberGraphResult,
+	resolvedRefines []core.RefinementEdge,
+) []string {
+	var factStrs []string
+	for _, tr := range in.Triples {
+		if fin, err := reasoning.FinalizeTriple(tr); err == nil {
+			if atoms, aErr := fin.ToMangleAtoms(); aErr == nil {
+				factStrs = append(factStrs, atoms...)
+			}
+		}
+	}
+	if graph.extractionRes != nil && !in.QuarantineEdges {
+		for _, e := range graph.extractionRes.Edges {
+			if e.Status == jevgraph.EdgeAccepted {
+				if atoms, aErr := e.Triple.ToMangleAtoms(); aErr == nil {
+					factStrs = append(factStrs, atoms...)
+				}
+			}
+		}
+	}
+	if len(resolvedRefines) > 0 {
+		for line := range strings.SplitSeq(in.Text, "\n") {
+			if atom, okA := reasoning.ParseGroundFact(line); okA {
+				factStrs = append(factStrs, atom.String())
+			}
+		}
+		factStrs = append(factStrs, s.collectRefinementAncestorAtoms(ctx, resolvedRefines)...)
+	}
+	return factStrs
+}
+
+func (s *Service) checkRememberOntologyConsistency(
+	ctx context.Context,
+	in RememberInput,
+	graph rememberGraphResult,
+	resolvedRefines []core.RefinementEdge,
+) error {
+	hasDirectFacts := len(in.Triples) > 0 || (graph.extractionRes != nil && graph.extractionRes.AcceptedCount > 0) || len(resolvedRefines) > 0
+	if !hasDirectFacts {
 		return nil
 	}
 	s.mu.RLock()
@@ -1314,23 +1393,7 @@ func (s *Service) checkRememberOntologyConsistency(ctx context.Context, in Remem
 			ruleStrs = append(ruleStrs, r.RuleText)
 		}
 	}
-	var factStrs []string
-	for _, tr := range in.Triples {
-		if fin, err := reasoning.FinalizeTriple(tr); err == nil {
-			if atoms, aErr := fin.ToMangleAtoms(); aErr == nil {
-				factStrs = append(factStrs, atoms...)
-			}
-		}
-	}
-	if graph.extractionRes != nil && !in.QuarantineEdges {
-		for _, e := range graph.extractionRes.Edges {
-			if e.Status == jevgraph.EdgeAccepted {
-				if atoms, aErr := e.Triple.ToMangleAtoms(); aErr == nil {
-					factStrs = append(factStrs, atoms...)
-				}
-			}
-		}
-	}
+	factStrs := s.collectRememberConsistencyFacts(ctx, in, graph, resolvedRefines)
 	if len(factStrs) == 0 {
 		return nil
 	}
@@ -1427,7 +1490,7 @@ func (s *Service) buildRememberTxParams(ctx context.Context, in RememberInput, b
 	if err != nil {
 		return rememberTxParams{}, err
 	}
-	if err := s.checkRememberOntologyConsistency(ctx, in, graph); err != nil {
+	if err := s.checkRememberOntologyConsistency(ctx, in, graph, resolvedRefines); err != nil {
 		return rememberTxParams{}, err
 	}
 	appendEncryptedGraphAtoms(&in, isEncrypted, graph)
@@ -1571,6 +1634,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 	if err != nil {
 		return nil, err
 	}
+	deltaHash := s.maybeAttachPathDelta(ctx, &in, normPath)
 	resolvedRefines, err := s.resolveRememberRefinements(in)
 	if err != nil {
 		return nil, err
@@ -1627,6 +1691,7 @@ func (s *Service) Remember(ctx context.Context, in RememberInput) (*RememberResu
 		CommitHash:       out.commitHash,
 		TreeHash:         out.treeHash,
 		TransitionHash:   out.transitionHash,
+		DeltaPatchHash:   deltaHash,
 		StateQ:           out.stateQHex,
 		ChirpURL:         out.stored.ChirpURL,
 		Encrypted:        out.stored.BorgGroup != "" || out.stored.LatticeEpoch > 0,

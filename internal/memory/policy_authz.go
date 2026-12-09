@@ -90,6 +90,22 @@ func hasDeonticProhibitionRule(rules []reasoning.CommittedRule) bool {
 	return false
 }
 
+func appendRoleFactsFromPlaintext(dst []string, raw []byte, needle []byte) []string {
+	if len(raw) == 0 || !bytes.Contains(raw, needle) {
+		return dst
+	}
+	for line := range strings.SplitSeq(string(raw), "\n") {
+		if atom, okA := reasoning.ParseGroundFact(line); okA {
+			dst = append(dst, atom.String())
+		} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
+			if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
+				dst = append(dst, atoms...)
+			}
+		}
+	}
+	return dst
+}
+
 func (s *Service) collectPrincipalRoleFacts(principalID, principalType string) []string {
 	pID := strings.TrimSpace(principalID)
 	if pID == "" {
@@ -128,17 +144,8 @@ func (s *Service) collectPrincipalRoleFacts(principalID, principalType string) [
 			if len(facts) >= 256 {
 				return facts
 			}
-			if f.Forgotten || len(f.Data) == 0 || !bytes.Contains(f.Data, needle) {
-				continue
-			}
-			for line := range strings.SplitSeq(string(f.Data), "\n") {
-				if atom, okA := reasoning.ParseGroundFact(line); okA {
-					facts = append(facts, atom.String())
-				} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
-					if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
-						facts = append(facts, atoms...)
-					}
-				}
+			if !f.Forgotten {
+				facts = appendRoleFactsFromPlaintext(facts, f.Data, needle)
 			}
 		}
 	}

@@ -217,24 +217,118 @@ func hasNegationPolarity(s string) bool {
 	return check()
 }
 
-// claimSupportedByQuotes checks that Claim.Text shares meaningful lexical overlap with
-// the verified verbatim quotes (at least 50% of unique claim content tokens, min 1)
-// and rejects polarity inversions between claim and quote.
+func isDigitsOnlyToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for _, r := range tok {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func quoteTokenSets(verifiedQuotes []string) ([]map[string]bool, map[string]bool) {
+	perQuote := make([]map[string]bool, 0, len(verifiedQuotes))
+	union := make(map[string]bool)
+	for _, q := range verifiedQuotes {
+		m := make(map[string]bool)
+		for _, tok := range contentTokens(q) {
+			m[tok] = true
+			union[tok] = true
+		}
+		if len(m) > 0 {
+			perQuote = append(perQuote, m)
+		}
+	}
+	return perQuote, union
+}
+
+func numericNeighborsCoOccur(cToks []string, perQuote []map[string]bool, union map[string]bool) bool {
+	for i, tok := range cToks {
+		if !isDigitsOnlyToken(tok) || !union[tok] {
+			continue
+		}
+		var neighbors []string
+		if i > 0 {
+			neighbors = append(neighbors, cToks[i-1])
+		}
+		if i+1 < len(cToks) {
+			neighbors = append(neighbors, cToks[i+1])
+		}
+		if len(neighbors) == 0 {
+			continue
+		}
+		bound := false
+		for _, qm := range perQuote {
+			if !qm[tok] {
+				continue
+			}
+			for _, nb := range neighbors {
+				if qm[nb] {
+					bound = true
+					break
+				}
+			}
+			if bound {
+				break
+			}
+		}
+		if !bound {
+			return false
+		}
+	}
+	return true
+}
+
+func multiQuoteCoherenceOK(cToks []string, perQuote []map[string]bool) bool {
+	// Every cited quote must contribute at least 1 content token to Claim.Text.
+	for _, qm := range perQuote {
+		contributed := false
+		for _, tok := range cToks {
+			if qm[tok] {
+				contributed = true
+				break
+			}
+		}
+		if !contributed {
+			return false
+		}
+	}
+	if len(perQuote) <= 1 || len(cToks) < 2 {
+		return true
+	}
+	// At least one adjacent content-token bigram of Claim.Text must co-occur inside a single quote.
+	for i := range len(cToks) - 1 {
+		a, b := cToks[i], cToks[i+1]
+		if a == b {
+			continue
+		}
+		for _, qm := range perQuote {
+			if qm[a] && qm[b] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// claimSupportedByQuotes checks that Claim.Text shares coherent lexical & numeric-context support
+// with the verified verbatim quotes (rejecting polarity inversions and cross-quote amount/entity splicing).
 func claimSupportedByQuotes(claimText string, verifiedQuotes []string) bool {
 	if hasNegationPolarity(claimText) != hasNegationPolarity(strings.Join(verifiedQuotes, " ")) {
 		return false
 	}
-	qSet := make(map[string]bool)
-	for _, q := range verifiedQuotes {
-		for _, tok := range contentTokens(q) {
-			qSet[tok] = true
-		}
-	}
-	if len(qSet) == 0 {
+	perQuote, qSet := quoteTokenSets(verifiedQuotes)
+	if len(qSet) == 0 || len(perQuote) != len(verifiedQuotes) {
 		return false
 	}
 	cToks := contentTokens(claimText)
 	if len(cToks) == 0 {
+		return false
+	}
+	if !multiQuoteCoherenceOK(cToks, perQuote) || !numericNeighborsCoOccur(cToks, perQuote, qSet) {
 		return false
 	}
 	seen := make(map[string]bool, len(cToks))
@@ -275,15 +369,22 @@ type fetchedFrag struct {
 }
 
 // GroundWithProofs verifies every claim and attaches minimal, offline-verifiable DerivationStep
-// proof trees whenever Mangle/ontology entailment justifies a claim (Paper §8).
-func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, rules []CommittedRule) (*GroundingReport, error) {
+// proof trees whenever Mangle/ontology entailment justifies a claim (Paper §§8, 18).
+// When mode is "strict", approximate quote-backed synthesis is rejected so every kept claim is
+// backed by exact verbatim span containment or a formal DerivationStep proof tree.
+func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, mode string, rules []CommittedRule) (*GroundingReport, error) {
+	strictMode := strings.EqualFold(strings.TrimSpace(mode), "strict")
+	normMode := "remove"
+	if strictMode {
+		normMode = "strict"
+	}
 	out := make([]GroundedClaim, 0, len(claims))
 	var kept []Claim
 	var flagged []GroundedClaim
 	var derivations []DerivationStep
 
 	for _, c := range claims {
-		gc := groundSingleClaim(c, fetch, rules)
+		gc := groundSingleClaimWithMode(c, fetch, rules, strictMode)
 		out = append(out, gc)
 		if gc.Grounded {
 			kept = append(kept, c)
@@ -295,7 +396,7 @@ func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, r
 		}
 	}
 
-	reportHash, err := core.HashOf(map[string]any{"mode": "remove", "claims": out})
+	reportHash, err := core.HashOf(map[string]any{"mode": normMode, "claims": out})
 	if err != nil {
 		return nil, err
 	}
@@ -304,12 +405,12 @@ func GroundWithProofs(claims []Claim, fetch DetailedFragmentFetcher, _ string, r
 		Kept:        kept,
 		Flagged:     flagged,
 		Derivations: derivations,
-		Mode:        "remove",
+		Mode:        normMode,
 		ReportHash:  reportHash,
 	}, nil
 }
 
-func groundSingleClaim(c Claim, fetch DetailedFragmentFetcher, rules []CommittedRule) GroundedClaim {
+func groundSingleClaimWithMode(c Claim, fetch DetailedFragmentFetcher, rules []CommittedRule, strict bool) GroundedClaim {
 	if len(c.Cites) == 0 && len(c.Quotes) == 0 {
 		return GroundedClaim{Claim: c, Grounded: false, Reason: "uncited"}
 	}
@@ -322,9 +423,9 @@ func groundSingleClaim(c Claim, fetch DetailedFragmentFetcher, rules []Committed
 	if step, ok := tryEntailClaim(c.Literal, verifiedFrags, rules); ok {
 		return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:entailed", Derivation: step}
 	}
-	// 3. Quote-backed synthesis (meaningful quote + lexical overlap with Claim.Text).
+	// 3. Quote-backed verification (in strict mode, requires exact verbatim span containment in a verified QuoteCite).
 	if len(c.Quotes) > 0 {
-		return groundByQuotes(c, fetch)
+		return groundByQuotesWithMode(c, fetch, strict)
 	}
 	if len(verifiedFrags) == 0 {
 		return GroundedClaim{Claim: c, Grounded: false, Reason: "citation-unverifiable"}
@@ -489,9 +590,10 @@ func extractCommittedFacts(frags []fetchedFrag) []CommittedFact {
 	return facts
 }
 
-func groundByQuotes(c Claim, fetch DetailedFragmentFetcher) GroundedClaim {
+func groundByQuotesWithMode(c Claim, fetch DetailedFragmentFetcher, strict bool) GroundedClaim {
 	allMatch := true
 	verifiedQuotes := make([]string, 0, len(c.Quotes))
+	rawVerifiedTexts := make([]string, 0, len(c.Quotes))
 	for _, q := range c.Quotes {
 		ok, txt, _ := fetch(FragmentRef{Shard: q.Shard, Seq: q.Seq, Claim: q.Claim})
 		if !ok || txt == "" {
@@ -503,8 +605,24 @@ func groundByQuotes(c Claim, fetch DetailedFragmentFetcher) GroundedClaim {
 			continue
 		}
 		verifiedQuotes = append(verifiedQuotes, nq)
+		rawVerifiedTexts = append(rawVerifiedTexts, txt)
 	}
-	if allMatch && claimSupportedByQuotes(c.Text, verifiedQuotes) {
+	if !allMatch {
+		return GroundedClaim{Claim: c, Grounded: false, Reason: "quote-mismatch"}
+	}
+	// If Claim.Text itself is an exact verbatim span of a cited quote's verified fragment, promote to exact quote grounding!
+	nt := normText(c.Text)
+	if isMeaningfulQuote(nt) {
+		for i, nq := range verifiedQuotes {
+			if strings.Contains(nq, nt) && hasTokenSubsequence(rawVerifiedTexts[i], c.Text) {
+				return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote"}
+			}
+		}
+	}
+	if strict {
+		return GroundedClaim{Claim: c, Grounded: false, Reason: "strict-mode-requires-verbatim-or-derivation"}
+	}
+	if claimSupportedByQuotes(c.Text, verifiedQuotes) {
 		return GroundedClaim{Claim: c, Grounded: true, Reason: "grounded:quote-backed"}
 	}
 	return GroundedClaim{Claim: c, Grounded: false, Reason: "quote-mismatch"}
@@ -576,6 +694,7 @@ type Receipt struct {
 	Network             string                    `json:"network,omitempty"`
 	IssuerPub           string                    `json:"issuerPub,omitempty"`
 	IssuerSig           string                    `json:"issuerSig,omitempty"`
+	Quorum              *core.QuorumAttestation   `json:"quorum,omitempty"`
 	BoxExecutions       []BoxExecutionAttestation `json:"boxExecutions,omitempty"`
 }
 
@@ -596,12 +715,14 @@ type BoxExecutionAttestation struct {
 	TEEMeasurementHex string        `json:"teeMeasurementHex,omitempty"`
 }
 
-// ReceiptSignDigest computes the domain-separated CBOR digest signed by the issuing agent (TagReceiptSig).
+// ReceiptSignDigest computes the domain-separated CBOR digest signed by the issuing agent (TagReceiptSig)
+// and any attached multi-party QuorumAttestation (§11 Eq. 727).
 func ReceiptSignDigest(r Receipt) ([]byte, error) {
 	if r.TruthNote == "" {
 		r.TruthNote = TruthNote
 	}
 	r.IssuerSig = ""
+	r.Quorum = nil
 	canon, err := EncodeReceiptCBOR(r)
 	if err != nil {
 		return nil, err
@@ -609,7 +730,8 @@ func ReceiptSignDigest(r Receipt) ([]byte, error) {
 	return core.DSHA256(core.Concat(core.TagReceiptSig, canon)), nil
 }
 
-// VerifyReceiptSignature strictly validates IssuerSig against IssuerPub on r (unsigned receipts are rejected).
+// VerifyReceiptSignature strictly validates IssuerSig against IssuerPub on r (unsigned receipts are rejected)
+// and verifies any attached multi-party QuorumAttestation (MuSig2 Schnorr or t-of-n threshold ECDSA).
 func VerifyReceiptSignature(r Receipt) error {
 	if r.IssuerPub == "" || r.IssuerSig == "" {
 		return errors.New("reasoning: receipt missing required issuer signature")
@@ -628,6 +750,11 @@ func VerifyReceiptSignature(r Receipt) error {
 	}
 	if !sig.Verify(digest, pub) {
 		return errors.New("reasoning: invalid receipt issuer signature")
+	}
+	if r.Quorum != nil {
+		if err := core.VerifyQuorumAttestation(*r.Quorum, digest); err != nil {
+			return fmt.Errorf("reasoning: receipt quorum attestation invalid: %w", err)
+		}
 	}
 	return nil
 }

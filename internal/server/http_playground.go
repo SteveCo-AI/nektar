@@ -97,6 +97,8 @@ type PlaygroundResult struct {
 	AllowUnanchored   *bool                        `json:"allowUnanchored,omitempty"`
 	HiddenByClearance int                          `json:"hiddenByClearance,omitempty"`
 	BlockedUnanchored int                          `json:"blockedUnanchored,omitempty"`
+	ProofMode         string                       `json:"proofMode,omitempty"`
+	PinnedSnapshot    *bool                        `json:"pinnedSnapshot,omitempty"`
 	RecalledFragments []PlaygroundRecalledFragment `json:"recalledFragments"`
 	ToolTrace         []PlaygroundToolTrace        `json:"toolTrace"`
 }
@@ -645,6 +647,8 @@ func (a *App) handlePlaygroundAsk(w http.ResponseWriter, r *http.Request) {
 		ClientLabel     string `json:"clientLabel"`
 		CallerClearance *int   `json:"callerClearance,omitempty"`
 		AllowUnanchored *bool  `json:"allowUnanchored,omitempty"`
+		ProofMode       string `json:"proofMode,omitempty"`
+		PinnedSnapshot  *bool  `json:"pinnedSnapshot,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -674,6 +678,12 @@ func (a *App) handlePlaygroundAsk(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
+		}
+		if res != nil {
+			if strings.TrimSpace(in.ProofMode) != "" {
+				res.ProofMode = strings.TrimSpace(in.ProofMode)
+			}
+			res.PinnedSnapshot = in.PinnedSnapshot
 		}
 		a.auditPlaygroundResult(in.ClientLabel, in.Notebook, gates, res)
 		if res.Grounded && res.ReceiptToken != "" {
@@ -737,6 +747,19 @@ func (a *App) auditPlaygroundResult(clientLabel, notebook string, gates playgrou
 		Outcome:           outcome,
 		SPVVerified:       res.Grounded && res.BlockedUnanchored == 0,
 		Detail:            detail,
+	})
+	autoState := "q_accept"
+	if !res.Grounded {
+		autoState = "q_reject"
+	}
+	a.recordDecisionChain(DecisionChainEntry{
+		Kind:           "ground",
+		AutomatonState: autoState,
+		Actor:          actor,
+		Summary:        shortStr(res.Question, 96),
+		PolicyHash:     a.buildGovernanceConfig().CombinedPolicyHash,
+		ReceiptToken:   res.ReceiptToken,
+		Shard:          shard,
 	})
 }
 

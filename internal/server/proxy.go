@@ -565,9 +565,10 @@ func (a *App) handleProxyGroundedSSEStream(
 		numMatches := proxyNumCiteRe.FindAllString(rawSeg, -1)
 		for _, cl := range claims {
 			ga, gErr := a.mem.GroundedAnswer(r.Context(), memory.GroundedAnswerInput{
-				Claims:            []reasoning.Claim{cl},
-				Mode:              "remove",
-				Principal:         proxyPrincipal,
+				Claims:                []reasoning.Claim{cl},
+				Mode:                  "remove",
+				StrictFormalGrounding: groundingMode == "strict",
+				Principal:             proxyPrincipal,
 				DisallowBorg:      true,
 				RequireSettledSPV: requireSPV,
 			})
@@ -645,11 +646,12 @@ func (a *App) handleProxyGroundedSSEStream(
 	grounded := false
 	if len(verifiedClaims) > 0 {
 		if ga, gErr := a.mem.GroundedAnswer(r.Context(), memory.GroundedAnswerInput{
-			Claims:            verifiedClaims,
-			Mode:              "remove",
-			Principal:         proxyPrincipal,
-			DisallowBorg:      true,
-			RequireSettledSPV: requireSPV,
+			Claims:                verifiedClaims,
+			Mode:                  "remove",
+			StrictFormalGrounding: groundingMode == "strict",
+			Principal:             proxyPrincipal,
+			DisallowBorg:          true,
+			RequireSettledSPV:     requireSPV,
 		}); gErr == nil && ga != nil && !ga.Ungrounded && ga.Footer != "" {
 			rcpTok = ga.ReceiptToken
 			grounded = true
@@ -1072,11 +1074,12 @@ func (a *App) applyProxyGroundingGateWithRefs(
 	}
 	proxyPrincipal := policy.Principal{Type: "Agent", ID: "llm-proxy", Level: 0}
 	ga, err := a.mem.GroundedAnswer(ctx, memory.GroundedAnswerInput{
-		Claims:            claims,
-		Mode:              mode,
-		Principal:         proxyPrincipal,
-		DisallowBorg:      true,
-		RequireSettledSPV: requireSPV,
+		Claims:                claims,
+		Mode:                  mode,
+		StrictFormalGrounding: groundingMode == "strict",
+		Principal:             proxyPrincipal,
+		DisallowBorg:          true,
+		RequireSettledSPV:     requireSPV,
 	})
 	if err != nil || ga == nil || ga.Ungrounded {
 		ungroundedMsg := "[ungrounded: no assertions could be verified against committed memory]"

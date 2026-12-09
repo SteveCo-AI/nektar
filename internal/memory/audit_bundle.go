@@ -1342,6 +1342,9 @@ func verifyAuditCitationsRulesAndClaims(
 	case out.CitationsBroadcast > 0:
 		out.Verdict = "amber"
 		out.Reason = "AuditBundle SPV-verified offline (anchor broadcast on-chain with mined input ancestry; awaiting block confirmation)"
+	case bundle.Receipt.GroundingTier == "quote-synthesis":
+		out.Verdict = "amber"
+		out.Reason = "AuditBundle verified offline (lexical quote synthesis without formal derivation or full verbatim span, §18)"
 	default:
 		out.Verdict = "green"
 		out.Reason = "self-contained AuditBundle SPV, PolicyDAG, non-revocation, and grounding proofs verified offline"

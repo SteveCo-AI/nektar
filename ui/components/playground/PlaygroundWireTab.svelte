@@ -2,7 +2,7 @@
   import { flip } from 'svelte/animate'
   import { fly } from 'svelte/transition'
   import type { DockClient, State } from '../../lib/types'
-  import { firstLine, prettyMemoryName } from '../../lib/format'
+  import { firstLine, prettyMemoryName, shortHash } from '../../lib/format'
   import { motionDuration, panelFly } from '../../lib/motion'
   import { formatSeenAgoMs, isDockLiveState } from '../../lib/playground'
 
@@ -10,17 +10,19 @@
     s: State
     dockedApps: DockClient[]
     onOpenMemory: (shard: string, seq?: number) => void
+    onInspectReceipt?: (token: string) => void
     onOpenDocksTab: () => void
     onOpenChatTab: () => void
   }
 
-  let { s, dockedApps, onOpenMemory, onOpenDocksTab, onOpenChatTab }: Props = $props()
+  let { s, dockedApps, onOpenMemory, onInspectReceipt, onOpenDocksTab, onOpenChatTab }: Props = $props()
 
   let actionFilter = $state<'all' | 'recall' | 'remember' | 'ground' | 'proxy'>('all')
   let clientFilter = $state<string>('all')
 
   const liveApps = $derived(dockedApps.filter((c) => isDockLiveState(c)))
   const events = $derived(s.xray ?? [])
+  const decisionChain = $derived(s.decisionChain ?? [])
 
   const clientNames = $derived.by(() => {
     const names = new Set<string>()
@@ -144,6 +146,52 @@
   {/if}
 </section>
 
+{#if decisionChain.length > 0}
+  <section class="wire-card dc-card" aria-label="Agent Automaton Decision Chain" data-testid="decision-chain-ledger">
+    <header class="wr-bar">
+      <div class="wr-left">
+        <strong>Agent Automaton &amp; Decision Chain</strong>
+        <span class="mut xs mono">{decisionChain.length} chained decision{decisionChain.length === 1 ? '' : 's'} · H(C‖P) bound</span>
+      </div>
+      {#if s.governance?.combinedPolicyHash}
+        <span class="xs mono mut">Policy {shortHash(s.governance.combinedPolicyHash, 8, 4)}</span>
+      {/if}
+    </header>
+    <div class="wr-list">
+      <div class="dc-head xs mut mono">
+        <span>STATE</span>
+        <span>KIND</span>
+        <span>ACTOR</span>
+        <span>BLOCK</span>
+        <span>SUMMARY</span>
+        <span class="right">RECEIPT</span>
+      </div>
+      {#each decisionChain.slice(0, 15) as dc (dc.id)}
+        <div class="dc-row" data-testid="decision-chain-row">
+          <span class="mono xs wr-act" class:ok={dc.automatonState === 'q_accept'} class:bad={dc.automatonState === 'q_reject'}>
+            {dc.automatonState}
+          </span>
+          <span class="mono xs ink2">{dc.kind}</span>
+          <span class="mono xs mut">{dc.actor}</span>
+          <span class="mono xs mut num">#{dc.blockHeight.toLocaleString()}</span>
+          <span class="xs mut wr-sum" title={dc.summary}>{firstLine(dc.summary, 78)}</span>
+          <span class="right">
+            {#if dc.receiptToken && onInspectReceipt}
+              <button type="button" class="mem-link xs mono" onclick={() => onInspectReceipt?.(dc.receiptToken!)}>
+                Verify →
+              </button>
+            {:else if dc.receiptToken}
+              <span class="mono xs mut">{shortHash(dc.receiptToken, 8, 4)}</span>
+            {:else}
+              <span class="mono xs mut">—</span>
+            {/if}
+          </span>
+        </div>
+      {/each}
+    </div>
+  </section>
+{/if}
+
 <style>
   .wire-card {
     background: var(--surf);
@@ -234,8 +282,8 @@
     gap: 0.32rem;
     background: var(--surf2);
     border: 1px solid var(--line);
-    border-radius: 999px;
-    padding: 0.2rem 0.6rem;
+    border-radius: 6px;
+    padding: 0.2rem 0.55rem;
     color: var(--ink);
     cursor: pointer;
     transition: border-color 150ms var(--ease), background-color 150ms var(--ease), transform 110ms var(--ease);
@@ -360,11 +408,37 @@
   .right {
     text-align: right;
   }
+  .dc-card {
+    margin-top: 0.9rem;
+  }
+  .dc-head,
+  .dc-row {
+    display: grid;
+    grid-template-columns: 82px 115px 96px 96px minmax(150px, 1fr) 82px;
+    gap: 0.5rem;
+    align-items: center;
+    padding: 0.5rem 0.95rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .dc-row:last-child {
+    border-bottom: 0;
+  }
+  .dc-row:hover {
+    background-color: var(--row-hover);
+  }
+  .bad {
+    color: var(--bad);
+  }
+  .ink2 {
+    color: var(--ink2);
+  }
   @media (max-width: 900px) {
-    .wr-head {
+    .wr-head,
+    .dc-head {
       display: none;
     }
-    .wr-row {
+    .wr-row,
+    .dc-row {
       grid-template-columns: 1fr auto;
     }
   }

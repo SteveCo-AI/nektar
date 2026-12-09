@@ -259,5 +259,32 @@ func EncodeReceiptCBOR(r Receipt) ([]byte, error) {
 		}
 		m = append(m, cbor.Pair{Key: uint64(25), Val: boxes})
 	}
+	if r.DecisionHash != "" {
+		m = append(m, cbor.Pair{Key: uint64(26), Val: r.DecisionHash})
+	}
+	if r.Quorum != nil {
+		qm := cbor.Map{
+			{Key: uint64(1), Val: r.Quorum.Scheme},
+			{Key: uint64(2), Val: int64(r.Quorum.Threshold)},
+			{Key: uint64(3), Val: core.CBORStringsVal(r.Quorum.CommitteePubs)},
+		}
+		if r.Quorum.AggXOnlyPub != "" {
+			qm = append(qm, cbor.Pair{Key: uint64(4), Val: r.Quorum.AggXOnlyPub})
+		}
+		if r.Quorum.AggSignature != "" {
+			qm = append(qm, cbor.Pair{Key: uint64(5), Val: r.Quorum.AggSignature})
+		}
+		if len(r.Quorum.MemberSigs) > 0 {
+			ms := make([]cbor.Value, len(r.Quorum.MemberSigs))
+			for i, s := range r.Quorum.MemberSigs {
+				ms[i] = cbor.Map{
+					{Key: uint64(1), Val: s.SignerPub},
+					{Key: uint64(2), Val: s.Signature},
+				}
+			}
+			qm = append(qm, cbor.Pair{Key: uint64(6), Val: ms})
+		}
+		m = append(m, cbor.Pair{Key: uint64(27), Val: qm})
+	}
 	return core.EncodeCBOR(m)
 }

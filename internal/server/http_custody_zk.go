@@ -608,8 +608,8 @@ func formatZKAttestationNotice(in zkNoticeInput) (string, string) {
 	}
 }
 
-// writeVerifyReceiptJSON enriches ReceiptVerification with evaluated trust report and ZK attestation policy metadata.
-func (a *App) writeVerifyReceiptJSON(w http.ResponseWriter, ver *memory.ReceiptVerification) {
+// writeVerifyReceiptJSONWithAsOf enriches ReceiptVerification with evaluated trust report, asOfBlock, and ZK policy metadata.
+func (a *App) writeVerifyReceiptJSONWithAsOf(w http.ResponseWriter, ver *memory.ReceiptVerification, asOfBlock int64) {
 	if ver == nil {
 		writeJSON(w, http.StatusOK, ver)
 		return
@@ -624,7 +624,7 @@ func (a *App) writeVerifyReceiptJSON(w http.ResponseWriter, ver *memory.ReceiptV
 		writeJSON(w, http.StatusOK, ver)
 		return
 	}
-	if tr := a.buildReceiptTrustReport(ver); tr != nil {
+	if tr := a.buildReceiptTrustReport(ver, asOfBlock); tr != nil {
 		payload["trustReport"] = tr
 	}
 	if ver.Receipt != nil && ver.Receipt.ZKAttestation != nil {

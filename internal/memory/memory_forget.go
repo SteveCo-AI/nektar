@@ -324,6 +324,30 @@ func appendTombstoneTransitionTx(rtx *store.RepoTx, p tombstoneParams, commitHas
 	return rtx.SaveTransition(trRow)
 }
 
+// ForgetOptions controls whether Forget performs GDPR physical blob/plaintext shredding (ShredStorage: true)
+// or pure non-destructive append-only retraction (ShredStorage: false, preserving historical mem_objects and
+// historical VerifyReceiptAtHeight verifiability per Paper §§5, 11, 15).
+type ForgetOptions struct {
+	ShredStorage bool
+	Reason       string
+}
+
+// Retract performs strictly non-destructive append-only epistemic retraction of (shard, seq):
+// appends a signed superseding retraction fragment, tombstone CommitObject + TransitionRecord, and __revocations__
+// vertex + CLKA epoch rotation without mutating historical mem_objects, so VerifyReceiptAtHeight for prior block
+// heights remains 100% verifiable while tip Recall and tip VerifyReceipt treat the fragment as retracted.
+func (s *Service) Retract(ctx context.Context, shard string, seq int64, reason string) error {
+	return s.RetractAuthorized(ctx, shard, seq, reason, ownerPrincipal())
+}
+
+// RetractAuthorized enforces Cedar ∧ PolicyDAG ∧ DeonticOntology write authorization and performs non-destructive append-only retraction.
+func (s *Service) RetractAuthorized(ctx context.Context, shard string, seq int64, reason string, principal policy.Principal) error {
+	return s.ForgetWithOpts(ctx, shard, seq, principal, ForgetOptions{
+		ShredStorage: false,
+		Reason:       reason,
+	})
+}
+
 // Forget performs append-only cryptographic erasure of (shard, seq): shreds local plaintext/ciphertext/FTS5/CHIRP,
 // replaces the content-addressed blob payload with its hash-preserving BlobStub, and appends a signed tombstone
 // CommitObject + TransitionRecord removing the path from HEAD without mutating any historical commit.
@@ -333,8 +357,17 @@ func (s *Service) Forget(ctx context.Context, shard string, seq int64) error {
 
 // ForgetAuthorized enforces Cedar write authorization and performs strict append-only cryptographic erasure.
 func (s *Service) ForgetAuthorized(ctx context.Context, shard string, seq int64, principal policy.Principal) error {
+	return s.ForgetWithOpts(ctx, shard, seq, principal, ForgetOptions{ShredStorage: true, Reason: "forgotten"})
+}
+
+// ForgetWithOpts executes either GDPR storage shredding (opts.ShredStorage=true) or pure non-destructive
+// append-only retraction (opts.ShredStorage=false).
+func (s *Service) ForgetWithOpts(ctx context.Context, shard string, seq int64, principal policy.Principal, opts ForgetOptions) error {
 	if err := ValidateShardName(shard, false); err != nil {
 		return err
+	}
+	if !opts.ShredStorage {
+		return s.retractNonDestructive(ctx, shard, seq, principal, opts.Reason)
 	}
 	unlock := s.lockShard(shard)
 	defer unlock()
@@ -497,4 +530,98 @@ func (s *Service) appendRetractionVertex(ctx context.Context, target store.Fragm
 		s.notifyRemember(RevocationsShard)
 	}
 	return err
+}
+
+func (s *Service) retractNonDestructive(ctx context.Context, shard string, seq int64, principal policy.Principal, reason string) error {
+	rec, err := s.db.GetFragment(shard, seq)
+	if err != nil {
+		return err
+	}
+	if principal.ID == "" {
+		principal = ownerPrincipal()
+	}
+	if dec, aErr := s.AuthorizeAction(principal, "write", policy.Resource{
+		Type:  "Fragment",
+		ID:    fmt.Sprintf("%s#%d", rec.Shard, rec.Seq),
+		Level: int64(rec.Level),
+		Shard: rec.Shard,
+		Class: rec.Class,
+	}); aErr != nil || !dec.Allow {
+		if aErr != nil {
+			return fmt.Errorf("memory: retract policy error: %w", aErr)
+		}
+		return fmt.Errorf("memory: policy denied retract on %s#%d", rec.Shard, rec.Seq)
+	}
+	why := reason
+	if why == "" {
+		why = "retracted"
+	}
+	now := time.Now().Unix()
+	authorPubHex := s.commitAuthorPubHex(ctx)
+	policyHashHex := s.CombinedPolicyCommitmentHash()
+	ontologyHashHex := s.OntologyHead()
+
+	// 1. Append signed superseding retraction marker fragment in shard (zero mutation of target fragment or mem_objects!).
+	retractPayload, err := core.CanonicalJSON(map[string]any{
+		"kind":       "retraction",
+		"targetSeq":  rec.Seq,
+		"targetHdp":  rec.HDP,
+		"targetLeaf": rec.Leaf,
+		"reason":     why,
+		"timestamp":  now,
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := s.Remember(ctx, RememberInput{
+		Shard:        shard,
+		Text:         string(retractPayload),
+		Class:        "retraction",
+		Level:        rec.Level,
+		Public:       rec.Public,
+		Supersedes:   rec.Seq,
+		PreserveTree: true,
+		Principal:    &principal,
+		Refines: []core.RefinementEdge{{
+			TargetShard: shard,
+			TargetSeq:   rec.Seq,
+			TargetHDP:   rec.HDP,
+			TargetLeaf:  rec.Leaf,
+			Kind:        core.RefinementSupersedes,
+			Reason:      why,
+		}},
+	}); err != nil {
+		return err
+	}
+
+	// 2. Remove target path from HEAD via signed Tombstone CommitObject + TransitionRecord WITHOUT calling redactBlobsTx.
+	unlock := s.lockShard(shard)
+	txErr := s.db.RunRepoTx(func(rtx *store.RepoTx) error {
+		targetPaths, blobHashes := collectForgetTargets(rtx, rec, seq)
+		_, tErr := s.appendTombstoneCommitTx(ctx, rtx, tombstoneParams{
+			shard:           shard,
+			seq:             seq,
+			recHDP:          rec.HDP,
+			targetPaths:     targetPaths,
+			blobHashes:      blobHashes,
+			authorPubHex:    authorPubHex,
+			policyHashHex:   policyHashHex,
+			ontologyHashHex: ontologyHashHex,
+			now:             now,
+		})
+		return tErr
+	})
+	unlock()
+	if txErr != nil {
+		return txErr
+	}
+	if rec.LatticeEpoch > 0 && s.lattice != nil {
+		_, _ = s.lattice.RotateEpoch(shard)
+	}
+	_ = s.appendRetractionVertex(ctx, rec, authorPubHex, now)
+	s.invalidateProjectionCache()
+	if _, rErr := s.ReconcileRevisedReceipts(ctx, shard, seq); rErr != nil {
+		log.Printf("memory: reconcile retracted receipts %s#%d: %v", shard, seq, rErr)
+	}
+	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/kryptokrates/nektar/internal/contracts"
 	"github.com/kryptokrates/nektar/internal/core"
@@ -13,6 +14,15 @@ import (
 	"github.com/kryptokrates/nektar/internal/reasoning"
 	"github.com/kryptokrates/nektar/internal/store"
 )
+
+var tagInstanceDAGSigV1 = []byte("nektar:instancedag-sig:v1")
+
+// InstanceDAGOptions configures predicate, class, and context projection for G(I, Psi) (§17).
+type InstanceDAGOptions struct {
+	Predicates  []string
+	ClassFilter string
+	ContextTag  string
+}
 
 // InstanceDAGVertex is one predicate-selected vertex in an anchored InstanceDAG (§17)
 // together with its Merkle batch inclusion proof and MMR batch-accumulator inclusion proof.
@@ -32,15 +42,34 @@ type InstanceDAGVertex struct {
 	BatchMMRProof  *core.MMRInclusionProof `json:"batchMmrProof,omitempty"`
 }
 
-// InstanceDAGBundle is a self-contained, predicate-filtered AORG subgraph G(I, Psi) (§17)
-// verifiable offline against HeadMMRRoot without access to unselected private fragments.
+// InstanceDAGBundle is a self-contained, predicate-filtered, cryptographically signed AORG subgraph G(I, Psi) (§17)
+// verifiable offline against HeadMMRRoot and IssuerPub without access to unselected private fragments.
 type InstanceDAGBundle struct {
-	Shard       string              `json:"shard"`
-	Predicates  []string            `json:"predicates,omitempty"`
-	HeadMMRRoot string              `json:"headMmrRoot"`
-	BatchCount  int                 `json:"batchCount"`
-	Vertices    []InstanceDAGVertex `json:"vertices"`
-	Edges       []LineageGraphEdge  `json:"edges,omitempty"`
+	Shard        string              `json:"shard"`
+	Predicates   []string            `json:"predicates,omitempty"`
+	ClassFilter  string              `json:"classFilter,omitempty"`
+	ContextTag   string              `json:"contextTag,omitempty"`
+	ScopedRules  []string            `json:"scopedRules,omitempty"`
+	HeadMMRRoot  string              `json:"headMmrRoot"`
+	BatchCount   int                 `json:"batchCount"`
+	Timestamp    int64               `json:"timestamp,omitempty"`
+	BundleDigest string              `json:"bundleDigest,omitempty"`
+	IssuerPub    string              `json:"issuerPub,omitempty"`
+	IssuerSig    string              `json:"issuerSig,omitempty"`
+	Vertices     []InstanceDAGVertex `json:"vertices"`
+	Edges        []LineageGraphEdge  `json:"edges,omitempty"`
+}
+
+// ComputeInstanceDAGDigest computes H(G'_{A'} || Psi || tau) over the canonical unsigned InstanceDAGBundle (§17).
+func ComputeInstanceDAGDigest(b InstanceDAGBundle) ([]byte, error) {
+	b.BundleDigest = ""
+	b.IssuerPub = ""
+	b.IssuerSig = ""
+	raw, err := core.CanonicalJSON(b)
+	if err != nil {
+		return nil, err
+	}
+	return core.DSHA256(core.Concat(tagInstanceDAGSigV1, raw)), nil
 }
 
 // InstanceDAG extracts the anchored, Cedar-authorized, predicate-filtered AORG subgraph G(I, Psi) (§17)
@@ -49,11 +78,22 @@ func (s *Service) InstanceDAG(ctx context.Context, shard string, predicates []st
 	return s.InstanceDAGAuthorized(ctx, shard, predicates, ownerPrincipal())
 }
 
-// InstanceDAGAuthorized enforces Cedar + PolicyDAG read authorization when projecting G(I, Psi) (§17).
+// InstanceDAGAuthorized enforces Cedar + PolicyDAG read authorization and strict upward premise closure when projecting G(I, Psi) (§17).
 func (s *Service) InstanceDAGAuthorized(
 	ctx context.Context,
 	shard string,
 	predicates []string,
+	principal policy.Principal,
+) (*InstanceDAGBundle, error) {
+	return s.InstanceDAGWithOptions(ctx, shard, InstanceDAGOptions{Predicates: predicates}, principal)
+}
+
+// InstanceDAGWithOptions projects G(I, Psi) with optional class/context scoping, strict upward premise closure,
+// and agent signature sigma_{A'} = Sign_{sk_{A'}}(H(G'_{A'} || Psi || tau)) (§17).
+func (s *Service) InstanceDAGWithOptions(
+	ctx context.Context,
+	shard string,
+	opts InstanceDAGOptions,
 	principal policy.Principal,
 ) (*InstanceDAGBundle, error) {
 	if err := ValidateShardName(shard, false); err != nil {
@@ -62,9 +102,9 @@ func (s *Service) InstanceDAGAuthorized(
 	if principal.ID == "" {
 		principal = ownerPrincipal()
 	}
-	predFilter := make(map[string]bool, len(predicates))
+	predFilter := make(map[string]bool, len(opts.Predicates))
 	var normPreds []string
-	for _, p := range predicates {
+	for _, p := range opts.Predicates {
 		clean := strings.TrimSpace(p)
 		if clean != "" && !predFilter[clean] {
 			predFilter[clean] = true
@@ -77,7 +117,15 @@ func (s *Service) InstanceDAGAuthorized(
 		return nil, err
 	}
 	if len(anchors) == 0 {
-		return &InstanceDAGBundle{Shard: shard, Predicates: normPreds}, nil
+		out := &InstanceDAGBundle{
+			Shard:       shard,
+			Predicates:  normPreds,
+			ClassFilter: strings.TrimSpace(opts.ClassFilter),
+			ContextTag:  strings.TrimSpace(opts.ContextTag),
+			Timestamp:   time.Now().Unix(),
+		}
+		_ = s.signInstanceDAGBundle(ctx, out)
+		return out, nil
 	}
 	anchorByN := make(map[int64]store.BatchAnchor, len(anchors))
 	batchRoots := make([][]byte, 0, len(anchors))
@@ -105,8 +153,9 @@ func (s *Service) InstanceDAGAuthorized(
 		recBySeq[r.Seq] = r
 	}
 
-	selected, atomsBySeq := s.selectInstanceDAGSeqs(ctx, shard, records, sup, predFilter, principal)
+	selected, atomsBySeq := s.selectInstanceDAGSeqs(ctx, shard, records, sup, predFilter, opts, principal)
 	s.expandInstanceDAGAncestors(shard, recBySeq, sup, principal, selected)
+	s.pruneUnauthorizedDerivedVertices(shard, principal, selected)
 
 	batchLeavesCache := make(map[int64][][]byte)
 	var vertices []InstanceDAGVertex
@@ -122,14 +171,87 @@ func (s *Service) InstanceDAGAuthorized(
 		vertices = append(vertices, v)
 		edges = append(edges, vEdges...)
 	}
-	return &InstanceDAGBundle{
+	out := &InstanceDAGBundle{
 		Shard:       shard,
 		Predicates:  normPreds,
+		ClassFilter: strings.TrimSpace(opts.ClassFilter),
+		ContextTag:  strings.TrimSpace(opts.ContextTag),
+		ScopedRules: s.collectScopedInstanceRules(predFilter),
 		HeadMMRRoot: headMMRHex,
 		BatchCount:  len(anchors),
+		Timestamp:   time.Now().Unix(),
 		Vertices:    vertices,
 		Edges:       edges,
-	}, nil
+	}
+	if err := s.signInstanceDAGBundle(ctx, out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Service) signInstanceDAGBundle(ctx context.Context, out *InstanceDAGBundle) error {
+	if out == nil || s == nil || s.port == nil {
+		return nil
+	}
+	pub, _ := s.port.SigningPubKey(ctx)
+	if pub == nil {
+		return nil
+	}
+	dig, err := ComputeInstanceDAGDigest(*out)
+	if err != nil {
+		return err
+	}
+	sig, err := s.port.SignDigest(ctx, dig)
+	if err != nil {
+		return err
+	}
+	out.BundleDigest = core.ToHex(dig)
+	out.IssuerPub = hex.EncodeToString(pub.Compressed())
+	out.IssuerSig = hex.EncodeToString(sig)
+	return nil
+}
+
+func (s *Service) collectScopedInstanceRules(predFilter map[string]bool) []string {
+	rules := s.CommittedRules()
+	if len(rules) == 0 {
+		return nil
+	}
+	var out []string
+	for _, cr := range rules {
+		rt := strings.TrimSpace(cr.RuleText)
+		if rt == "" {
+			continue
+		}
+		if len(predFilter) == 0 {
+			out = append(out, rt)
+			continue
+		}
+		for p := range predFilter {
+			if strings.Contains(rt, p+"(") {
+				out = append(out, rt)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func matchesInstanceContextTag(r store.FragmentRecord, pt string, ctxTag string) bool {
+	tag := strings.ToLower(strings.TrimSpace(ctxTag))
+	if tag == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Path), tag) || strings.EqualFold(r.Class, tag) {
+		return true
+	}
+	if len(r.Provenance) > 0 {
+		if prov, err := core.ParseProvenance(r.Provenance); err == nil && prov.Modality != nil {
+			if strings.Contains(strings.ToLower(prov.Modality.Kind), tag) || strings.Contains(strings.ToLower(prov.Modality.Qualifier), tag) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(strings.ToLower(pt), tag)
 }
 
 func (s *Service) selectInstanceDAGSeqs(
@@ -138,8 +260,11 @@ func (s *Service) selectInstanceDAGSeqs(
 	records []store.FragmentRecord,
 	sup map[int64]int64,
 	predFilter map[string]bool,
+	opts InstanceDAGOptions,
 	principal policy.Principal,
 ) (map[int64]bool, map[int64][]string) {
+	classFilter := strings.TrimSpace(opts.ClassFilter)
+	ctxTag := strings.TrimSpace(opts.ContextTag)
 	selected := make(map[int64]bool)
 	atomsBySeq := make(map[int64][]string)
 	openOpts := openPlaintextOpts{principal: principal, callerPub: s.port.IdentityPubHex()}
@@ -149,6 +274,9 @@ func (s *Service) selectInstanceDAGSeqs(
 	}
 	for _, r := range records {
 		if r.Forgotten || r.BatchN < 0 || sup[r.Seq] > 0 {
+			continue
+		}
+		if classFilter != "" && !strings.EqualFold(r.Class, classFilter) {
 			continue
 		}
 		if contra, _ := s.HasUnresolvedContradiction(shard, r.Seq); contra {
@@ -167,6 +295,9 @@ func (s *Service) selectInstanceDAGSeqs(
 		}
 		pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
 		if !ok {
+			continue
+		}
+		if !matchesInstanceContextTag(r, string(pt), ctxTag) {
 			continue
 		}
 		s.logAccessEvent(ctx, "read", shard, r.Seq, principal, true)
@@ -242,6 +373,51 @@ func (s *Service) expandInstanceDAGAncestors(
 			queue = append(queue, anc.Seq)
 		}
 	}
+}
+
+// pruneUnauthorizedDerivedVertices enforces §17 upward premise closure: if a selected vertex v_j derives
+// from or refines any premise v_i (same-shard or cross-shard) for which principal lacks read clearance,
+// v_j (and any vertex transitively derived from v_j) is evicted from selected!
+func (s *Service) pruneUnauthorizedDerivedVertices(
+	shard string,
+	principal policy.Principal,
+	selected map[int64]bool,
+) {
+	if isOperatorPrincipal(principal) || len(selected) == 0 {
+		return
+	}
+	for changed := true; changed; {
+		changed = false
+		for seq := range selected {
+			if s.hasUnauthorizedPremise(shard, seq, principal, selected) {
+				delete(selected, seq)
+				changed = true
+			}
+		}
+	}
+}
+
+func (s *Service) hasUnauthorizedPremise(shard string, seq int64, principal policy.Principal, selected map[int64]bool) bool {
+	for _, e := range s.loadFragmentRefines(shard, seq) {
+		if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
+			continue
+		}
+		tShard := strings.TrimSpace(e.TargetShard)
+		if tShard == "" {
+			tShard = shard
+		}
+		if IsSystemShard(tShard) {
+			continue
+		}
+		if tShard == shard && !selected[e.TargetSeq] {
+			return true
+		}
+		tgt, err := s.db.GetFragment(tShard, e.TargetSeq)
+		if err != nil || tgt.Forgotten || !s.authorizeRecallRecord("", principal, "read", tgt) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) buildInstanceDAGVertex(
@@ -367,6 +543,46 @@ func VerifyInstanceDAG(bundle *InstanceDAGBundle) error {
 		if wantLeaf, ok := leafBySeq[e.ToSeq]; ok && e.TargetLeaf != "" && !strings.EqualFold(wantLeaf, e.TargetLeaf) {
 			return fmt.Errorf("memory: edge %d->%d targetLeaf mismatch", e.FromSeq, e.ToSeq)
 		}
+	}
+	if bundle.IssuerPub != "" || bundle.IssuerSig != "" {
+		return VerifyInstanceDAGSignature(bundle)
+	}
+	return nil
+}
+
+// VerifyInstanceDAGSigned verifies both Merkle/MMR proofs and a required agent signature sigma_{A'} on bundle (§17).
+func VerifyInstanceDAGSigned(bundle *InstanceDAGBundle) error {
+	if bundle == nil {
+		return errors.New("memory: nil InstanceDAGBundle")
+	}
+	if bundle.IssuerPub == "" || bundle.IssuerSig == "" {
+		return errors.New("memory: InstanceDAGBundle missing required agent signature")
+	}
+	return VerifyInstanceDAG(bundle)
+}
+
+// VerifyInstanceDAGSignature verifies sigma_{A'} = Sign_{sk_{A'}}(H(G'_{A'} || Psi || tau)) on bundle (§17).
+func VerifyInstanceDAGSignature(bundle *InstanceDAGBundle) error {
+	if bundle == nil {
+		return errors.New("memory: nil InstanceDAGBundle")
+	}
+	pub, _, err := core.ParseStrictCompressedPubKey(bundle.IssuerPub)
+	if err != nil {
+		return fmt.Errorf("memory: invalid InstanceDAG issuerPub: %w", err)
+	}
+	sig, err := core.ParseStrictLowSDER(bundle.IssuerSig)
+	if err != nil {
+		return fmt.Errorf("memory: invalid InstanceDAG issuerSig: %w", err)
+	}
+	dig, err := ComputeInstanceDAGDigest(*bundle)
+	if err != nil {
+		return err
+	}
+	if bundle.BundleDigest != "" && !strings.EqualFold(core.ToHex(dig), bundle.BundleDigest) {
+		return errors.New("memory: InstanceDAG bundleDigest mismatch")
+	}
+	if !sig.Verify(dig, pub) {
+		return errors.New("memory: InstanceDAG signature verification failed")
 	}
 	return nil
 }

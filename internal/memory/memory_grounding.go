@@ -28,9 +28,11 @@ type GroundedAnswerInput struct {
 	CallerPub         string                    `json:"callerPub,omitempty"`
 	DisallowBorg         bool                      `json:"-"`
 	DisallowPrivate      bool                      `json:"-"`
-	RequireSettledSPV    bool                      `json:"requireSettledSpv,omitempty"`
-	AllowUnanchoredDraft bool                      `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to cite BatchN<0 staging drafts
-	Delegations          []reasoning.Delegation    `json:"delegations,omitempty"`
+	RequireSettledSPV     bool                      `json:"requireSettledSpv,omitempty"`
+	AllowUnanchoredDraft  bool                      `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to cite BatchN<0 staging drafts
+	StrictFormalGrounding bool                      `json:"strictFormalGrounding,omitempty"`
+	QuorumSign            func(signDigest []byte) (*core.QuorumAttestation, error) `json:"-"`
+	Delegations           []reasoning.Delegation    `json:"delegations,omitempty"`
 	Payment           *reasoning.PaymentSummary          `json:"payment,omitempty"`
 	BoxExecutions     []reasoning.BoxExecutionAttestation `json:"boxExecutions,omitempty"`
 	AutoAnchor        bool                               `json:"autoAnchor,omitempty"`
@@ -211,6 +213,7 @@ func (s *Service) signAndCommitReceipt(
 	rcp *reasoning.Receipt,
 	refs []reasoning.FragmentRef,
 	autoAnchor bool,
+	quorumSign func(signDigest []byte) (*core.QuorumAttestation, error),
 ) (rcpHash, tok, anchorTxID string, err error) {
 	if err := reasoning.VerifyDelegations(*rcp); err != nil {
 		return "", "", "", err
@@ -241,6 +244,18 @@ func (s *Service) signAndCommitReceipt(
 		return "", "", "", fmt.Errorf("memory: sign receipt: %w", sErr)
 	}
 	rcp.IssuerSig = hex.EncodeToString(issuerSig)
+	if quorumSign != nil {
+		qa, qErr := quorumSign(signDigest)
+		if qErr != nil {
+			return "", "", "", fmt.Errorf("memory: sign receipt quorum: %w", qErr)
+		}
+		if qa != nil {
+			if vErr := core.VerifyQuorumAttestation(*qa, signDigest); vErr != nil {
+				return "", "", "", fmt.Errorf("memory: verify receipt quorum: %w", vErr)
+			}
+			rcp.Quorum = qa
+		}
+	}
 	rcpHash, err = reasoning.ReceiptHash(*rcp)
 	if err != nil {
 		return "", "", "", err
@@ -432,6 +447,9 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	} else if !gf.verifySettledSPV(ctx, r) {
 		return false, "", ""
 	}
+	if !gf.verifyTransitiveAncestrySPV(ctx, r) {
+		return false, "", ""
+	}
 	pt, ok := gf.svc.openFragmentPlaintext(ctx, r, gf.openOpts)
 	if !ok {
 		return false, "", ""
@@ -465,6 +483,50 @@ func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef
 	}
 	gf.svc.logAccessEvent(ctx, "ground_read", ref.Shard, ref.Seq, gf.principal, true)
 	return true, fullText, r.HDP
+}
+
+func (gf *groundingFetcher) verifyTransitiveAncestrySPV(ctx context.Context, root store.FragmentRecord) bool {
+	visited := map[string]bool{fmt.Sprintf("%s#%d", root.Shard, root.Seq): true}
+	queue := append([]core.RefinementEdge(nil), gf.svc.loadFragmentRefines(root.Shard, root.Seq)...)
+	for steps := 0; len(queue) > 0 && steps < 64; steps++ {
+		e := queue[0]
+		queue = queue[1:]
+		if (e.Kind != core.RefinementDerivedFrom && e.Kind != core.RefinementRefines) || e.TargetSeq <= 0 {
+			continue
+		}
+		tShard := strings.TrimSpace(e.TargetShard)
+		if tShard == "" {
+			tShard = root.Shard
+		}
+		if IsSystemShard(tShard) {
+			continue
+		}
+		key := fmt.Sprintf("%s#%d", tShard, e.TargetSeq)
+		if visited[key] {
+			continue
+		}
+		visited[key] = true
+		anc, err := gf.svc.db.GetFragment(tShard, e.TargetSeq)
+		if err != nil || anc.Forgotten || !verifyStoredFragmentLeaf(anc) {
+			gf.spvFailedRejected++
+			return false
+		}
+		if anc.BatchN < 0 {
+			if gf.requireSettledSPV || !gf.allowUnanchoredDraft {
+				gf.unanchoredRejected++
+				return false
+			}
+		} else if !gf.verifySettledSPV(ctx, anc) {
+			return false
+		}
+		for _, pe := range gf.svc.loadFragmentRefines(tShard, anc.Seq) {
+			if pe.TargetShard == "" {
+				pe.TargetShard = tShard
+			}
+			queue = append(queue, pe)
+		}
+	}
+	return true
 }
 
 func (gf *groundingFetcher) verifySettledSPV(ctx context.Context, r store.FragmentRecord) bool {
@@ -544,6 +606,59 @@ func (s *Service) autoAnchorCitedShards(ctx context.Context, claims []reasoning.
 	}
 }
 
+func (s *Service) autoAnchorLawShards(ctx context.Context, ruleRefs []reasoning.FragmentRef) {
+	if s.port == nil || s.db == nil {
+		return
+	}
+	shards := []string{PoliciesShard}
+	seen := map[string]bool{PoliciesShard: true}
+	for _, rr := range ruleRefs {
+		if rr.Shard != "" && !seen[rr.Shard] {
+			seen[rr.Shard] = true
+			shards = append(shards, rr.Shard)
+		}
+	}
+	for _, sh := range shards {
+		if unanc, err := s.db.ListUnanchored(sh); err == nil && len(unanc) > 0 {
+			if _, aErr := s.AnchorShard(ctx, sh); aErr != nil {
+				log.Printf("memory: auto-anchor law shard %s: %v", sh, aErr)
+			}
+		}
+	}
+}
+
+func classifyReceiptGroundingTier(report *reasoning.GroundingReport) string {
+	if report == nil {
+		return "mangle+quote"
+	}
+	hasSynth := false
+	hasQuote := false
+	hasEntailed := len(report.Derivations) > 0
+	for _, gc := range report.Claims {
+		if !gc.Grounded {
+			continue
+		}
+		switch gc.Reason {
+		case "grounded:quote-backed":
+			hasSynth = true
+		case "grounded:quote":
+			hasQuote = true
+		case "grounded:entailed":
+			hasEntailed = true
+		}
+	}
+	switch {
+	case hasSynth:
+		return "quote-synthesis"
+	case hasEntailed && hasQuote:
+		return "mangle+proof+quote"
+	case hasEntailed:
+		return "formal+proof"
+	default:
+		return "exact+quote"
+	}
+}
+
 // GroundedAnswer verifies claims against authorized, cryptographically verified fragments,
 // evaluates committed __ontology__ Mangle rules with proof-carrying derivations, strips ungrounded claims,
 // commits the receipt to __receipts__, and returns the nektarr1.* receipt footer.
@@ -604,7 +719,11 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		return gf.fetch(ctx, ref)
 	}
 
-	report, err := reasoning.GroundWithProofs(in.Claims, detailedFetch, in.Mode, committedRules)
+	mode := in.Mode
+	if in.StrictFormalGrounding {
+		mode = "strict"
+	}
+	report, err := reasoning.GroundWithProofs(in.Claims, detailedFetch, mode, committedRules)
 	if err != nil {
 		return nil, err
 	}
@@ -627,11 +746,11 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 			TruthNote:        reasoning.TruthNote,
 		}, nil
 	}
-
-	tier := "mangle+quote"
-	if len(report.Derivations) > 0 {
-		tier = "mangle+proof+quote"
+	if in.AutoAnchor && s.port != nil {
+		s.autoAnchorLawShards(ctx, ruleRefs)
 	}
+
+	tier := classifyReceiptGroundingTier(report)
 	answer := strings.Join(parts, " ")
 	rcp := reasoning.Receipt{
 		Answer:              answer,
@@ -663,7 +782,7 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	if decTuple := s.recordGroundedAnswerDecision(ctx, &rcp, refs, in.AutoAnchor); decTuple != nil {
 		rcp.DecisionHash = decTuple.DecisionHash
 	}
-	rcpHash, tok, anchorTxID, err := s.signAndCommitReceipt(ctx, &rcp, refs, in.AutoAnchor)
+	rcpHash, tok, anchorTxID, err := s.signAndCommitReceipt(ctx, &rcp, refs, in.AutoAnchor, in.QuorumSign)
 	if err != nil {
 		return nil, err
 	}
@@ -1563,7 +1682,11 @@ func (s *Service) VerifyReceiptAuthorized(
 	if !s.verifyReceiptClaimsAndAnswer(ctx, rcp, factPlaintextByRef, principal, out) {
 		return out, nil
 	}
+	finalizeReceiptVerificationVerdict(rcp, out)
+	return out, nil
+}
 
+func finalizeReceiptVerificationVerdict(rcp *reasoning.Receipt, out *ReceiptVerification) {
 	switch {
 	case out.CitationsInvalid > 0:
 		out.Verdict = "red"
@@ -1589,6 +1712,14 @@ func (s *Service) VerifyReceiptAuthorized(
 		out.Verdict = "green"
 		out.OK = true
 		out.Reason = fmt.Sprintf("ZK private receipt verified (%s, %s)", out.ZKCircuitID, out.ZKTier)
+	case rcp.GroundingTier == "quote-synthesis":
+		out.Verdict = "amber"
+		out.OK = true
+		out.Reason = "receipt uses lexical quote synthesis without formal Mangle derivation or full verbatim span containment (§18)"
+	case (len(rcp.RuleRefs) > 0 || len(rcp.Derivations) > 0) && !out.OntologyAnchored:
+		out.Verdict = "amber"
+		out.OK = true
+		out.Reason = "cited fragments verified, but one or more cited ontology rules are not yet anchored on-chain"
 	case out.CitationsChecked > 0 && out.CitationsMined == out.CitationsChecked:
 		out.Verdict = "green"
 		out.OK = true
@@ -1598,7 +1729,6 @@ func (s *Service) VerifyReceiptAuthorized(
 		out.OK = true
 		out.Reason = "receipt valid locally; one or more cited fragments are not yet mined"
 	}
-	return out, nil
 }
 
 // OnRevision traverses the full unbounded transitive cross-shard AORG descendant closure of (shard, seq)

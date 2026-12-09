@@ -106,11 +106,6 @@ export function computeOrderBookView(
   }
 }
 
-export function computeDepthWidthPct(priceSats: number, maxBookPrice: number): number {
-  if (maxBookPrice <= 0) return 10
-  return Math.max(8, Math.min(100, Math.round((priceSats / maxBookPrice) * 100)))
-}
-
 export function formatPolicyViolationLabel(violatedRules: string[] | null | undefined, maxPerDeal: number): string {
   const first = (violatedRules ?? [])[0]
   if (!first) return 'Outside policy'

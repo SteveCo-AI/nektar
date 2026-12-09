@@ -6,6 +6,7 @@
     FeedFragment,
     MemoryDeepLink,
     MemoryDeepLinkAction,
+    MemoryModality,
     PlaygroundTab,
     PulseSignal,
     StageLens,
@@ -25,6 +26,7 @@
   import { agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
   import { buildLensHref, buildMemoryHref } from '../lib/router'
   import { CLEARANCE_TIERS, clearanceTierForLevel, type ClearanceTierId } from '../lib/trust'
+  import { detectOntologyConflict, modalityLabel, projectFragmentsAtBlock } from '../lib/governance'
   import type { ResolvedTheme } from '../lib/theme'
   import ThreadPanel from './ThreadPanel.svelte'
   import ReceiptXRay from './ReceiptXRay.svelte'
@@ -161,9 +163,14 @@
   // Memories state
   let rememberText = $state('')
   let rememberLevel = $state<number>(0)
+  let rememberModality = $state<MemoryModality>('fact')
+  let rememberSla = $state('')
+  let rememberOptsOpen = $state(false)
   let rememberBusy = $state(false)
   let originFilter = $state<'all' | 'mine' | 'bought'>('all')
   let clearanceFilter = $state<'all' | ClearanceTierId>('all')
+  let memFiltersOpen = $state(false)
+  let asOfBlock = $state<number | null>(null)
   let filterOpen = $state(false)
   let searchQuery = $state('')
   let remoteFeed = $state<FeedFragment[] | null>(null)
@@ -259,8 +266,24 @@
     return () => clearTimeout(t)
   })
 
+  const preCommitCheck = $derived(
+    rememberText.trim().length >= 8
+      ? detectOntologyConflict(rememberText, s.feed ?? [])
+      : { consistent: true as const }
+  )
+
+  const historicalBlocks = $derived.by(() => {
+    const heights = new Set<number>()
+    for (const f of s.feed ?? []) {
+      if (f.blockHeight && f.blockHeight > 0) heights.add(f.blockHeight)
+      if (f.retractedAtBlock && f.retractedAtBlock > 0) heights.add(f.retractedAtBlock)
+    }
+    return Array.from(heights).sort((a, b) => b - a)
+  })
+
   const allCleanFacts = $derived.by(() => {
-    const base = isFiltered && remoteFeed !== null ? remoteFeed : (s.feed ?? [])
+    const rawBase = isFiltered && remoteFeed !== null ? remoteFeed : (s.feed ?? [])
+    const base = asOfBlock !== null ? projectFragmentsAtBlock(rawBase, asOfBlock) : rawBase
     const q = searchQuery.trim().toLowerCase()
     const filtered = base.filter((f) => {
       if (isInternalToolRecord(f)) return false
@@ -396,6 +419,8 @@
         shard,
         text,
         level: rememberLevel,
+        modality: rememberModality,
+        slaDeadline: rememberModality === 'obligation' && rememberSla.trim() ? rememberSla.trim() : undefined,
         autoAnchor: false
       })
       if (!r.ok) {
@@ -403,13 +428,14 @@
         return
       }
       rememberText = ''
+      rememberSla = ''
       await onRefresh()
       if (r.data.seq) selectNode({ kind: 'fact', shard: r.data.shard || shard, seq: r.data.seq })
       const tierLbl = clearanceTierForLevel(rememberLevel).label
       onToast(
         anchorMode === 'auto'
-          ? `Saved (${tierLbl}) · local until next batch seal`
-          : `Saved (${tierLbl}) · local draft`
+          ? `Saved ${modalityLabel(rememberModality)} (${tierLbl}) · local until next batch seal`
+          : `Saved ${modalityLabel(rememberModality)} (${tierLbl}) · local draft`
       )
     } finally {
       rememberBusy = false
@@ -1060,6 +1086,7 @@
       highlightShard={marketHighlightShard}
       onAnchorShard={(sh) => anchorShard(sh)}
       onOpenMemory={openMemoryInWorkspace}
+      onInspectReceipt={inspectReceiptInVerify}
       onOpenPolicySettings={onOpenSettingsSheet}
       {onOpenWalletSheet}
       {onRefresh}
@@ -1081,19 +1108,23 @@
             placeholder="Remember something…"
             disabled={rememberBusy}
           />
-          <label class="sr-only" for="remember-clearance">Clearance level</label>
-          <select
-            id="remember-clearance"
-            class="omni-lvl"
-            bind:value={rememberLevel}
-            disabled={rememberBusy}
-            title="Clearance tier for this memory"
-            data-testid="remember-clearance-select"
+          <button
+            type="button"
+            class="omni-ico"
+            class:on={rememberOptsOpen || rememberModality !== 'fact' || rememberLevel !== 0}
+            onclick={() => (rememberOptsOpen = !rememberOptsOpen)}
+            title="Capture options (type, clearance, SLA)"
+            aria-label="Capture options"
+            aria-expanded={rememberOptsOpen}
+            data-testid="remember-options-toggle"
           >
-            {#each CLEARANCE_TIERS as tier (tier.id)}
-              <option value={tier.level}>{tier.label}</option>
-            {/each}
-          </select>
+            <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">
+              <path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12M20 17h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <circle cx="16" cy="7" r="2" fill="none" stroke="currentColor" stroke-width="1.6" />
+              <circle cx="10" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="1.6" />
+              <circle cx="18" cy="17" r="2" fill="none" stroke="currentColor" stroke-width="1.6" />
+            </svg>
+          </button>
           <button
             type="button"
             class="omni-ico"
@@ -1137,6 +1168,74 @@
             <button type="submit" class="omni-go" disabled={rememberBusy}>{rememberBusy ? '…' : 'Save'}</button>
           {/if}
         </form>
+
+        {#if rememberOptsOpen || rememberText.trim().length > 0}
+          <div class="sub-bar cap-opts" data-testid="remember-options-drawer">
+            <label class="cap-lbl xs mut">
+              <span>Type</span>
+              <select
+                id="remember-modality"
+                class="omni-lvl"
+                bind:value={rememberModality}
+                disabled={rememberBusy}
+                data-testid="remember-modality-select"
+              >
+                <option value="fact">Fact</option>
+                <option value="hypothesis">Hypothesis</option>
+                <option value="obligation">Obligation</option>
+              </select>
+            </label>
+            <label class="cap-lbl xs mut">
+              <span>Clearance</span>
+              <select
+                id="remember-clearance"
+                class="omni-lvl"
+                bind:value={rememberLevel}
+                disabled={rememberBusy}
+                data-testid="remember-clearance-select"
+              >
+                {#each CLEARANCE_TIERS as tier (tier.id)}
+                  <option value={tier.level}>{tier.label}</option>
+                {/each}
+              </select>
+            </label>
+            {#if rememberModality === 'obligation'}
+              <input
+                id="remember-sla"
+                type="text"
+                class="sub-in mono"
+                bind:value={rememberSla}
+                placeholder="SLA deadline (e.g. Respond within 15m)…"
+                aria-label="SLA deadline"
+                disabled={rememberBusy}
+              />
+            {/if}
+          </div>
+        {/if}
+
+        {#if !preCommitCheck.consistent && preCommitCheck.reason}
+          <div class="precommit-warn" role="alert" data-testid="precommit-conflict-warn">
+            <strong class="amber xs">Ontology consistency check</strong>
+            <div class="pc-row xs">
+              <span class="ink2">{preCommitCheck.reason}</span>
+              {#if preCommitCheck.conflictingShard && preCommitCheck.conflictingSeq}
+                <button
+                  type="button"
+                  class="pc-link mono"
+                  onclick={() =>
+                    selectNode({
+                      kind: 'fact',
+                      shard: preCommitCheck.conflictingShard!,
+                      seq: preCommitCheck.conflictingSeq!
+                    })
+                  }
+                >
+                  Inspect {preCommitCheck.conflictingShard}#{preCommitCheck.conflictingSeq} →
+                </button>
+              {/if}
+            </div>
+          </div>
+        {/if}
 
         <!-- Compact Seal Heartbeat & Cadence Control (Auto 20s vs Manual + Seal Now) -->
         <div class="seal-bar" role="region" aria-label="Anchor schedule">
@@ -1314,29 +1413,72 @@
             Bought <span class="mono num">{originCounts.bought}</span>
           </button>
 
-          <label class="sr-only" for="clearance-filter">Filter by clearance</label>
-          <select
-            id="clearance-filter"
-            class="ob-sel"
-            bind:value={clearanceFilter}
-            data-testid="clearance-filter-select"
+          <button
+            type="button"
+            class="ob-btn filters-btn"
+            class:on={memFiltersOpen || clearanceFilter !== 'all' || asOfBlock !== null}
+            aria-expanded={memFiltersOpen}
+            data-testid="memories-filters-toggle"
+            onclick={() => (memFiltersOpen = !memFiltersOpen)}
           >
-            <option value="all">All clearances</option>
-            {#each CLEARANCE_TIERS as tier (tier.id)}
-              <option value={tier.id}>{tier.label}</option>
-            {/each}
-          </select>
+            Filters{#if clearanceFilter !== 'all' || asOfBlock !== null} · active{/if} {memFiltersOpen ? '▴' : '▾'}
+          </button>
         </div>
+
+        {#if memFiltersOpen}
+          <div class="sub-bar filters-drawer" data-testid="memories-filters-drawer">
+            <label class="cap-lbl xs mut">
+              <span>Clearance</span>
+              <select
+                id="clearance-filter"
+                class="ob-sel"
+                bind:value={clearanceFilter}
+                data-testid="clearance-filter-select"
+              >
+                <option value="all">All</option>
+                {#each CLEARANCE_TIERS as tier (tier.id)}
+                  <option value={tier.id}>{tier.label}</option>
+                {/each}
+              </select>
+            </label>
+
+            {#if historicalBlocks.length > 0}
+              <label class="cap-lbl xs mut">
+                <span>Time travel</span>
+                <select
+                  id="time-travel-select"
+                  class="ob-sel mono"
+                  value={asOfBlock === null ? 'latest' : String(asOfBlock)}
+                  onchange={(e) => {
+                    const v = e.currentTarget.value
+                    asOfBlock = v === 'latest' ? null : Number(v)
+                  }}
+                  data-testid="time-travel-select"
+                  title="Time-travel memory view to a historical consensus block"
+                >
+                  <option value="latest">Latest</option>
+                  {#each historicalBlocks as bh (bh)}
+                    <option value={String(bh)}>Block #{bh.toLocaleString()}</option>
+                  {/each}
+                </select>
+              </label>
+            {/if}
+          </div>
+        {/if}
+
+        {#if asOfBlock !== null}
+          <div class="tt-banner" role="status" data-testid="time-travel-banner">
+            <span class="amber xs mono">Historical snapshot · Block #{asOfBlock.toLocaleString()}</span>
+            <button type="button" class="pc-link xs" onclick={() => (asOfBlock = null)}>Return to Latest →</button>
+          </div>
+        {/if}
 
         <!-- Clean, Unboxed Memory Rows -->
         <div class="rows" role="listbox" aria-label="Saved memories">
           {#each visibleFacts as grp (`${grp.fact.shard}#${grp.fact.seq}`)}
             {@const f = grp.fact}
             {@const info = describeFact(f)}
-            {@const revCount = f.revisions?.length ?? 1}
             {@const listed = listedByShard.get(f.shard)}
-            {@const tier = clearanceTierForLevel(f.level)}
-            {@const claimCount = f.claims?.length ?? 0}
             {@const active = isSelected({ kind: 'fact', shard: f.shard, seq: f.seq })}
             <button
               type="button"
@@ -1350,21 +1492,16 @@
               <div class="mr-main">
                 <span class="mr-txt" class:dim={info.locked}>{info.title}</span>
                 <span class="mr-sub">
-                  {#if f.origin === 'bought'}
-                    <span class="bought-tag">Bought</span>
-                    {#if f.purchase?.sellerHandle}<span class="ok">· {f.purchase.sellerHandle}</span>{/if}
-                    {#if f.purchase?.priceSats}<span class="mono num">· {fmtSats(f.purchase.priceSats)}s</span>{/if}
-                    <span>· {prettyMemoryName(f.shard)}</span>
-                  {:else}
-                    <span>{prettyMemoryName(f.shard)}</span>
-                    <span class={f.level >= 50 ? 'amber' : ''}>· {tier.label}</span>
-                    {#if f.aorgKind === 'derived'}<span class="ok">· Derived</span>{/if}
-                    {#if claimCount > 1}<span class="num">· {claimCount} claims</span>{/if}
-                    {#if revCount > 1}<span class="mono">· v{revCount}</span>{/if}
-                    {#if f.activeBranch && f.activeBranch !== 'main'}<span class="amber mono">· {f.activeBranch}</span>{/if}
-                    {#if listed?.active}<span class="ok">· On Market</span>{/if}
+                  <span>{prettyMemoryName(f.shard)}</span>
+                  {#if f.retracted}
+                    <span class="bad">· Retracted</span>
+                  {:else if !info.sealed}
+                    <span class="amber">· Local draft</span>
+                  {:else if f.origin === 'bought'}
+                    <span class="ok">· Bought</span>
+                  {:else if listed?.active}
+                    <span class="ok">· On Market</span>
                   {/if}
-                  {#if !info.sealed}<span class="amber">· Local only</span>{/if}
                   {#if f.createdAt}<span>· {agoUnix(f.createdAt)}</span>{/if}
                 </span>
               </div>
@@ -1453,6 +1590,46 @@
   .ob-sel option {
     background: var(--surf);
     color: var(--ink);
+  }
+  .precommit-warn {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    padding: 0.5rem 0.7rem;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    border-radius: 8px;
+  }
+  .pc-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .pc-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--amber);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .pc-link:hover {
+    text-decoration: underline;
+  }
+  .tt-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.42rem 0.65rem;
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    border-radius: 7px;
+  }
+  .bad {
+    color: var(--bad);
   }
   .hidden {
     display: none;
@@ -1822,10 +1999,6 @@
     font-size: 11.5px;
     opacity: 0.78;
   }
-  .bought-tag {
-    color: var(--ok);
-    font-weight: 600;
-  }
 
   /* Clean Unboxed List Rows (Zero left accent bars, zero tag soup) */
   .rows {
@@ -1903,6 +2076,22 @@
     padding: 2.2rem 0.5rem;
     color: var(--mut);
     font-size: var(--text-sm);
+  }
+
+  .cap-opts,
+  .filters-drawer {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.65rem 1rem;
+  }
+  .cap-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+  .filters-btn {
+    margin-left: auto;
   }
 
   .sm {

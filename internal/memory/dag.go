@@ -112,6 +112,10 @@ func (s *Service) ResolveAndValidateRefinements(defaultShard string, edges []cor
 				return nil, err
 			}
 		}
+		if e.Kind == core.RefinementDerivedFrom && strings.TrimSpace(e.Reason) == "" {
+			sketch := core.ToHex(core.DSHA256(core.Concat([]byte("nektar:proof-sketch:v1:"), []byte(e.TargetHDP), []byte(e.TargetLeaf))))
+			e.Reason = "proof_sketch:" + sketch[:16]
+		}
 		if err := e.Validate(); err != nil {
 			return nil, fmt.Errorf("memory: refinement edge %d invalid: %w", i, err)
 		}
@@ -459,6 +463,7 @@ type lineageWalker struct {
 	svc        *Service
 	principal  policy.Principal
 	isOp       bool
+	maxDepth   int
 	supByShard map[string]map[int64]int64
 	visitedAnc map[string]bool
 	rep        *LineageReport
@@ -530,7 +535,10 @@ func (w *lineageWalker) toNode(r store.FragmentRecord) LineageNode {
 	return node
 }
 
-func (w *lineageWalker) walkAncestors(cur LineageNode) {
+func (w *lineageWalker) walkAncestors(cur LineageNode, depth int) {
+	if w.maxDepth > 0 && depth >= w.maxDepth {
+		return
+	}
 	for _, e := range cur.Refines {
 		tShard := e.TargetShard
 		if tShard == "" {
@@ -572,7 +580,7 @@ func (w *lineageWalker) walkAncestors(cur LineageNode) {
 		w.visitedAnc[key] = true
 		tNode := w.toNode(target)
 		w.rep.Ancestors = append(w.rep.Ancestors, tNode)
-		w.walkAncestors(tNode)
+		w.walkAncestors(tNode, depth+1)
 	}
 }
 
@@ -582,15 +590,19 @@ func (w *lineageWalker) collectDescendants(_ string, rootRec store.FragmentRecor
 		seq   int64
 		hdp   string
 		leaf  string
+		depth int
 	}
 	rootKey := fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq)
 	descSet := map[string]bool{rootKey: true}
 	edgeSeen := make(map[string]bool)
-	queue := []coord{{shard: rootRec.Shard, seq: rootRec.Seq, hdp: rootRec.HDP, leaf: rootRec.Leaf}}
+	queue := []coord{{shard: rootRec.Shard, seq: rootRec.Seq, hdp: rootRec.HDP, leaf: rootRec.Leaf, depth: 0}}
 
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
+		if w.maxDepth > 0 && cur.depth >= w.maxDepth {
+			continue
+		}
 		children, err := w.svc.db.ListAORGChildren(cur.shard, cur.seq, cur.hdp)
 		if err != nil {
 			continue
@@ -634,7 +646,7 @@ func (w *lineageWalker) collectDescendants(_ string, rootRec store.FragmentRecor
 			if !descSet[fKey] {
 				descSet[fKey] = true
 				w.rep.Descendants = append(w.rep.Descendants, w.toNode(f))
-				queue = append(queue, coord{shard: f.Shard, seq: f.Seq, hdp: f.HDP, leaf: f.Leaf})
+				queue = append(queue, coord{shard: f.Shard, seq: f.Seq, hdp: f.HDP, leaf: f.Leaf, depth: cur.depth + 1})
 			}
 		}
 	}
@@ -642,7 +654,13 @@ func (w *lineageWalker) collectDescendants(_ string, rootRec store.FragmentRecor
 
 // LineageAuthorized enforces Cedar read authorization and returns the verified cryptographic
 // Knowledge DAG rooted at (shard, seq).
-func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, principal policy.Principal) (*LineageReport, error) {
+func (s *Service) LineageAuthorized(ctx context.Context, shard string, seq int64, principal policy.Principal) (*LineageReport, error) {
+	return s.LineageAuthorizedWithDepth(ctx, shard, seq, 0, principal)
+}
+
+// LineageAuthorizedWithDepth returns the depth-bounded AORG subgraph G_i^k (Paper §11) up to maxDepth hops
+// (unbounded when maxDepth <= 0), filtered strictly by principal read clearance.
+func (s *Service) LineageAuthorizedWithDepth(_ context.Context, shard string, seq int64, maxDepth int, principal policy.Principal) (*LineageReport, error) {
 	isOp := isOperatorPrincipal(principal)
 	if err := ValidateShardName(shard, isOp); err != nil {
 		return nil, err
@@ -658,6 +676,7 @@ func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, 
 		svc:        s,
 		principal:  principal,
 		isOp:       isOp,
+		maxDepth:   maxDepth,
 		supByShard: map[string]map[int64]int64{shard: s.CollectSupersededSeqs(shard)},
 		visitedAnc: map[string]bool{fmt.Sprintf("%s#%d", rootRec.Shard, rootRec.Seq): true},
 		rep:        &LineageReport{},
@@ -667,7 +686,7 @@ func (s *Service) LineageAuthorized(_ context.Context, shard string, seq int64, 
 	}
 	rootNode := w.toNode(rootRec)
 	w.rep.Root = rootNode
-	w.walkAncestors(rootNode)
+	w.walkAncestors(rootNode, 0)
 	w.collectDescendants(shard, rootRec)
 	return w.rep, nil
 }

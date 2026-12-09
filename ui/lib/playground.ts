@@ -6,8 +6,10 @@ import type {
   PlaygroundRecalledFragment,
   PlaygroundToolTrace,
   PlaygroundTurn,
+  ProofMode,
   VerifiedSpan
 } from './types.ts'
+import type { AutomatonStep, DerivationStepView } from './governance.ts'
 import { firstLine, prettyMemoryName } from './format.ts'
 
 function isInternalSkillFragment(f: FeedFragment): boolean {
@@ -49,6 +51,10 @@ export type GroundedStructuredContent = {
   allowUnanchored?: boolean
   hiddenByClearance?: number
   blockedUnanchored?: number
+  proofMode?: ProofMode
+  pinnedSnapshot?: boolean
+  automatonSteps?: AutomatonStep[]
+  derivationSteps?: DerivationStepView[]
 }
 
 export type Sep1865GuestMessage =

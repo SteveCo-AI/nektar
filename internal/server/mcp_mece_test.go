@@ -458,4 +458,20 @@ func TestPlaygroundAndProxyClaimGranularWiring(t *testing.T) {
 	if ep, _ := kl["activeEpoch"].(float64); ep < 2 {
 		t.Fatalf("expected activeEpoch >= 2 after rotate, got %v", kl)
 	}
+
+	// Governance config (`POST /v1/governance` + `GET /v1/governance`) and string modality on `POST /v1/remember`.
+	govPost := httptest.NewRequest(http.MethodPost, "/v1/governance", strings.NewReader(`{"activeJurisdictions":["eu_gdpr","ch_finma"],"quorumRequired":2,"quorumTotal":3}`))
+	govPost.Header.Set("Content-Type", "application/json")
+	govPostRec := httptest.NewRecorder()
+	h.ServeHTTP(govPostRec, govPost)
+	if govPostRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/governance status=%d body=%s", govPostRec.Code, govPostRec.Body.String())
+	}
+	hypReq := httptest.NewRequest(http.MethodPost, "/v1/remember", strings.NewReader(`{"memory":"sla","text":"Read replica failover may complete in 8 seconds.","modality":"hypothesis","level":25}`))
+	hypReq.Header.Set("Content-Type", "application/json")
+	hypRec := httptest.NewRecorder()
+	h.ServeHTTP(hypRec, hypReq)
+	if hypRec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/remember with string modality status=%d body=%s", hypRec.Code, hypRec.Body.String())
+	}
 }

@@ -27,6 +27,7 @@
   import { receiptKey, type FactConnections } from '../lib/graph'
   import { buildMemoryHref, parseWikiMemoryLinks, splitHighlightedSegments } from '../lib/router'
   import { clearanceTierForLevel, splitIntoAtomicClaims } from '../lib/trust'
+  import { modalityLabel } from '../lib/governance'
 
   interface Props {
     s: State
@@ -170,8 +171,55 @@
       selectedClaimIdx = null
       claimSupersedeIdx = null
       claimReplacementDraft = ''
+      shredConfirm = false
     }
   })
+
+  let retractBusy = $state(false)
+  let shredConfirm = $state(false)
+
+  async function retractMemory() {
+    if (retractBusy || fact.retracted) return
+    retractBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; retractedAtBlock?: number; error?: string }>('/v1/tools/forget', {
+        shard: fact.shard,
+        seq: fact.seq,
+        gdprShred: false,
+        reason: 'Operator non-destructive retraction'
+      })
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not retract memory', true)
+        return
+      }
+      onToast(`Retracted at Block #${r.data.retractedAtBlock ?? 'latest'} · historical proofs stay verifiable`)
+      await onRefresh()
+    } finally {
+      retractBusy = false
+    }
+  }
+
+  async function shredMemoryGdpr() {
+    if (retractBusy) return
+    retractBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>('/v1/tools/forget', {
+        shard: fact.shard,
+        seq: fact.seq,
+        gdprShred: true,
+        reason: 'GDPR cryptographic key shred'
+      })
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not shred decryption key', true)
+        return
+      }
+      shredConfirm = false
+      onToast('Decryption key shredded (GDPR) · ciphertext unrecoverable')
+      await onRefresh()
+    } finally {
+      retractBusy = false
+    }
+  }
 
   async function supersedeClaim(claim: FragmentClaim, e: Event) {
     e.preventDefault()
@@ -674,16 +722,20 @@
     <div class="tp-title">
       <h2>{prettyMemoryName(fact.shard)}</h2>
       <div class="tp-status">
-        {#if isSealed}
+        {#if fact.retracted}
+          <span class="bad" data-testid="memory-retracted-badge">
+            Retracted{#if fact.retractedAtBlock} · Block #{fact.retractedAtBlock.toLocaleString()}{/if}
+          </span>
+        {:else if isSealed}
           <span class="ok">Sealed</span>
-          {#if fact.blockHeight}<span class="mut mono num">· Block #{fact.blockHeight.toLocaleString()}</span>{/if}
         {:else}
-          <span class="amber">Local only · blocked from AI proxies until sealed</span>
+          <span class="amber">Local draft</span>
         {/if}
         <span class="mut">·</span>
         <span class={fact.level >= 50 ? 'amber' : 'mut'} data-testid="memory-clearance-label">{clearanceTier.label}</span>
-        {#if fact.level >= 50}
-          <span class="mut mono xs">· CLKA v3</span>
+        {#if fact.modality && fact.modality !== 'fact'}
+          <span class="mut">·</span>
+          <span class="amber" data-testid="memory-modality-label">{modalityLabel(fact.modality)}</span>
         {/if}
       </div>
     </div>
@@ -1486,7 +1538,15 @@
           {/if}
           {#if fact.blockHeight}
             <dt>Block</dt>
-            <dd>{fact.blockHeight}</dd>
+            <dd>#{fact.blockHeight.toLocaleString()}</dd>
+          {/if}
+          {#if fact.modality}
+            <dt>Type</dt>
+            <dd>{modalityLabel(fact.modality)}{#if fact.slaDeadline}{' · '}{fact.slaDeadline}{/if}</dd>
+          {/if}
+          {#if fact.quorumRequired}
+            <dt>Quorum</dt>
+            <dd>{fact.quorumRequired}-of-{Math.max(fact.quorumRequired, s.governance?.quorumTotal ?? 3)}</dd>
           {/if}
           <dt>Clearance</dt>
           <dd>{clearanceTier.label} (L{fact.level}) · {fact.envelopeScheme || 'plaintext-spv'}</dd>
@@ -1501,9 +1561,46 @@
             </dd>
           {/if}
         </dl>
-        <button type="button" class="danger-link" onclick={() => onForgetFact(fact.shard, fact.seq)}>
-          Forget local copy
-        </button>
+        <div class="lifecycle-row" data-testid="memory-lifecycle-actions">
+          {#if !fact.retracted}
+            <button
+              type="button"
+              class="text-act accent"
+              data-testid="retract-memory-btn"
+              disabled={retractBusy}
+              onclick={() => void retractMemory()}
+            >
+              {retractBusy ? 'Retracting…' : 'Retract (preserve historical proofs)'}
+            </button>
+            <span class="mut2 xs" aria-hidden="true">·</span>
+          {:else}
+            <span class="xs mut mono">Tombstoned at Block #{fact.retractedAtBlock ?? '—'} · prior proofs intact</span>
+            <span class="mut2 xs" aria-hidden="true">·</span>
+          {/if}
+          {#if !shredConfirm}
+            <button
+              type="button"
+              class="danger-link"
+              data-testid="gdpr-shred-btn"
+              disabled={retractBusy}
+              onclick={() => (shredConfirm = true)}
+            >
+              Shred key (GDPR)
+            </button>
+          {:else}
+            <span class="xs bad">Permanently destroy local key?</span>
+            <button
+              type="button"
+              class="danger-link"
+              data-testid="gdpr-shred-confirm"
+              disabled={retractBusy}
+              onclick={() => void shredMemoryGdpr()}
+            >
+              Confirm shred
+            </button>
+            <button type="button" class="text-act" onclick={() => (shredConfirm = false)}>Cancel</button>
+          {/if}
+        </div>
       </div>
     {/if}
   </footer>
@@ -1523,6 +1620,14 @@
     display: flex;
     flex-direction: column;
     gap: 1rem;
+  }
+  .lifecycle-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    padding-top: 0.5rem;
+    border-top: 1px solid var(--line);
   }
 
   .tp-head {

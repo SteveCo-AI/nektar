@@ -3,6 +3,7 @@
   import type {
     PlaygroundToolTrace,
     PlaygroundTurn,
+    ProofMode,
     State
   } from '../../lib/types'
   import { downloadReceiptBundle, mcpJsonRpc, postJSON, proveReceiptBundle } from '../../lib/api'
@@ -61,6 +62,12 @@
   let scope = $state<'all' | 'mine' | 'bought'>('all')
   let callerClearance = $state<number>(25)
   let allowUnanchored = $state<boolean>(false)
+  let proofMode = $state<ProofMode>('exact')
+  let pinnedSnapshot = $state<boolean>(true)
+  let optionsOpen = $state<boolean>(false)
+  let traceOpen = $state<boolean>(false)
+  let showDerivationTree = $state<boolean>(false)
+  let showProtocolLog = $state<boolean>(false)
   let questionInput = $state('')
   let asking = $state(false)
   let pendingQuestion = $state('')
@@ -142,6 +149,8 @@
     const clientProtocol = `MCP · ${mcpToolCount} tools`
     const runClearance = callerClearance
     const runAllowUnanchored = allowUnanchored
+    const runProofMode = proofMode
+    const runPinnedSnapshot = pinnedSnapshot
 
     try {
       if (mode === 'local') {
@@ -150,7 +159,9 @@
           question: q,
           scope,
           callerClearance: runClearance,
-          allowUnanchored: runAllowUnanchored
+          allowUnanchored: runAllowUnanchored,
+          proofMode: runProofMode,
+          pinnedSnapshot: runPinnedSnapshot
         }
         if (scopedMemory) rpcArgs.memory = scopedMemory
         const rpc = await mcpJsonRpc<{
@@ -210,6 +221,10 @@
           allowUnanchored: sc.allowUnanchored ?? runAllowUnanchored,
           hiddenByClearance: sc.hiddenByClearance ?? 0,
           blockedUnanchored: sc.blockedUnanchored ?? 0,
+          proofMode: sc.proofMode ?? runProofMode,
+          pinnedSnapshot: sc.pinnedSnapshot ?? runPinnedSnapshot,
+          automatonSteps: sc.automatonSteps ?? [],
+          derivationSteps: sc.derivationSteps ?? [],
           mcpApp: { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
           grounded: Boolean(sc.grounded),
           verdict: sc.verdict ?? (sc.grounded ? 'green' : 'ungrounded'),
@@ -229,7 +244,7 @@
             {
               tool: 'POST /mcp',
               ms: rpcMs,
-              detail: `groundedAnswer (${clearanceTierForLevel(runClearance).label} · ${runAllowUnanchored ? '+ Drafts' : 'Sealed only'})`
+              detail: `groundedAnswer (${runProofMode === 'zk_private' ? 'Private ZK' : clearanceTierForLevel(runClearance).label} · ${runAllowUnanchored ? '+ Drafts' : 'Sealed only'}${runPinnedSnapshot ? ' · Pinned' : ''})`
             },
             ...(sc.toolTrace ?? [])
           ]
@@ -264,6 +279,10 @@
         allowUnanchored?: boolean
         hiddenByClearance?: number
         blockedUnanchored?: number
+        proofMode?: ProofMode
+        pinnedSnapshot?: boolean
+        automatonSteps?: PlaygroundTurn['automatonSteps']
+        derivationSteps?: PlaygroundTurn['derivationSteps']
         error?: string
       }>('/v1/playground/ask', {
         question: q,
@@ -272,7 +291,9 @@
         notebook: scopedMemory || undefined,
         clientLabel,
         callerClearance: runClearance,
-        allowUnanchored: runAllowUnanchored
+        allowUnanchored: runAllowUnanchored,
+        proofMode: runProofMode,
+        pinnedSnapshot: runPinnedSnapshot
       })
 
       if (!r.ok || r.data.error) {
@@ -318,6 +339,10 @@
         allowUnanchored: r.data.allowUnanchored ?? runAllowUnanchored,
         hiddenByClearance: r.data.hiddenByClearance ?? 0,
         blockedUnanchored: r.data.blockedUnanchored ?? 0,
+        proofMode: r.data.proofMode ?? runProofMode,
+        pinnedSnapshot: r.data.pinnedSnapshot ?? runPinnedSnapshot,
+        automatonSteps: r.data.automatonSteps ?? [],
+        derivationSteps: r.data.derivationSteps ?? [],
         mcpApp: r.data.mcpApp ?? { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
         grounded: Boolean(r.data.grounded),
         verdict: r.data.verdict ?? (r.data.grounded ? 'green' : 'ungrounded'),
@@ -428,84 +453,36 @@
   }
 </script>
 
-<div class="chat-layout">
+<div class="chat-layout" class:trace-open={traceOpen}>
   <!-- Main Grounded Chat Column -->
   <section class="chat-main" aria-label="Local MCP Grounding Simulator">
-    <!-- Compact Soft Pre-Flight Strip -->
-    <div class="preflight-strip" data-testid="playground-preflight">
-      <div class="pf-items">
-        <span class="pf-item">
-          <span class="dot" class:ok={cleanFeed.length > 0} class:warn={cleanFeed.length === 0}></span>
-          <span class="mono xs">Memories: <strong>{cleanFeed.length}</strong></span>
+    <!-- Single Calm Top Bar -->
+    <header class="chat-bar" data-testid="playground-preflight">
+      <div class="cb-row">
+        <div class="cb-left">
+          <strong class="cb-title">Memory chat</strong>
+          <span class="mut xs">
+            {proofMode === 'zk_private' ? 'Private ZK' : activeClearanceTier.label}
+            · {allowUnanchored ? 'Sealed + drafts' : 'Sealed only'}
+            {#if mode === 'live-llm'}· Live LLM{/if}
+            {#if scope !== 'all'}· {scope === 'mine' ? 'Mine' : 'Bought'}{/if}
+          </span>
+          {#if scopedMemory}
+            <span class="mut xs" data-testid="playground-scoped-memory">
+              · <strong class="amber">{prettyMemoryName(scopedMemory)}</strong>
+              {#if onClearScopedMemory}
+                <button type="button" class="mini-act" onclick={onClearScopedMemory} aria-label="Clear memory scope">×</button>
+              {/if}
+            </span>
+          {/if}
+        </div>
+
+        <div class="cb-controls">
           {#if cleanFeed.length === 0}
             <button type="button" class="mini-act" disabled={seeding} onclick={() => void seedSampleFact()}>
               {seeding ? 'Seeding…' : 'Seed sample fact'}
             </button>
           {/if}
-        </span>
-        <span class="sep" aria-hidden="true">·</span>
-        <span class="pf-item">
-          <span class="dot" class:ok={mcpReady}></span>
-          <span class="mono xs">/mcp: <strong>{mcpReady ? `${mcpToolCount} tools` : 'connecting'}</strong></span>
-        </span>
-        <span class="sep" aria-hidden="true">·</span>
-        <button type="button" class="pf-link xs mono" onclick={onOpenDocksTab}>
-          <span
-            class="dot"
-            class:ok={dockSummary.live > 0 && dockSummary.needsAttention === 0}
-            class:warn={dockSummary.needsAttention > 0}
-          ></span>
-          AI Docks:
-          {#if dockSummary.needsAttention > 0}
-            <strong class="amber">{dockSummary.needsAttention} need repair</strong>
-          {:else}
-            <strong>{dockSummary.live} live · {dockSummary.configured} configured</strong>
-          {/if}
-          →
-        </button>
-        {#if scopedMemory}
-          <span class="sep" aria-hidden="true">·</span>
-          <span class="pf-item mono xs" data-testid="playground-scoped-memory">
-            <span class="dot ok"></span>
-            Memory: <strong class="amber">{prettyMemoryName(scopedMemory)}</strong>
-            {#if onClearScopedMemory}
-              <button type="button" class="mini-act" onclick={onClearScopedMemory} aria-label="Clear memory scope">×</button>
-            {/if}
-          </span>
-        {/if}
-      </div>
-    </div>
-
-    <!-- Honest Control Bar -->
-    <header class="chat-bar">
-      <div class="cb-row">
-        <div class="cb-left">
-          <strong class="cb-title">Local <code>/mcp</code> Grounding Simulator</strong>
-          <span class="mut xs">Simulate caller clearance &amp; SPV-before-decrypt gates</span>
-        </div>
-
-        <div class="cb-controls">
-          <div class="seg" role="group" aria-label="Answer generation mode">
-            <button type="button" class:on={mode === 'local'} aria-pressed={mode === 'local'} onclick={() => (mode = 'local')}>
-              Local Recall
-            </button>
-            <button type="button" class:on={mode === 'live-llm'} aria-pressed={mode === 'live-llm'} onclick={() => (mode = 'live-llm')}>
-              Live LLM
-            </button>
-          </div>
-
-          <div class="seg" role="group" aria-label="Memory scope">
-            <button type="button" class:on={scope === 'all'} aria-pressed={scope === 'all'} onclick={() => (scope = 'all')}>
-              All
-            </button>
-            <button type="button" class:on={scope === 'mine'} aria-pressed={scope === 'mine'} onclick={() => (scope = 'mine')}>
-              Mine ({mineFacts.length})
-            </button>
-            <button type="button" class:on={scope === 'bought'} aria-pressed={scope === 'bought'} onclick={() => (scope = 'bought')}>
-              Bought ({boughtFacts.length})
-            </button>
-          </div>
-
           {#if turns.length > 0}
             <button
               type="button"
@@ -518,51 +495,142 @@
               Clear
             </button>
           {/if}
+          <button
+            type="button"
+            class="bar-toggle"
+            class:on={optionsOpen}
+            aria-expanded={optionsOpen}
+            data-testid="playground-options-toggle"
+            onclick={() => (optionsOpen = !optionsOpen)}
+          >
+            Options {optionsOpen ? '▴' : '▾'}
+          </button>
+          <button
+            type="button"
+            class="bar-toggle"
+            class:on={traceOpen}
+            aria-expanded={traceOpen}
+            data-testid="playground-trace-toggle"
+            onclick={() => (traceOpen = !traceOpen)}
+          >
+            Trace{#if inspectedTurn} · {inspectedTurn.grounded ? `${inspectedTurn.recalledFragments?.length ?? 0} cited` : '0'}{/if} {traceOpen ? '◂' : '▸'}
+          </button>
         </div>
       </div>
 
-      <div class="cb-gates">
-        <div class="gate-ctrl">
-          <span class="gate-lbl xs mut">Caller clearance</span>
-          <div class="seg seg-sm" role="group" aria-label="Caller clearance tier" data-testid="playground-clearance-seg">
-            {#each CLEARANCE_TIERS as tier (tier.id)}
-              <button
-                type="button"
-                class:on={activeClearanceTier.id === tier.id}
-                aria-pressed={activeClearanceTier.id === tier.id}
-                title={tier.description}
-                onclick={() => (callerClearance = tier.level)}
-              >
-                {tier.label}
-              </button>
-            {/each}
-          </div>
-        </div>
+      {#if optionsOpen}
+        <div class="cb-drawer" data-testid="playground-options-drawer">
+          <div class="cb-drawer-row">
+            <div class="gate-ctrl">
+              <span class="gate-lbl xs mut">Mode</span>
+              <div class="seg seg-sm" role="group" aria-label="Answer generation mode">
+                <button type="button" class:on={mode === 'local'} aria-pressed={mode === 'local'} onclick={() => (mode = 'local')}>
+                  Local Recall
+                </button>
+                <button type="button" class:on={mode === 'live-llm'} aria-pressed={mode === 'live-llm'} onclick={() => (mode = 'live-llm')}>
+                  Live LLM
+                </button>
+              </div>
+            </div>
 
-        <div class="gate-ctrl">
-          <span class="gate-lbl xs mut">SPV gate</span>
-          <div class="seg seg-sm" role="group" aria-label="SPV unanchored gate" data-testid="playground-spv-seg">
-            <button
-              type="button"
-              class:on={!allowUnanchored}
-              aria-pressed={!allowUnanchored}
-              title="Only on-chain sealed memories pass SPV-before-decrypt"
-              onclick={() => (allowUnanchored = false)}
-            >
-              Sealed only
-            </button>
-            <button
-              type="button"
-              class:on={allowUnanchored}
-              aria-pressed={allowUnanchored}
-              title="Include unsealed local drafts in recall"
-              onclick={() => (allowUnanchored = true)}
-            >
-              + Drafts
+            <div class="gate-ctrl">
+              <span class="gate-lbl xs mut">Scope</span>
+              <div class="seg seg-sm" role="group" aria-label="Memory scope">
+                <button type="button" class:on={scope === 'all'} aria-pressed={scope === 'all'} onclick={() => (scope = 'all')}>
+                  All ({cleanFeed.length})
+                </button>
+                <button type="button" class:on={scope === 'mine'} aria-pressed={scope === 'mine'} onclick={() => (scope = 'mine')}>
+                  Mine ({mineFacts.length})
+                </button>
+                <button type="button" class:on={scope === 'bought'} aria-pressed={scope === 'bought'} onclick={() => (scope = 'bought')}>
+                  Bought ({boughtFacts.length})
+                </button>
+              </div>
+            </div>
+
+            <button type="button" class="pf-link xs" onclick={onOpenDocksTab}>
+              <span
+                class="dot"
+                class:ok={dockSummary.live > 0 && dockSummary.needsAttention === 0}
+                class:warn={dockSummary.needsAttention > 0}
+              ></span>
+              AI Docks ({dockSummary.live} live) →
             </button>
           </div>
+
+          <div class="cb-drawer-row">
+            <div class="gate-ctrl">
+              <span class="gate-lbl xs mut">Clearance</span>
+              <div class="seg seg-sm" role="group" aria-label="Caller clearance tier" data-testid="playground-clearance-seg">
+                {#each CLEARANCE_TIERS as tier (tier.id)}
+                  <button
+                    type="button"
+                    class:on={activeClearanceTier.id === tier.id}
+                    aria-pressed={activeClearanceTier.id === tier.id}
+                    title={tier.description}
+                    onclick={() => (callerClearance = tier.level)}
+                  >
+                    {tier.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+
+            <div class="gate-ctrl">
+              <span class="gate-lbl xs mut">SPV gate</span>
+              <div class="seg seg-sm" role="group" aria-label="SPV unanchored gate" data-testid="playground-spv-seg">
+                <button
+                  type="button"
+                  class:on={!allowUnanchored}
+                  aria-pressed={!allowUnanchored}
+                  title="Only on-chain sealed memories pass SPV-before-decrypt"
+                  onclick={() => (allowUnanchored = false)}
+                >
+                  Sealed only
+                </button>
+                <button
+                  type="button"
+                  class:on={allowUnanchored}
+                  aria-pressed={allowUnanchored}
+                  title="Include unsealed local drafts in recall"
+                  onclick={() => (allowUnanchored = true)}
+                >
+                  + Drafts
+                </button>
+              </div>
+            </div>
+
+            <div class="gate-ctrl">
+              <span class="gate-lbl xs mut">Proof</span>
+              <div class="seg seg-sm" role="group" aria-label="Proof generation mode" data-testid="playground-proofmode-seg">
+                <button
+                  type="button"
+                  class:on={proofMode === 'exact'}
+                  aria-pressed={proofMode === 'exact'}
+                  title="Standard exact citation or formal derivation receipt"
+                  onclick={() => (proofMode = 'exact')}
+                >
+                  Exact / Formal
+                </button>
+                <button
+                  type="button"
+                  class:on={proofMode === 'zk_private'}
+                  aria-pressed={proofMode === 'zk_private'}
+                  title="Private ZK receipt hiding caller clearance tier"
+                  onclick={() => (proofMode = 'zk_private')}
+                >
+                  Private ZK
+                </button>
+              </div>
+            </div>
+
+            <label class="pin-chk xs" data-testid="playground-pin-toggle" title="Pin snapshot root & embedder for deterministic replay">
+              <input type="checkbox" bind:checked={pinnedSnapshot} />
+              <span class={pinnedSnapshot ? 'ink2' : 'mut'}>Pin snapshot</span>
+            </label>
+          </div>
         </div>
-      </div>
+      {/if}
     </header>
 
     <!-- Conversation Stream -->
@@ -570,10 +638,9 @@
       {#if turns.length === 0 && !pendingQuestion}
         <div class="chat-empty">
           <div class="ce-head">
-            <h2>Verify recall, clearance gates &amp; honest refusals</h2>
+            <h2>Ask your memories</h2>
             <p class="mut">
-              Every prompt calls real <span class="mono">POST /mcp</span> (<span class="mono">SPV check</span> → <span class="mono">clearance gate</span> → <span class="mono">groundedAnswer</span>).
-              Try raising clearance to <strong class="ink">Confidential</strong> or toggling <strong class="ink">+ Drafts</strong> to see enforcement live.
+              Every answer cites sealed memories and mints a verifiable proof. Open <strong class="ink">Options</strong> to test clearance tiers, local drafts, or Private ZK proofs.
             </p>
           </div>
           <div class="starter-grid">
@@ -607,9 +674,6 @@
               <div class="user-msg">
                 <div class="um-bubble">
                   <p>{turn.question}</p>
-                  <span class="um-meta xs mut mono">
-                    {turn.mode === 'local' ? 'POST /mcp' : 'Live LLM'} · {clearanceTierForLevel(turn.callerClearance ?? 25).label} · {turn.allowUnanchored ? '+ Drafts' : 'Sealed only'}
-                  </span>
                 </div>
               </div>
 
@@ -738,9 +802,6 @@
               <div class="user-msg">
                 <div class="um-bubble">
                   <p>{pendingQuestion}</p>
-                  <span class="um-meta xs mut mono">
-                    {mode === 'local' ? 'POST /mcp' : 'Live LLM'} · {activeClearanceTier.label} · {allowUnanchored ? '+ Drafts' : 'Sealed only'}
-                  </span>
                 </div>
               </div>
               <div class="thinking-card">
@@ -774,160 +835,217 @@
     </form>
   </section>
 
-  <!-- Right-Side Recall & Receipt Trace Inspector -->
-  <aside class="trace-rail" aria-label="MCP and recall trace inspector">
-    <div class="tr-head">
-      <div class="tr-title">
-        <span class="kicker">MCP &amp; RECALL TRACE</span>
-        {#if inspectedTurn}
-          <span class="mut xs mono">
-            {inspectedTurn.grounded ? `${inspectedTurn.recalledFragments?.length ?? 0} cited` : '0 matched'}
-          </span>
+  <!-- Collapsible Right-Side Trace Drawer (Hidden by default for calm reading) -->
+  {#if traceOpen}
+    <aside class="trace-rail" aria-label="MCP and recall trace inspector" data-testid="playground-trace-rail">
+      <div class="tr-head">
+        <div class="tr-title">
+          <span class="kicker">Recall trace</span>
+          {#if inspectedTurn}
+            <span class="mut xs mono">
+              {inspectedTurn.grounded ? `${inspectedTurn.recalledFragments?.length ?? 0} cited` : '0 matched'}
+            </span>
+          {/if}
+        </div>
+        {#if inspectedTurn?.receiptToken}
+          <div class="tr-acts">
+            <button
+              type="button"
+              class="link-act"
+              disabled={proving}
+              onclick={() => void exportTurnReceipt(inspectedTurn)}
+            >
+              {proving ? '…' : '.receipt.json'}
+            </button>
+            <button type="button" class="link-act amber" onclick={() => onInspectReceipt(inspectedTurn.receiptToken!)}>
+              Verify →
+            </button>
+          </div>
         {/if}
       </div>
-      {#if inspectedTurn?.receiptToken}
-        <div class="tr-acts">
-          <button
-            type="button"
-            class="link-act"
-            disabled={proving}
-            onclick={() => void exportTurnReceipt(inspectedTurn)}
-          >
-            {proving ? '…' : '.receipt.json'}
-          </button>
-          <button type="button" class="link-act amber" onclick={() => onInspectReceipt(inspectedTurn.receiptToken!)}>
-            Verify →
-          </button>
-        </div>
-      {/if}
-    </div>
 
-    {#if !inspectedTurn}
-      <div class="empty-trace xs mut">
-        Run any test prompt on the left to inspect <span class="mono">SPV-before-decrypt</span> checks, clearance isolation, recalled fragments, and derived knowledge lineage.
-      </div>
-    {:else}
-      {#if inspectedTurn.grounded && inspectedTurn.receiptToken}
-        <div class="tr-save-bar">
-          {#if inspectedTurn.derivedVertex}
+      {#if !inspectedTurn}
+        <div class="empty-trace xs mut">
+          Ask a question on the left to inspect cited memories, derivation steps, and protocol logs.
+        </div>
+      {:else}
+        {#if inspectedTurn.grounded && inspectedTurn.receiptToken}
+          <div class="tr-save-bar">
+            {#if inspectedTurn.derivedVertex}
+              <button
+                type="button"
+                class="save-done-btn xs"
+                data-testid="derived-saved-link"
+                onclick={() => onOpenMemory(inspectedTurn.derivedVertex!.shard, inspectedTurn.derivedVertex!.seq)}
+              >
+                <span class="ok">Saved as knowledge</span>
+                <span class="mono mut">→ {prettyMemoryName(inspectedTurn.derivedVertex.shard)} #{inspectedTurn.derivedVertex.seq}</span>
+              </button>
+            {:else}
+              <span class="xs mut">Keep this answer as memory</span>
+              <button
+                type="button"
+                class="save-kn-btn"
+                data-testid="save-derived-btn"
+                disabled={savingDerivedTurnId === inspectedTurn.id}
+                onclick={() => void saveTurnAsDerivedKnowledge(inspectedTurn)}
+              >
+                {savingDerivedTurnId === inspectedTurn.id ? 'Saving…' : 'Save as knowledge'}
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        {#if (inspectedTurn.hiddenByClearance ?? 0) > 0 || (inspectedTurn.blockedUnanchored ?? 0) > 0}
+          <div class="gate-notice" data-testid="trace-gate-notice">
+            {#if (inspectedTurn.hiddenByClearance ?? 0) > 0}
+              <div class="gn-row">
+                <span class="xs amber">
+                  <strong>{inspectedTurn.hiddenByClearance}</strong> {inspectedTurn.hiddenByClearance === 1 ? 'memory' : 'memories'} hidden above {clearanceTierForLevel(inspectedTurn.callerClearance ?? 25).label}
+                </span>
+                {#if (inspectedTurn.callerClearance ?? 25) < 50}
+                  <button
+                    type="button"
+                    class="link-act amber xs"
+                    disabled={asking}
+                    onclick={() => void retryWithGates(inspectedTurn.question, 50, inspectedTurn.allowUnanchored)}
+                  >
+                    Retry as Confidential →
+                  </button>
+                {/if}
+              </div>
+            {/if}
+            {#if (inspectedTurn.blockedUnanchored ?? 0) > 0}
+              <div class="gn-row">
+                <span class="xs amber">
+                  <strong>{inspectedTurn.blockedUnanchored}</strong> unsealed {inspectedTurn.blockedUnanchored === 1 ? 'draft' : 'drafts'} blocked
+                </span>
+                {#if !inspectedTurn.allowUnanchored}
+                  <button
+                    type="button"
+                    class="link-act amber xs"
+                    disabled={asking}
+                    onclick={() => void retryWithGates(inspectedTurn.question, inspectedTurn.callerClearance, true)}
+                  >
+                    Retry + Drafts →
+                  </button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <!-- 1. Cited Memories (Human-First) -->
+        <div class="recalled-list">
+          {#each inspectedTurn.recalledFragments ?? [] as frag, idx (`${inspectedTurn.id}-${frag.shard}#${frag.seq}`)}
             <button
               type="button"
-              class="save-done-btn xs"
-              data-testid="derived-saved-link"
-              onclick={() => onOpenMemory(inspectedTurn.derivedVertex!.shard, inspectedTurn.derivedVertex!.seq)}
+              class="rec-item"
+              in:fly={panelFly({ y: 6, duration: 180, delay: Math.min(idx * 32, 160) })}
+              onclick={() => onOpenMemory(frag.shard, frag.seq)}
             >
-              <span class="ok">Saved as derived knowledge</span>
-              <span class="mono mut">→ {prettyMemoryName(inspectedTurn.derivedVertex.shard)} #{inspectedTurn.derivedVertex.seq}</span>
+              <div class="ri-top">
+                <strong class="ri-name">{prettyMemoryName(frag.shard)}</strong>
+                <span class="xs" class:ok={frag.settled} class:amber={!frag.settled}>
+                  {frag.settled ? 'Sealed' : 'Draft'}
+                </span>
+              </div>
+              <p class="ri-snip">{firstLine(frag.text, 96)}</p>
             </button>
           {:else}
-            <span class="xs mut">Compound into verifiable knowledge</span>
-            <button
-              type="button"
-              class="save-kn-btn"
-              data-testid="save-derived-btn"
-              disabled={savingDerivedTurnId === inspectedTurn.id}
-              onclick={() => void saveTurnAsDerivedKnowledge(inspectedTurn)}
-            >
-              {savingDerivedTurnId === inspectedTurn.id ? 'Saving…' : 'Save as knowledge'}
-            </button>
-          {/if}
-        </div>
-      {/if}
-
-      {#if (inspectedTurn.hiddenByClearance ?? 0) > 0 || (inspectedTurn.blockedUnanchored ?? 0) > 0}
-        <div class="gate-notice" data-testid="trace-gate-notice">
-          {#if (inspectedTurn.hiddenByClearance ?? 0) > 0}
-            <div class="gn-row">
-              <span class="xs amber">
-                Clearance gate: <strong>{inspectedTurn.hiddenByClearance}</strong> {inspectedTurn.hiddenByClearance === 1 ? 'memory' : 'memories'} hidden above {clearanceTierForLevel(inspectedTurn.callerClearance ?? 25).label}
-              </span>
-              {#if (inspectedTurn.callerClearance ?? 25) < 50}
-                <button
-                  type="button"
-                  class="link-act amber xs"
-                  disabled={asking}
-                  onclick={() => void retryWithGates(inspectedTurn.question, 50, inspectedTurn.allowUnanchored)}
-                >
-                  Retry as Confidential →
-                </button>
-              {/if}
-            </div>
-          {/if}
-          {#if (inspectedTurn.blockedUnanchored ?? 0) > 0}
-            <div class="gn-row">
-              <span class="xs amber">
-                SPV gate: <strong>{inspectedTurn.blockedUnanchored}</strong> unsealed {inspectedTurn.blockedUnanchored === 1 ? 'draft' : 'drafts'} blocked before decrypt
-              </span>
-              {#if !inspectedTurn.allowUnanchored}
-                <button
-                  type="button"
-                  class="link-act amber xs"
-                  disabled={asking}
-                  onclick={() => void retryWithGates(inspectedTurn.question, inspectedTurn.callerClearance, true)}
-                >
-                  Retry + Drafts →
-                </button>
-              {/if}
-            </div>
-          {/if}
-        </div>
-      {/if}
-
-      {#if inspectedTurn.toolTrace && inspectedTurn.toolTrace.length > 0}
-        <div class="trace-steps">
-          {#each inspectedTurn.toolTrace as step, idx (`${inspectedTurn.id}-${idx}-${step.tool}`)}
-            {@const isGateStep = step.tool === 'spv-gate' || step.tool === 'clearance-gate'}
-            <div class="ts-row" class:gate-step={isGateStep} in:fly={panelFly({ y: 5, duration: 170, delay: Math.min(idx * 30, 150) })}>
-              <span class="ts-tool mono" class:amber={isGateStep && /blocked|hidden/i.test(step.detail)}>{step.tool}</span>
-              <span class="ts-ms mono num mut">{step.ms}ms</span>
-              <span class="ts-det xs mut">{step.detail}</span>
+            <div class="empty-trace xs mut">
+              No memory fragments matched ({clearanceTierForLevel(inspectedTurn.callerClearance ?? 25).label} · {inspectedTurn.allowUnanchored ? '+ Drafts' : 'Sealed only'}).
             </div>
           {/each}
         </div>
-      {/if}
 
-      <div class="recalled-list">
-        {#each inspectedTurn.recalledFragments ?? [] as frag, idx (`${inspectedTurn.id}-${frag.shard}#${frag.seq}`)}
-          {@const fragTier = clearanceTierForLevel(frag.level)}
-          <button
-            type="button"
-            class="rec-item"
-            in:fly={panelFly({ y: 6, duration: 180, delay: Math.min(idx * 32, 160) })}
-            onclick={() => onOpenMemory(frag.shard, frag.seq)}
-          >
-            <div class="ri-top">
-              <strong class="ri-name">{prettyMemoryName(frag.shard)}</strong>
-              <span class="mono xs mut">#{frag.seq}{frag.rev ? ` · v${frag.rev}` : ''}</span>
-            </div>
-            <div class="ri-meta xs">
-              {#if frag.origin === 'bought'}
-                <span class="ok">Bought{frag.purchase?.sellerHandle ? ` · ${frag.purchase.sellerHandle}` : ''}</span>
-              {:else}
-                <span class="mut">Mine</span>
-              {/if}
-              <span class="mut">·</span>
-              <span class:ok={frag.settled} class:amber={!frag.settled}>
-                {frag.settled ? 'Sealed' : 'Draft'}
+        <!-- 2. Expandable Proof & Derivation -->
+        {#if inspectedTurn.derivationSteps && inspectedTurn.derivationSteps.length > 0}
+          <div class="deriv-box">
+            <button
+              type="button"
+              class="deriv-toggle"
+              data-testid="trace-derivation-toggle"
+              aria-expanded={showDerivationTree}
+              onclick={() => (showDerivationTree = !showDerivationTree)}
+            >
+              <span class="xs">
+                <strong>Why?</strong> · {inspectedTurn.derivationSteps.length}-step derivation
+                {#if inspectedTurn.proofMode === 'zk_private'}
+                  <span class="ok"> · Private ZK</span>
+                {/if}
               </span>
-              {#if fragTier.level >= 25}
-                <span class="mut">·</span>
-                <span class:amber={fragTier.level >= 50} class:mut={fragTier.level < 50}>{fragTier.label}</span>
-              {/if}
-              {#if frag.aorgKind === 'derived'}
-                <span class="mut">·</span>
-                <span class="mut">Derived</span>
-              {/if}
-            </div>
-            <p class="ri-snip">{firstLine(frag.text, 96)}</p>
-          </button>
-        {:else}
-          <div class="empty-trace xs mut">
-            No memory fragments passed recall gates ({clearanceTierForLevel(inspectedTurn.callerClearance ?? 25).label} · {inspectedTurn.allowUnanchored ? '+ Drafts' : 'Sealed only'}).
+              <span class="mut xs">{showDerivationTree ? '▾' : '▸'}</span>
+            </button>
+            {#if showDerivationTree}
+              <div class="deriv-tree" data-testid="trace-derivation-tree">
+                {#each inspectedTurn.derivationSteps as ds (ds.step)}
+                  <div class="deriv-step">
+                    <div class="ds-top mono xs">
+                      <span class="amber ds-rule">#{ds.step} · {ds.rule}</span>
+                      <span class="ds-meta" class:ok={ds.causalClosed} class:bad={!ds.causalClosed}>
+                        {ds.premiseBlock ? `Block #${ds.premiseBlock.toLocaleString()}` : 'τ'} · {ds.causalClosed ? 'causal ✓' : 'causal ✗'}
+                      </span>
+                    </div>
+                    <div class="xs mut">Premise: <span class="ink2 mono">{ds.premiseRef}</span></div>
+                    <div class="xs ink2">→ {ds.conclusion}</div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </div>
-        {/each}
-      </div>
-    {/if}
-  </aside>
+        {/if}
+
+        <!-- 3. Expandable Protocol & Automaton Log -->
+        {#if (inspectedTurn.automatonSteps && inspectedTurn.automatonSteps.length > 0) || (inspectedTurn.toolTrace && inspectedTurn.toolTrace.length > 0)}
+          <div class="deriv-box">
+            <button
+              type="button"
+              class="deriv-toggle"
+              data-testid="trace-protocol-toggle"
+              aria-expanded={showProtocolLog}
+              onclick={() => (showProtocolLog = !showProtocolLog)}
+            >
+              <span class="xs">Protocol &amp; automaton log ({inspectedTurn.toolTrace?.length ?? 0})</span>
+              <span class="mut xs">{showProtocolLog ? '▾' : '▸'}</span>
+            </button>
+            {#if showProtocolLog}
+              {#if inspectedTurn.automatonSteps && inspectedTurn.automatonSteps.length > 0}
+                <div class="auto-strip" data-testid="trace-automaton-bar">
+                  <div class="auto-nodes mono xs">
+                    {#each inspectedTurn.automatonSteps as st, sIdx (st.state)}
+                      {#if sIdx > 0}<span class="mut2" aria-hidden="true">→</span>{/if}
+                      <span
+                        class="auto-node"
+                        class:ok={st.status === 'done'}
+                        class:amber={st.status === 'active'}
+                        class:bad={st.status === 'rejected'}
+                        title={st.detail}
+                      >
+                        {st.label}
+                      </span>
+                    {/each}
+                  </div>
+                </div>
+              {/if}
+              {#if inspectedTurn.toolTrace && inspectedTurn.toolTrace.length > 0}
+                <div class="trace-steps">
+                  {#each inspectedTurn.toolTrace as step, idx (`${inspectedTurn.id}-${idx}-${step.tool}`)}
+                    {@const isGateStep = step.tool === 'spv-gate' || step.tool === 'clearance-gate'}
+                    <div class="ts-row" class:gate-step={isGateStep}>
+                      <span class="ts-tool mono" class:amber={isGateStep && /blocked|hidden/i.test(step.detail)}>{step.tool}</span>
+                      <span class="ts-ms mono num mut">{step.ms}ms</span>
+                      <span class="ts-det xs mut">{step.detail}</span>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
+      {/if}
+    </aside>
+  {/if}
 </div>
 
 <style>
@@ -941,9 +1059,15 @@
   }
   .chat-layout {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) 316px;
+    grid-template-columns: minmax(0, 1fr);
     gap: 1rem;
     align-items: start;
+    max-width: 880px;
+    margin: 0 auto;
+  }
+  .chat-layout.trace-open {
+    max-width: none;
+    grid-template-columns: minmax(0, 1fr) 320px;
   }
   .chat-main {
     background: var(--surf);
@@ -955,22 +1079,39 @@
     max-height: calc(100vh - 168px);
     overflow: hidden;
   }
-  .preflight-strip {
-    padding: 0.48rem 0.9rem;
-    border-bottom: 1px solid var(--line);
-    background: var(--surf2);
+  .bar-toggle {
+    background: transparent;
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    padding: 0.24rem 0.62rem;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--ink2);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease), background-color 140ms var(--ease);
   }
-  .pf-items {
+  .bar-toggle:hover {
+    color: var(--ink);
+    border-color: var(--ink2);
+  }
+  .bar-toggle.on {
+    background: var(--surf2);
+    color: var(--ink);
+    border-color: var(--amber-line);
+  }
+  .cb-drawer {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--line);
+  }
+  .cb-drawer-row {
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 0.45rem;
-  }
-  .pf-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    color: var(--ink2);
+    gap: 0.5rem 0.9rem;
   }
   .pf-link {
     display: inline-flex;
@@ -979,14 +1120,12 @@
     background: none;
     border: 0;
     padding: 0;
-    color: var(--ink2);
+    color: var(--mut);
     cursor: pointer;
+    margin-left: auto;
   }
   .pf-link:hover {
     color: var(--ink);
-  }
-  .sep {
-    color: var(--mut);
   }
   .dot {
     width: 7px;
@@ -1020,7 +1159,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.48rem;
-    padding: 0.62rem 0.9rem;
+    padding: 0.62rem 0.95rem;
     border-bottom: 1px solid var(--line);
   }
   .cb-row {
@@ -1029,15 +1168,6 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 0.55rem;
-  }
-  .cb-gates {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 0.5rem 0.9rem;
-    padding-top: 0.45rem;
-    border-top: 1px solid var(--line);
   }
   .gate-ctrl {
     display: inline-flex;
@@ -1049,6 +1179,91 @@
     font-weight: 500;
     white-space: nowrap;
   }
+  .pin-chk {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+    cursor: pointer;
+    user-select: none;
+  }
+  .pin-chk input {
+    accent-color: var(--amber);
+    margin: 0;
+  }
+  .auto-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.55rem 0.85rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--surf2);
+  }
+  .auto-nodes {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.28rem;
+  }
+  .auto-node {
+    font-weight: 600;
+  }
+  .deriv-box {
+    border-bottom: 1px solid var(--line);
+  }
+  .deriv-toggle {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    background: transparent;
+    border: 0;
+    padding: 0.52rem 0.85rem;
+    color: var(--ink2);
+    cursor: pointer;
+    text-align: left;
+  }
+  .deriv-toggle:hover {
+    background: var(--row-hover);
+  }
+  .deriv-tree {
+    display: flex;
+    flex-direction: column;
+    gap: 0.42rem;
+    padding: 0 0.85rem 0.65rem;
+  }
+  .deriv-step {
+    display: flex;
+    flex-direction: column;
+    gap: 0.18rem;
+    padding: 0.48rem 0.6rem;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .ds-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.14rem 0.5rem;
+  }
+  .ds-rule {
+    word-break: break-word;
+  }
+  .ds-meta {
+    white-space: nowrap;
+    font-size: 10.5px;
+  }
+  .bad {
+    color: var(--bad);
+  }
+  .mut2 {
+    color: var(--mut2);
+  }
+  .ink2 {
+    color: var(--ink2);
+  }
   .cb-left {
     display: flex;
     align-items: baseline;
@@ -1058,11 +1273,6 @@
   .cb-title {
     font-size: 13.5px;
     font-weight: 600;
-  }
-  .cb-title code {
-    font-family: var(--mono);
-    font-size: 12px;
-    color: var(--amber);
   }
   .cb-controls {
     display: flex;
@@ -1226,10 +1436,6 @@
     margin: 0;
     font-size: 13.5px;
     line-height: 1.45;
-  }
-  .um-meta {
-    display: block;
-    margin-top: 0.25rem;
   }
   .assistant-bubble {
     position: relative;
@@ -1527,10 +1733,6 @@
   .ri-name {
     font-size: 12.5px;
     color: var(--ink);
-  }
-  .ri-meta {
-    display: flex;
-    gap: 0.35rem;
   }
   .ri-snip {
     margin: 0;

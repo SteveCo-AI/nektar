@@ -282,25 +282,18 @@
       </button>
     </div>
 
-    <div class="pg-status">
-      <span class="mcp-pill mono xs">
-        <span class="s-dot" class:ok={mcpReady}></span>
-        /mcp · {mcpToolCount} tools · SEP-1865
-      </span>
-      {#if activeTab !== 'docks'}
+    {#if activeTab === 'docks'}
+      <div class="pg-status">
         <button
           type="button"
           class="verify-quick-btn"
           disabled={verifyingTarget !== ''}
-          onclick={() => {
-            selectTab('docks')
-            void runDockVerify('all')
-          }}
+          onclick={() => void runDockVerify('all')}
         >
-          {verifyingTarget === 'all' ? 'Verifying…' : 'Verify docks'}
+          {verifyingTarget === 'all' ? 'Verifying…' : 'Verify all docks'}
         </button>
-      {/if}
-    </div>
+      </div>
+    {/if}
   </div>
 
   <!-- Active Tab Surface -->
@@ -344,6 +337,7 @@
           {s}
           {dockedApps}
           {onOpenMemory}
+          {onInspectReceipt}
           onOpenDocksTab={() => (activeTab = 'docks')}
           onOpenChatTab={() => (activeTab = 'chat')}
         />
@@ -452,23 +446,6 @@
     align-items: center;
     gap: 0.55rem;
     flex-wrap: wrap;
-  }
-  .mcp-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.4rem;
-    color: var(--mut);
-  }
-  .s-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--mut);
-    transition: background-color 220ms var(--ease);
-  }
-  .s-dot.ok {
-    background: var(--ok);
-    animation: nektar-sonar 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
   .verify-quick-btn {
     background: var(--surf);

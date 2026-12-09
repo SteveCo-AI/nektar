@@ -188,13 +188,16 @@ export function evaluateFourPointTrust(payload: VerifyReceiptPayload): TrustChec
         ? `${minedCount} of ${totalSources} sources sealed on-chain; remaining signed locally.`
         : 'Signed locally and intact; awaiting next blockchain batch seal.'
   } else if (trust?.rfc9162LogSize) {
-    logSummary = `Sealed on-chain in append-only log (checkpoint #${trust.rfc9162LogSize}) — unaltered.`
+    const blk = trust.consensusBlockHeight ? ` · Block #${trust.consensusBlockHeight.toLocaleString()}` : ''
+    const auto = trust.automatonVerified ? ' · Automaton chain intact' : ''
+    logSummary = `Sealed on-chain in append-only log (checkpoint #${trust.rfc9162LogSize}${blk})${auto}.`
   }
 
   // 2. Author & key valid
   let authorStatus: TrustCheckStatus = 'pass'
   let authorSummary = 'Signed with a valid author key at creation time.'
   const keyStatus = trust?.keyStatus ?? (isRed ? 'invalid' : 'valid')
+  const quorumSuffix = trust?.quorumLabel ? ` · ${trust.quorumLabel}` : ''
   if (keyStatus === 'revoked' || keyStatus === 'invalid') {
     authorStatus = 'fail'
     authorSummary =
@@ -203,36 +206,40 @@ export function evaluateFourPointTrust(payload: VerifyReceiptPayload): TrustChec
         : 'Author signature could not be verified.'
   } else if (keyStatus === 'rotated_valid') {
     authorStatus = 'pass'
-    authorSummary = `Signed under key Epoch #${trust?.keyEpoch ?? 1} before rotation — rotation chain intact.`
+    authorSummary = `Signed under key Epoch #${trust?.keyEpoch ?? 1} before rotation — rotation chain intact${quorumSuffix}.`
   } else if (trust?.keyEpoch) {
-    authorSummary = `Signed under active key Epoch #${trust.keyEpoch} — no revocation.`
+    authorSummary = `Signed under active key Epoch #${trust.keyEpoch} — no revocation${quorumSuffix}.`
   }
 
   // 3. Facts still current
   const superseded = trust?.supersededClaimsCount ?? 0
   const contradicted = trust?.contradictedClaimsCount ?? 0
   let claimsStatus: TrustCheckStatus = 'pass'
+  const asOfTag = trust?.verifiedAsOfBlock ? ` as of Block #${trust.verifiedAsOfBlock.toLocaleString()}` : ''
   let claimsSummary =
     totalSources > 0
-      ? `All cited facts are still active (${totalSources} ${totalSources === 1 ? 'source' : 'sources'}, 0 superseded).`
+      ? `All cited facts active${asOfTag} (${totalSources} ${totalSources === 1 ? 'source' : 'sources'}, 0 superseded).`
       : 'No active factual claims verified.'
   if (totalSources === 0 && payload.kind !== 'box') {
     claimsStatus = 'fail'
-  } else if (contradicted > 0) {
+  } else if (contradicted > 0 && !trust?.verifiedAsOfBlock) {
     claimsStatus = 'warn'
     claimsSummary = `${contradicted} cited ${contradicted === 1 ? 'fact has' : 'facts have'} since been contradicted${superseded > 0 ? ` and ${superseded} superseded` : ''}.`
-  } else if (superseded > 0) {
+  } else if (superseded > 0 && !trust?.verifiedAsOfBlock) {
     claimsStatus = 'warn'
     claimsSummary = `${superseded} cited ${superseded === 1 ? 'fact has' : 'facts have'} been updated since this answer was issued.`
   } else if ((trust?.premiseAncestorsVerified ?? payload.premiseAncestorsVerified ?? 0) > 0) {
     const anc = trust?.premiseAncestorsVerified ?? payload.premiseAncestorsVerified ?? 0
-    claimsSummary = `All cited facts active — full lineage verified across ${anc} source ${anc === 1 ? 'fact' : 'facts'}.`
+    claimsSummary = `All cited facts active${asOfTag} — full lineage verified across ${anc} source ${anc === 1 ? 'fact' : 'facts'}.`
   }
 
   // 4. Clearance respected
   let clearanceStatus: TrustCheckStatus = 'pass'
   const reqTier = clearanceTierForLevel(trust?.clearanceRequired ?? 0)
-  let clearanceSummary = `All cited sources and links stay within ${reqTier.label} clearance.`
+  let clearanceSummary =
+    trust?.proofMode === 'zk_private' || trust?.zkClearanceHidden
+      ? 'Zero-Knowledge proof verified against recursive ZKRoot — exact clearance tier hidden.'
+      : `All cited sources and links stay within ${reqTier.label} clearance.`
   if (trust?.clearanceSatisfied === false) {
     clearanceStatus = 'fail'
     clearanceSummary = `Blocked — references ${reqTier.label} knowledge above caller clearance.`

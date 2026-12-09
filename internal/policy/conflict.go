@@ -85,7 +85,7 @@ func DetectPolicyConflicts(policyText string, dag *PolicyDAG) ([]string, error) 
 		return nil, err
 	}
 	hasPermit := false
-	for _, p := range ps.Map() {
+	for _, p := range ps.All() {
 		if p != nil && p.Effect() == cedar.Permit {
 			hasPermit = true
 			break

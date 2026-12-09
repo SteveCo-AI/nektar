@@ -35,11 +35,13 @@ import (
 )
 
 const (
-	CircuitBlindSaleCompact    = "blind_sale_compact_v1"
-	CircuitBlindSaleVolumetric = "blind_sale_volumetric_v1"
-	CircuitMembershipClearance = "membership_clearance_v1"
-	CircuitPrivateDerivation   = "private_derivation_v1"
-	CircuitOnChainVerdict      = "onchain_verdict_v1"
+	CircuitBlindSaleCompact      = "blind_sale_compact_v1"
+	CircuitBlindSaleVolumetric   = "blind_sale_volumetric_v1"
+	CircuitMembershipClearance   = "membership_clearance_v1"
+	CircuitMembershipClearanceV2 = "membership_clearance_v2"
+	CircuitPrivateDerivation     = "private_derivation_v1"
+	CircuitPrivateDerivationV2   = "private_derivation_v2"
+	CircuitOnChainVerdict        = "onchain_verdict_v1"
 )
 
 var (
@@ -263,8 +265,12 @@ func newCircuitInstance(circuitID string) (frontend.Circuit, error) {
 		return &circuits.BlindCapsuleSaleVolumetricCircuit{}, nil
 	case CircuitMembershipClearance:
 		return &circuits.AnchoredMembershipAndClearanceCircuit{}, nil
+	case CircuitMembershipClearanceV2:
+		return &circuits.AnchoredMembershipAndClearanceV2Circuit{}, nil
 	case CircuitPrivateDerivation:
 		return &circuits.PrivateDerivationCircuit{}, nil
+	case CircuitPrivateDerivationV2:
+		return &circuits.PrivateDerivationV2Circuit{}, nil
 	case CircuitOnChainVerdict:
 		return &circuits.OnChainVerdictCircuit{}, nil
 	default:

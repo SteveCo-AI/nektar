@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 
 	"github.com/kryptokrates/nektar/internal/buildinfo"
+	"github.com/kryptokrates/nektar/internal/core"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/policy"
 	"github.com/kryptokrates/nektar/internal/reasoning"
@@ -119,10 +120,39 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 	)
 }
 
+func parseRememberModality(raw json.RawMessage, slaDeadline string) *core.Modality {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var strVal string
+	if json.Unmarshal(raw, &strVal) == nil {
+		switch strings.ToLower(strings.TrimSpace(strVal)) {
+		case "hypothesis":
+			return &core.Modality{Kind: "epistemic", Qualifier: "hypothesis"}
+		case "obligation":
+			q := "obligation"
+			if d := strings.TrimSpace(slaDeadline); d != "" {
+				q = "obligation:" + d
+			}
+			return &core.Modality{Kind: "deontic", Qualifier: q}
+		default:
+			return nil
+		}
+	}
+	var m core.Modality
+	if json.Unmarshal(raw, &m) == nil && m.Kind != "" {
+		return &m
+	}
+	return nil
+}
+
 func (a *App) handleRemember(w http.ResponseWriter, r *http.Request) {
 	var wire struct {
 		memory.RememberInput
-		Memory string `json:"memory,omitempty"`
+		Memory      string          `json:"memory,omitempty"`
+		Modality    json.RawMessage `json:"modality,omitempty"`
+		SLADeadline string          `json:"slaDeadline,omitempty"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 2<<20)).Decode(&wire); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -131,6 +161,9 @@ func (a *App) handleRemember(w http.ResponseWriter, r *http.Request) {
 	in := wire.RememberInput
 	if strings.TrimSpace(in.Shard) == "" && strings.TrimSpace(wire.Memory) != "" {
 		in.Shard = strings.TrimSpace(wire.Memory)
+	}
+	if m := parseRememberModality(wire.Modality, wire.SLADeadline); m != nil {
+		in.Modality = m
 	}
 	cc := CallerContextFor(r.Context(), policy.Principal{})
 	if cc.FromHTTP {
@@ -308,6 +341,22 @@ func (a *App) acquireVerifySlot(ctx context.Context) (func(), bool) {
 	}
 }
 
+func parseVerifyPostBody(r *http.Request, tok *string, asOfBlock *int64) {
+	var body struct {
+		Token     string `json:"token"`
+		AsOfBlock int64  `json:"asOfBlock,omitempty"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body) != nil {
+		return
+	}
+	if *tok == "" {
+		*tok = strings.TrimSpace(body.Token)
+	}
+	if body.AsOfBlock > 0 {
+		*asOfBlock = body.AsOfBlock
+	}
+}
+
 func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	// Safe read-only CORS so /v1/embed/provenance.js can fetch public/redacted receipt JSON on any web page.
 	// Private receipts on authenticated nodes remain strictly redacted below unless authorized.
@@ -333,13 +382,14 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	if tok == "" {
 		tok = strings.TrimSpace(r.URL.Query().Get("r"))
 	}
-	if tok == "" && r.Method == http.MethodPost {
-		var body struct {
-			Token string `json:"token"`
+	var asOfBlock int64
+	if rawBlock := strings.TrimSpace(r.URL.Query().Get("asOfBlock")); rawBlock != "" {
+		if parsed, err := strconv.ParseInt(rawBlock, 10, 64); err == nil && parsed > 0 {
+			asOfBlock = parsed
 		}
-		if json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&body) == nil {
-			tok = strings.TrimSpace(body.Token)
-		}
+	}
+	if r.Method == http.MethodPost {
+		parseVerifyPostBody(r, &tok, &asOfBlock)
 	}
 	if strings.HasPrefix(tok, sandbox.ExecutionReceiptPrefix) {
 		a.writeBoxReceiptVerification(w, r, tok)
@@ -354,7 +404,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 	if isOperator {
 		verPrincipal = policy.Principal{Type: "Agent", ID: "owner", Level: 100}
 	}
-	ver, err := a.mem.VerifyReceiptAuthorized(r.Context(), tok, 0, verPrincipal)
+	ver, err := a.mem.VerifyReceiptAuthorized(r.Context(), tok, asOfBlock, verPrincipal)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -402,7 +452,7 @@ func (a *App) handleVerifyReceipt(w http.ResponseWriter, r *http.Request) {
 		a.renderVerifyInspectorHTML(w, r, ver, isOperator)
 		return
 	}
-	a.writeVerifyReceiptJSON(w, ver)
+	a.writeVerifyReceiptJSONWithAsOf(w, ver, asOfBlock)
 }
 
 func (a *App) handleAgentCard(w http.ResponseWriter, r *http.Request) {

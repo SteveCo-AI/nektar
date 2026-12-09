@@ -381,26 +381,35 @@ func (s *Service) attachPrivateZKAttestation(
 	if err != nil {
 		return err
 	}
-	holderSecret, cred, reqLevel, err := s.resolvePrivateReceiptClearance(in, cites)
+	holderSecret, cred, _, err := s.resolvePrivateReceiptClearance(in, cites)
 	if err != nil {
 		return err
 	}
 
-	attestations := make([]reasoning.ZKAttestation, 0, len(cites))
+	attestations := make([]reasoning.ZKAttestation, 0, len(cites)+1)
 	for idx, c := range cites {
 		queryID := fmt.Sprintf("rcpt:%s:%d:%d:%s:%d", rcp.GroundingReportHash, rcp.Timestamp, idx, c.ref.Shard, c.ref.Seq)
-		env, _, pErr := s.ProveMembershipClearance(ctx, c.ref.Shard, c.ref.Seq, holderSecret, cred, reqLevel, queryID)
+		env, _, _, pErr := s.ProveMembershipClearanceV2(ctx, c.ref.Shard, c.ref.Seq, holderSecret, cred, queryID)
 		if pErr != nil {
-			return fmt.Errorf("memory: generate private ZK receipt proof [%d] (%s#%d): %w", idx, c.ref.Shard, c.ref.Seq, pErr)
+			return fmt.Errorf("memory: generate private ZK v2 receipt proof [%d] (%s#%d): %w", idx, c.ref.Shard, c.ref.Seq, pErr)
+		}
+		headTxID := s.latestShardAnchorTxID(c.ref.Shard)
+		if headTxID == "" {
+			headTxID = c.anchor.TxID
 		}
 		attestations = append(attestations, reasoning.ZKAttestation{
 			CircuitID:        env.CircuitID,
 			Scheme:           env.Scheme,
 			ProofCommit:      env.CommitHex,
 			PublicInputsHash: zk.ComputePublicInputsHash(env.PublicInputsHex),
-			AnchorCommitTxID: c.anchor.TxID,
+			AnchorCommitTxID: headTxID,
 			VerificationTier: "gear1-plonk",
 		})
+	}
+	if derivAtt, dErr := s.maybeProveReceiptPrivateDerivationV2(ctx, rcp, cites, holderSecret, cred); dErr != nil {
+		return fmt.Errorf("memory: generate private ZK v2 derivation proof: %w", dErr)
+	} else if derivAtt != nil {
+		attestations = append(attestations, *derivAtt)
 	}
 
 	rcp.ZKAttestations = attestations
@@ -522,6 +531,9 @@ func (s *Service) verifyReceiptZKPublicBindings(
 		out.OK = false
 		out.Reason = reason
 		return false
+	}
+	if circuitID == zk.CircuitMembershipClearanceV2 || circuitID == zk.CircuitPrivateDerivationV2 {
+		return s.verifyV2ReceiptZKPublicBindings(att, circuitID, pubHex, seenNulls, out)
 	}
 	if att.AnchorCommitTxID != "" {
 		anc, found, aErr := s.db.GetAnchorByTxID(att.AnchorCommitTxID)

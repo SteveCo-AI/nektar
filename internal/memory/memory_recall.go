@@ -44,9 +44,10 @@ type RecallInput struct {
 	ExcludeShardPrefixes []string           `json:"-"` // internal: skip matching shard prefixes before scanning in RecallAllShards
 	IncludeCode          bool               `json:"includeCode,omitempty"`
 	IncludeSuperseded    bool               `json:"includeSuperseded,omitempty"`
-	VerifySPV            bool               `json:"verifySpv,omitempty"`
-	AllowUnanchoredDraft bool               `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to inspect unanchored BatchN<0 staging drafts
-	Limit                int                `json:"limit,omitempty"`
+	VerifySPV                bool               `json:"verifySpv,omitempty"`
+	AllowUnanchoredDraft     bool               `json:"allowUnanchoredDraft,omitempty"` // explicit opt-in to inspect unanchored BatchN<0 staging drafts
+	DeterministicLexicalOnly bool               `json:"deterministicLexicalOnly,omitempty"`
+	Limit                    int                `json:"limit,omitempty"`
 	AllowMarketFallback bool               `json:"allowMarketFallback,omitempty"` // opt-in per_query 402 fallback on local recall miss
 	MaxFallbackSats     uint64             `json:"maxFallbackSats,omitempty"`     // optional satoshi cap for per_query fallback
 }
@@ -509,7 +510,7 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		if i&31 == 0 && ctx.Err() != nil {
 			return out, ctx.Err()
 		}
-		if r.Forgotten || (!in.IncludeSuperseded && superseded[r.Seq] > 0) {
+		if r.Forgotten || (!in.IncludeSuperseded && (superseded[r.Seq] > 0 || r.Class == "retraction")) {
 			continue
 		}
 		if !s.authorizeRecallRecord(polText, principal, action, r) {
@@ -801,6 +802,9 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 	ftsCoords := make(map[store.FragmentCoord]int, len(qctx.ftsRank))
 	topLexSeeds := make([]store.FragmentCoord, 0, 8)
 	for seq, rank := range qctx.ftsRank {
+		if !in.IncludeSuperseded && qctx.superseded[seq] > 0 {
+			continue
+		}
 		coord := store.FragmentCoord{Shard: in.Shard, Seq: seq}
 		ftsCoords[coord] = rank
 		if rank < 6 {
@@ -809,13 +813,16 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 	}
 
 	maxLvl := int(qctx.principal.Level)
-	vecRanks, _ := s.searchVectorCandidates(ctx, vecSearchOpts{
-		shard:        in.Shard,
-		query:        in.Query,
-		limit:        100,
-		allowPrivate: !qctx.openOpts.disallowPrivate && !qctx.openOpts.disallowBorg,
-		maxLevel:     maxLvl,
-	})
+	var vecRanks map[store.FragmentCoord]int
+	if !in.DeterministicLexicalOnly {
+		vecRanks, _ = s.searchVectorCandidates(ctx, vecSearchOpts{
+			shard:        in.Shard,
+			query:        in.Query,
+			limit:        100,
+			allowPrivate: !qctx.openOpts.disallowPrivate && !qctx.openOpts.disallowBorg,
+			maxLevel:     maxLvl,
+		})
+	}
 	seedCoords := append([]store.FragmentCoord(nil), topLexSeeds...)
 	for c, r := range vecRanks {
 		if r < 4 {
@@ -830,7 +837,7 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		if i&31 == 0 && ctx.Err() != nil {
 			break
 		}
-		if r.Forgotten || (!in.IncludeSuperseded && qctx.superseded[r.Seq] > 0) {
+		if r.Forgotten || (!in.IncludeSuperseded && (qctx.superseded[r.Seq] > 0 || r.Class == "retraction")) {
 			continue
 		}
 		if !s.authorizeRecallRecord(qctx.polText, qctx.principal, qctx.action, r) {

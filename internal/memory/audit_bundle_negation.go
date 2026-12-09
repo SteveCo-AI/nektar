@@ -181,7 +181,7 @@ func verifySingleNegationBatch(
 	b AuditNegationBatch,
 	opts AuditVerifyOptions,
 ) ([]byte, error) {
-	if b.N != expectedN {
+	if b.N < 0 || b.N != expectedN {
 		return nil, fmt.Errorf("shard %q negation snapshot missing batch %d (got %d)", shard, expectedN, b.N)
 	}
 	if len(b.Fragments) == 0 || len(b.AnchorBEEF) == 0 {
@@ -219,7 +219,7 @@ func verifySingleNegationBatch(
 	if st == nil || (!vr.OK && !validBroadcast) {
 		return nil, fmt.Errorf("negation batch %s#%d SPV failed: %s", shard, b.N, vr.Reason)
 	}
-	if st.N != uint64(b.N) || st.Size != uint64(len(leaves)) || !core.EqualBytes(st.R, root) || !core.EqualBytes(st.Rp, wantRp) {
+	if st.N != uint64(b.N) || st.Size != uint64(len(leaves)) || !core.EqualBytes(st.R, root) || !core.EqualBytes(st.Rp, wantRp) { //nolint:gosec // b.N >= 0 checked above
 		return nil, fmt.Errorf("negation batch %s#%d mismatches on-chain NektarAnchor state", shard, b.N)
 	}
 	return wantRp, nil

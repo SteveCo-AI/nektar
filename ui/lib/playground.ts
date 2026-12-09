@@ -150,7 +150,7 @@ export function validateSep1865GuestMessage(raw: unknown): Sep1865GuestMessage |
     case 'ui/notifications/size-changed': {
       const nextH = Number(msg.params?.height)
       if (!Number.isFinite(nextH) || nextH <= 40) return null
-      return { kind: 'size-changed', height: Math.max(96, Math.min(760, Math.ceil(nextH))) }
+      return { kind: 'size-changed', height: Math.max(56, Math.min(760, Math.ceil(nextH))) }
     }
     case 'tools/call': {
       const name = typeof msg.params?.name === 'string' ? msg.params.name.trim() : ''

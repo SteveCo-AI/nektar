@@ -77,7 +77,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await expect(iframe).toHaveAttribute('data-ready', 'true')
 
     const box = await iframe.boundingBox()
-    expect(box?.height ?? 0).toBeGreaterThan(96)
+    expect(box?.height ?? 0).toBeGreaterThan(56)
 
     // Verify underlined verified claim renders inside the sandboxed SEP-1865 guest DOM
     const guest = page.frameLocator('[data-testid="mcp-app-frame"]').first()

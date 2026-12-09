@@ -23,55 +23,57 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
 <title>Nektar Grounded Answer · MCP App</title>
 <style>
-  :root {
+  :root,
+  :root[data-theme='dark'] {
     color-scheme: dark;
-    --bg: #141110;
+    --bg: transparent;
     --surf: #1c1917;
     --surf2: #24201d;
     --pop-bg: #1a1715;
-    --pop-shadow: 0 14px 34px rgba(0, 0, 0, 0.62);
-    --ink: #f5f2ed;
-    --ink2: #d6d0c8;
-    --mut: #9e968c;
-    --mut2: #756d64;
-    --line: rgba(255, 245, 230, 0.09);
-    --line2: rgba(255, 245, 230, 0.16);
+    --pop-shadow: 0 14px 34px rgba(0, 0, 0, 0.56);
+    --ink: #f4efe6;
+    --ink2: #d4cbc0;
+    --mut: #9e958a;
+    --mut2: #766e65;
+    --line: rgba(246, 241, 231, 0.08);
+    --line2: rgba(246, 241, 231, 0.15);
     --amber: #f59e0b;
     --amber-soft: rgba(245, 158, 11, 0.14);
-    --amber-line: rgba(245, 158, 11, 0.42);
-    --v-underline: rgba(245, 158, 11, 0.72);
-    --v-hover: rgba(245, 158, 11, 0.18);
+    --amber-line: rgba(245, 158, 11, 0.45);
+    --v-underline: rgba(245, 158, 11, 0.55);
+    --v-hover: rgba(245, 158, 11, 0.14);
     --on-amber: #141110;
     --ok: #4ade80;
-    --ok-soft: rgba(74, 222, 128, 0.14);
+    --ok-soft: rgba(74, 222, 128, 0.12);
     --bad: #f87171;
-    --bad-soft: rgba(248, 113, 113, 0.14);
+    --bad-soft: rgba(248, 113, 113, 0.12);
     --sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
     --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+  :root[data-theme='light'],
   html.light {
     color-scheme: light;
-    --bg: #faf8f5;
+    --bg: transparent;
     --surf: #ffffff;
-    --surf2: #f2ede6;
+    --surf2: #f4efe8;
     --pop-bg: #ffffff;
     --pop-shadow: 0 12px 30px rgba(24, 19, 16, 0.16);
     --ink: #1c1714;
     --ink2: #443b34;
     --mut: #6c6258;
     --mut2: #8a7f74;
-    --line: rgba(32, 24, 18, 0.1);
-    --line2: rgba(32, 24, 18, 0.18);
+    --line: rgba(32, 24, 18, 0.09);
+    --line2: rgba(32, 24, 18, 0.16);
     --amber: #b45309;
-    --amber-soft: rgba(180, 83, 9, 0.12);
-    --amber-line: rgba(180, 83, 9, 0.34);
-    --v-underline: rgba(180, 83, 9, 0.62);
-    --v-hover: rgba(180, 83, 9, 0.14);
+    --amber-soft: rgba(180, 83, 9, 0.11);
+    --amber-line: rgba(180, 83, 9, 0.42);
+    --v-underline: rgba(180, 83, 9, 0.5);
+    --v-hover: rgba(180, 83, 9, 0.11);
     --on-amber: #ffffff;
     --ok: #15803d;
-    --ok-soft: rgba(21, 128, 61, 0.12);
-    --bad: #dc2626;
-    --bad-soft: rgba(220, 38, 38, 0.12);
+    --ok-soft: rgba(21, 128, 61, 0.11);
+    --bad: #b91c1c;
+    --bad-soft: rgba(185, 28, 28, 0.11);
   }
   * { box-sizing: border-box; }
   html, body {
@@ -80,7 +82,7 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     background: var(--bg);
     color: var(--ink);
     font-family: var(--sans);
-    font-size: 14px;
+    font-size: 13.5px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     overflow: visible;
@@ -94,14 +96,15 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
   .bad { color: var(--bad); }
 
   .card {
-    background: var(--bg);
-    border: 1px solid var(--line);
-    border-radius: 11px;
-    padding: 16px 18px 13px;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    padding: 9px 13px 6px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
     position: relative;
+    transition: color 140ms ease;
   }
   .ok-dot {
     width: 14px;
@@ -126,8 +129,8 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
   }
   .answer {
     margin: 0;
-    font-size: 17px;
-    line-height: 1.65;
+    font-size: 13.5px;
+    line-height: 1.5;
     color: var(--ink);
     word-break: break-word;
     animation: answer-in 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
@@ -140,14 +143,14 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     border-radius: 3px;
     color: var(--ink);
     font: inherit;
-    padding: 1px 1px;
+    padding: 0 1px;
     cursor: pointer;
     box-decoration-break: clone;
     -webkit-box-decoration-break: clone;
     text-decoration: underline;
     text-decoration-color: var(--v-underline);
-    text-underline-offset: 5px;
-    text-decoration-thickness: 2px;
+    text-underline-offset: 3px;
+    text-decoration-thickness: 1.5px;
     transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), text-decoration-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
   }
   .v-phrase:hover,
@@ -194,8 +197,37 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
   .mp-origin { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
   .foot { display: flex; flex-direction: column; gap: 4px; padding-top: 2px; }
-  .acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--mut2); }
-  .status-pill { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; }
+  .acts { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; font-size: 11.5px; color: var(--mut); }
+  .status-pill { display: inline-flex; align-items: center; gap: 5px; font-weight: 600; }
+  .proof-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: none;
+    border: 0;
+    padding: 0;
+    font-family: var(--sans);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    transition: opacity 140ms ease;
+  }
+  .proof-link .proof-txt {
+    text-decoration: underline;
+    text-decoration-color: transparent;
+    text-underline-offset: 2px;
+    transition: text-decoration-color 140ms ease;
+  }
+  .proof-link:hover .proof-txt,
+  .proof-link:focus-visible .proof-txt {
+    text-decoration-color: currentColor;
+  }
+  .proof-link:focus-visible {
+    outline: 1px solid var(--amber);
+    outline-offset: 2px;
+    border-radius: 3px;
+  }
   .sep { color: var(--mut2); opacity: 0.55; }
   .foot-act {
     background: none;
@@ -310,7 +342,7 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
         h = Math.max(h, Math.ceil(pr.bottom + 12));
       }
       if (typeof extraBottom === 'number') h = Math.max(h, Math.ceil(extraBottom));
-      sendNotification('ui/notifications/size-changed', { height: Math.max(88, h + 2) });
+      sendNotification('ui/notifications/size-changed', { height: Math.max(52, h + 2) });
     });
   }
 
@@ -499,20 +531,6 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     const acts = document.createElement('div');
     acts.className = 'acts';
 
-    const status = document.createElement('span');
-    status.className = 'status-pill ' + okColor;
-    const dot = document.createElement('span');
-    dot.className = 'ok-dot ' + okColor;
-    dot.setAttribute('aria-hidden', 'true');
-    dot.appendChild(makeIcon(grounded && verdict === 'green' ? 'ok' : grounded ? 'draft' : 'warn'));
-    const stTxt = document.createElement('span');
-    if (grounded) stTxt.textContent = verdict === 'green' ? 'Verified' : 'Local draft';
-    else if (d.error) stTxt.textContent = 'Error';
-    else stTxt.textContent = 'Ungrounded';
-    status.appendChild(dot);
-    status.appendChild(stTxt);
-    acts.appendChild(status);
-
     function addSep() {
       const s = document.createElement('span');
       s.className = 'sep';
@@ -522,16 +540,30 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
     }
 
     if (grounded && receiptToken) {
-      addSep();
-      const verifyBtn = document.createElement('button');
-      verifyBtn.type = 'button';
-      verifyBtn.className = 'foot-act';
-      verifyBtn.textContent = 'Verify →';
-      verifyBtn.addEventListener('click', (ev) => {
+      const linkBtn = document.createElement('button');
+      linkBtn.type = 'button';
+      linkBtn.className = 'proof-link ' + okColor;
+      const tipParts = [];
+      if (d.verifyUrl) tipParts.push(d.verifyUrl);
+      if (d.truthNote) tipParts.push(d.truthNote);
+      if (tipParts.length) linkBtn.title = tipParts.join(' — ');
+
+      const dot = document.createElement('span');
+      dot.className = 'ok-dot ' + okColor;
+      dot.setAttribute('aria-hidden', 'true');
+      dot.appendChild(makeIcon(verdict === 'green' ? 'ok' : 'draft'));
+
+      const lbl = document.createElement('span');
+      lbl.className = 'proof-txt';
+      lbl.textContent = verdict === 'green' ? 'Verified ↗' : 'Local draft ↗';
+
+      linkBtn.appendChild(dot);
+      linkBtn.appendChild(lbl);
+      linkBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
         sendRequest('tools/call', { name: 'verify', arguments: { token: receiptToken } });
       });
-      acts.appendChild(verifyBtn);
+      acts.appendChild(linkBtn);
 
       addSep();
       const copyBtn = document.createElement('button');
@@ -547,40 +579,51 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
         });
       });
       acts.appendChild(copyBtn);
+    } else {
+      const status = document.createElement('span');
+      status.className = 'status-pill ' + okColor;
+      if (d.truthNote) status.title = d.truthNote;
+      const dot = document.createElement('span');
+      dot.className = 'ok-dot ' + okColor;
+      dot.setAttribute('aria-hidden', 'true');
+      dot.appendChild(makeIcon(grounded ? 'draft' : 'warn'));
+      const stTxt = document.createElement('span');
+      if (grounded) stTxt.textContent = verdict === 'green' ? 'Verified' : 'Local draft';
+      else if (d.error) stTxt.textContent = 'Error';
+      else stTxt.textContent = 'Ungrounded';
+      status.appendChild(dot);
+      status.appendChild(stTxt);
+      acts.appendChild(status);
 
-      addSep();
-      const tokSpan = document.createElement('span');
-      tokSpan.className = 'mut2 mono';
-      tokSpan.textContent = shortSha(receiptToken);
-      acts.appendChild(tokSpan);
-    } else if (!d.error) {
-      addSep();
-      const remBtn = document.createElement('button');
-      remBtn.type = 'button';
-      remBtn.className = 'foot-act accent';
-      remBtn.textContent = '+ Remember';
-      remBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        rememberOpen = !rememberOpen;
-        render();
-      });
-      acts.appendChild(remBtn);
-
-      if (d.marketEnabled !== false) {
+      if (!grounded && !d.error) {
         addSep();
-        const mktBtn = document.createElement('button');
-        mktBtn.type = 'button';
-        mktBtn.className = 'foot-act';
-        mktBtn.textContent = 'Ask Market →';
-        mktBtn.addEventListener('click', (ev) => {
+        const remBtn = document.createElement('button');
+        remBtn.type = 'button';
+        remBtn.className = 'foot-act accent';
+        remBtn.textContent = '+ Remember';
+        remBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
-          sendRequest('ui/message', {
-            role: 'user',
-            content: [{ type: 'text', text: 'ask_market' }],
-            _meta: { action: 'ask_market', question: d.question || '' }
-          });
+          rememberOpen = !rememberOpen;
+          render();
         });
-        acts.appendChild(mktBtn);
+        acts.appendChild(remBtn);
+
+        if (d.marketEnabled !== false) {
+          addSep();
+          const mktBtn = document.createElement('button');
+          mktBtn.type = 'button';
+          mktBtn.className = 'foot-act';
+          mktBtn.textContent = 'Ask Market →';
+          mktBtn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            sendRequest('ui/message', {
+              role: 'user',
+              content: [{ type: 'text', text: 'ask_market' }],
+              _meta: { action: 'ask_market', question: d.question || '' }
+            });
+          });
+          acts.appendChild(mktBtn);
+        }
       }
     }
     foot.appendChild(acts);
@@ -628,8 +671,10 @@ const mcpAppGroundedAnswerHTML = `<!DOCTYPE html>
 
   function applyHostTheme(theme) {
     if (theme === 'light') {
+      document.documentElement.dataset.theme = 'light';
       document.documentElement.classList.add('light');
     } else if (theme === 'dark') {
+      document.documentElement.dataset.theme = 'dark';
       document.documentElement.classList.remove('light');
     }
   }

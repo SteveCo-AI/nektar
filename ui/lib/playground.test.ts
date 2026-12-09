@@ -76,8 +76,8 @@ test('validateSep1865GuestMessage validates JSON-RPC frames and clamps iframe he
   const init = validateSep1865GuestMessage({ jsonrpc: '2.0', id: 7, method: 'ui/initialize' })
   assert.deepEqual(init, { kind: 'initialize', id: 7 })
 
-  const small = validateSep1865GuestMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: 55 } })
-  assert.deepEqual(small, { kind: 'size-changed', height: 96 })
+  const small = validateSep1865GuestMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: 48 } })
+  assert.deepEqual(small, { kind: 'size-changed', height: 56 })
 
   const huge = validateSep1865GuestMessage({ jsonrpc: '2.0', method: 'ui/notifications/size-changed', params: { height: 9999 } })
   assert.deepEqual(huge, { kind: 'size-changed', height: 760 })

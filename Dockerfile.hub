@@ -18,6 +18,8 @@ COPY internal/ ./internal/
 COPY module/ ./module/
 COPY integrations/openclaw ./integrations/openclaw
 COPY skills/nektar-memory ./skills/nektar-memory
+COPY .cursor-plugin ./.cursor-plugin
+COPY packaging/mcpb ./packaging/mcpb
 
 ARG VERSION=0.1.0
 ARG COMMIT=dev

@@ -502,80 +502,116 @@
                 </div>
               </div>
 
-              <div class="turn-view-bar">
-                <div class="seg seg-sm" role="group" aria-label="Answer preview format">
-                  <button type="button" class:on={rView === 'app'} onclick={() => setRenderView(turn.id, 'app')}>
-                    MCP App
-                  </button>
-                  <button type="button" class:on={rView === 'cli'} onclick={() => setRenderView(turn.id, 'cli')}>
-                    CLI Markdown
-                  </button>
-                  <button type="button" class:on={rView === 'json'} onclick={() => setRenderView(turn.id, 'json')}>
-                    Raw JSON
-                  </button>
-                </div>
-                {#if rView === 'cli'}
-                  <button
-                    type="button"
-                    class="link-act"
-                    onclick={() => void copyText(buildCliMarkdownPreview(turn), 'CLI markdown')}
+              <div
+                class="assistant-bubble"
+                class:focused={isFocused}
+                onclick={() => (activeTurnId = turn.id)}
+                role="presentation"
+              >
+                {#if rView === 'app'}
+                  <div in:fade={crispFade(140)}>
+                    <McpAppFrame
+                      resourceUri={turn.mcpApp?.resourceUri || mcpAppResourceUri}
+                      {turn}
+                      {marketEnabled}
+                      {theme}
+                      focused={isFocused}
+                      onFocus={() => (activeTurnId = turn.id)}
+                      {onOpenMemory}
+                      {onInspectReceipt}
+                      onRememberFact={rememberFromMcpApp}
+                      {onAskMarket}
+                      onCopyReceipt={(tok) => void copyText(`receipt: ${tok}`, 'Receipt')}
+                      onProtocolEvent={appendProtocolTrace}
+                    />
+                  </div>
+                {:else if rView === 'cli'}
+                  <div
+                    class="cli-preview"
+                    data-testid="cli-markdown-preview"
+                    in:fade={crispFade(140)}
                   >
-                    Copy Markdown
-                  </button>
+                    <pre class="mono">{buildCliMarkdownPreview(turn)}</pre>
+                  </div>
+                {:else}
+                  <div
+                    class="cli-preview"
+                    data-testid="raw-json-preview"
+                    in:fade={crispFade(140)}
+                  >
+                    <pre class="mono">{JSON.stringify(
+                      {
+                        grounded: turn.grounded,
+                        verdict: turn.verdict,
+                        modelLabel: turn.modelLabel,
+                        receiptToken: turn.receiptToken,
+                        citationsChecked: turn.citationsChecked,
+                        citationsMined: turn.citationsMined,
+                        sources: turn.sources,
+                        toolTrace: turn.toolTrace
+                      },
+                      null,
+                      2
+                    )}</pre>
+                  </div>
                 {/if}
-              </div>
 
-              {#if rView === 'app'}
-                <div in:fade={crispFade(140)}>
-                  <McpAppFrame
-                    resourceUri={turn.mcpApp?.resourceUri || mcpAppResourceUri}
-                    {turn}
-                    {marketEnabled}
-                    {theme}
-                    focused={isFocused}
-                    onFocus={() => (activeTurnId = turn.id)}
-                    {onOpenMemory}
-                    {onInspectReceipt}
-                    onRememberFact={rememberFromMcpApp}
-                    {onAskMarket}
-                    onCopyReceipt={(tok) => void copyText(`receipt: ${tok}`, 'Receipt')}
-                    onProtocolEvent={appendProtocolTrace}
-                  />
+                <div class="bubble-format-bar">
+                  {#if rView === 'cli'}
+                    <button
+                      type="button"
+                      class="bf-btn bf-copy"
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        void copyText(buildCliMarkdownPreview(turn), 'CLI markdown')
+                      }}
+                    >
+                      Copy
+                    </button>
+                    <span class="bf-sep" aria-hidden="true">·</span>
+                  {/if}
+                  <div class="bf-group" role="group" aria-label="Answer preview format">
+                    <button
+                      type="button"
+                      class="bf-btn"
+                      class:on={rView === 'app'}
+                      aria-pressed={rView === 'app'}
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        setRenderView(turn.id, 'app')
+                      }}
+                    >
+                      MCP App
+                    </button>
+                    <span class="bf-sep" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      class="bf-btn"
+                      class:on={rView === 'cli'}
+                      aria-pressed={rView === 'cli'}
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        setRenderView(turn.id, 'cli')
+                      }}
+                    >
+                      CLI Markdown
+                    </button>
+                    <span class="bf-sep" aria-hidden="true">·</span>
+                    <button
+                      type="button"
+                      class="bf-btn"
+                      class:on={rView === 'json'}
+                      aria-pressed={rView === 'json'}
+                      onclick={(e) => {
+                        e.stopPropagation()
+                        setRenderView(turn.id, 'json')
+                      }}
+                    >
+                      Raw JSON
+                    </button>
+                  </div>
                 </div>
-              {:else if rView === 'cli'}
-                <div
-                  class="cli-preview"
-                  data-testid="cli-markdown-preview"
-                  in:fade={crispFade(140)}
-                  onclick={() => (activeTurnId = turn.id)}
-                  role="presentation"
-                >
-                  <pre class="mono">{buildCliMarkdownPreview(turn)}</pre>
-                </div>
-              {:else}
-                <div
-                  class="cli-preview"
-                  data-testid="raw-json-preview"
-                  in:fade={crispFade(140)}
-                  onclick={() => (activeTurnId = turn.id)}
-                  role="presentation"
-                >
-                  <pre class="mono">{JSON.stringify(
-                    {
-                      grounded: turn.grounded,
-                      verdict: turn.verdict,
-                      modelLabel: turn.modelLabel,
-                      receiptToken: turn.receiptToken,
-                      citationsChecked: turn.citationsChecked,
-                      citationsMined: turn.citationsMined,
-                      sources: turn.sources,
-                      toolTrace: turn.toolTrace
-                    },
-                    null,
-                    2
-                  )}</pre>
-                </div>
-              {/if}
+              </div>
             </div>
           {/each}
 
@@ -840,10 +876,6 @@
   .seg button:active {
     transform: scale(0.97);
   }
-  .seg-sm button {
-    padding: 0.14rem 0.45rem;
-    font-size: 11px;
-  }
   .seg button.on {
     background: var(--surf);
     color: var(--ink);
@@ -973,17 +1005,20 @@
     display: block;
     margin-top: 0.25rem;
   }
-  .turn-view-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
+  .assistant-bubble {
+    position: relative;
+    width: 100%;
+    max-width: 88%;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 10px 10px 10px 2px;
+    transition: border-color 160ms var(--ease);
+  }
+  .assistant-bubble.focused {
+    border-color: var(--line2);
   }
   .cli-preview {
-    background: var(--code-bg);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    padding: 0.75rem 0.9rem;
+    padding: 0.65rem 0.85rem 0.25rem;
     overflow-x: auto;
   }
   .cli-preview pre {
@@ -992,7 +1027,55 @@
     line-height: 1.5;
     white-space: pre-wrap;
     word-break: break-word;
-    color: var(--code-ink);
+    color: var(--ink);
+  }
+  .bubble-format-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.32rem;
+    padding: 0.08rem 0.8rem 0.42rem;
+    opacity: 0.58;
+    transition: opacity 150ms var(--ease);
+  }
+  .assistant-bubble:hover .bubble-format-bar,
+  .assistant-bubble:focus-within .bubble-format-bar {
+    opacity: 0.94;
+  }
+  .bf-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.28rem;
+  }
+  .bf-btn {
+    background: none;
+    border: 0;
+    padding: 1px 2px;
+    font-family: var(--sans);
+    font-size: 10.5px;
+    font-weight: 400;
+    color: var(--mut);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 130ms var(--ease);
+  }
+  .bf-btn:hover {
+    color: var(--ink);
+  }
+  .bf-btn.on {
+    color: var(--ink2);
+    font-weight: 600;
+  }
+  .bf-sep {
+    font-size: 10px;
+    color: var(--mut);
+    opacity: 0.45;
+    user-select: none;
+  }
+  @media (max-width: 640px) {
+    .assistant-bubble {
+      max-width: 100%;
+    }
   }
   .chat-composer {
     display: flex;

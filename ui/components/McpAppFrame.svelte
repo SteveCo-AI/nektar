@@ -67,7 +67,7 @@
   let iframeEl = $state<HTMLIFrameElement | null>(null)
   let appHtml = $state('')
   let loadError = $state('')
-  let frameHeight = $state(172)
+  let frameHeight = $state(68)
   let guestReady = $state(false)
   let initializedAt = 0
 
@@ -227,7 +227,11 @@
     void loadMcpAppResource(resourceUri)
       .then((html) => {
         if (!alive) return
-        appHtml = html
+        const initialTheme = theme === 'light' ? 'light' : 'dark'
+        appHtml = html.replace(
+          '<html lang="en">',
+          `<html lang="en" data-theme="${initialTheme}" class="${initialTheme}">`
+        )
       })
       .catch((err) => {
         if (!alive) return
@@ -274,19 +278,13 @@
 <style>
   .mcp-host-wrap {
     position: relative;
-    border-radius: 12px;
-    border: 1px solid transparent;
-    transition: border-color 160ms var(--ease), box-shadow 180ms var(--ease);
-  }
-  .mcp-host-wrap.focused {
-    border-color: var(--line2);
+    width: 100%;
   }
   .mcp-app-frame {
     display: block;
     width: 100%;
     border: 0;
-    border-radius: 11px;
-    background: var(--bg-deep);
+    background: transparent;
     color-scheme: inherit;
     overflow: hidden;
     opacity: 0.01;
@@ -302,10 +300,9 @@
   }
   .mcp-loading,
   .mcp-err {
-    background: var(--bg-deep);
-    border: 1px solid var(--line);
-    border-radius: 11px;
-    padding: 0.9rem 1rem;
+    background: transparent;
+    border: 0;
+    padding: 0.6rem 0.85rem;
   }
   .mcp-skeleton {
     position: relative;

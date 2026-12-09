@@ -244,8 +244,13 @@ func TestRetractionContradictionOnRevisionAndInstanceDAG(t *testing.T) {
 	if err := VerifyInstanceDAG(idag); err != nil {
 		t.Fatalf("VerifyInstanceDAG failed: %v", err)
 	}
-	// Tamper vertex leaf -> VerifyInstanceDAG MUST reject!
-	idag.Vertices[0].Leaf = "00" + idag.Vertices[0].Leaf[2:]
+	// Tamper vertex leaf deterministically (never a no-op if leaf already starts with "00") -> VerifyInstanceDAG MUST reject!
+	origLeaf := idag.Vertices[0].Leaf
+	flipped := "0"
+	if len(origLeaf) > 0 && origLeaf[0] == '0' {
+		flipped = "1"
+	}
+	idag.Vertices[0].Leaf = flipped + origLeaf[1:]
 	if err := VerifyInstanceDAG(idag); err == nil {
 		t.Fatal("expected VerifyInstanceDAG to reject tampered vertex leaf")
 	}

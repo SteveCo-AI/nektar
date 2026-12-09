@@ -823,7 +823,13 @@ body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI'
 .st .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
 .st.green{color:var(--ok)}.st.amber{color:var(--amber)}.st.red{color:var(--bad)}
 .ans{margin:.9rem 0;font-size:1.08rem;line-height:1.72;color:var(--ink)}
-.vword{border-bottom:1.5px dotted var(--amber);padding-bottom:1px}
+.vword{border-bottom:1.5px dotted var(--amber);padding-bottom:1px;cursor:pointer}
+.vword.hl{background:var(--amber-soft)}
+.src-list{display:grid;gap:.55rem;margin-top:.85rem}
+.src-card{padding:.65rem .8rem;background:var(--bg);border:1px solid var(--line);border-radius:8px;font-size:.83rem;transition:border-color .18s,background .18s}
+.src-card.hl{border-color:var(--amber);background:var(--amber-soft)}
+.src-hd{display:flex;align-items:center;justify-content:space-between;gap:.5rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.78rem;color:var(--ink2)}
+.src-snip{margin:.35rem 0 0;color:var(--mut);line-height:1.45}
 .glue{transition:opacity .18s}.dim .glue{opacity:.22}
 .xray{float:right;font-size:.82rem;color:var(--mut);cursor:pointer;display:inline-flex;align-items:center;gap:.35rem}
 .xray input{accent-color:var(--amber);margin:0}
@@ -859,14 +865,42 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
     for (const sp of spans){
       if (sp.start < pos || sp.end > ans.length) continue;
       if (sp.start > pos) html += '<span class="glue">' + esc(ans.slice(pos, sp.start)) + '</span>';
-      html += '<span class="vword">' + esc(ans.slice(sp.start, sp.end)) + '</span>';
+      const ci = sp.sourceIndex || '';
+      html += '<span class="vword" data-cite="' + esc(ci) + '">' + esc(ans.slice(sp.start, sp.end)) + '</span>';
       pos = sp.end;
     }
     if (pos < ans.length) html += '<span class="glue">' + esc(ans.slice(pos)) + '</span>';
     return html;
   }
-  async function runVerify(){
-    const tok = input.value.trim().replace(/^#/, '');
+  function parseHashTokenAndCite(){
+    const qCite = new URLSearchParams(window.location.search).get('cite');
+    let raw = window.location.hash && window.location.hash.length > 1 ? decodeURIComponent(window.location.hash.slice(1)) : '';
+    let cite = qCite || '';
+    if (raw.includes('#cite-')) {
+      const parts = raw.split('#cite-');
+      raw = parts[0];
+      if (!cite && parts[1]) cite = parts[1];
+    } else if (raw.includes('&cite=')) {
+      const parts = raw.split('&cite=');
+      raw = parts[0];
+      if (!cite && parts[1]) cite = parts[1];
+    }
+    return { token: raw.trim(), cite: String(cite || '').replace(/[^0-9]/g, '') };
+  }
+  function focusCite(idx){
+    if (!idx) return;
+    document.querySelectorAll('.src-card.hl,.vword.hl').forEach(el => el.classList.remove('hl'));
+    document.querySelectorAll('.vword[data-cite="' + idx + '"]').forEach(el => el.classList.add('hl'));
+    const card = document.getElementById('cite-' + idx);
+    if (card) {
+      card.classList.add('hl');
+      card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }
+  async function runVerify(initialCite){
+    let tok = input.value.trim().replace(/^#/, '');
+    if (tok.includes('#cite-')) tok = tok.split('#cite-')[0].trim();
+    if (tok.includes('&cite=')) tok = tok.split('&cite=')[0].trim();
     if (!tok.startsWith('nektarr1.') && !tok.startsWith('nektarx1.')) {
       out.style.display = 'block';
       out.innerHTML = '<span class="st red"><span class="dot"></span>Invalid token</span><p class="meta">Expected a <code>nektarr1.*</code> Memory Receipt or <code>nektarx1.*</code> Box Receipt.</p>';
@@ -889,14 +923,26 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       const lbl = v === 'green' ? 'Verified · Anchored' : (v === 'amber' ? 'Verified · Local' : 'Unverified');
       const ans = data.receipt && data.receipt.answer ? data.receipt.answer : '';
       const hasSpans = Array.isArray(data.verifiedSpans) && data.verifiedSpans.length > 0;
+      const srcs = Array.isArray(data.sources) ? data.sources : [];
+      let srcHtml = '';
+      if (srcs.length) {
+        srcHtml = '<div class="src-list">' + srcs.map(s => {
+          const idx = s.index || '';
+          const tag = s.settled ? 'anchored' : (s.anchorTxid ? 'broadcast' : 'signed');
+          return '<div class="src-card" id="cite-' + esc(idx) + '"><div class="src-hd"><span>[' + esc(idx) + '] ' + esc(s.shard + '#' + s.seq) + (s.label ? ' · ' + esc(s.label) : '') + '</span><span>' + esc(tag) + '</span></div>' + (s.snippet ? '<p class="src-snip">' + esc(s.snippet) + '</p>' : '') + '</div>';
+        }).join('') + '</div>';
+      }
       out.innerHTML = (hasSpans ? '<label class="xray"><input type="checkbox" id="xr"> Dim AI phrasing</label>' : '') +
         '<span class="st ' + v + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
         (ans ? '<p class="ans" id="ans">' + renderDotted(ans, data.verifiedSpans) + '</p>' : '') +
+        srcHtml +
         '<p class="meta">' + esc(data.citationsChecked || 0) + ' citations checked · ' + esc(data.citationsMined || 0) + ' anchored' + (data.reason ? ' · ' + esc(data.reason) : '') + '</p>' +
         '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';
       const xr = document.getElementById('xr');
       const ansEl = document.getElementById('ans');
       if (xr && ansEl) xr.addEventListener('change', () => ansEl.classList.toggle('dim', xr.checked));
+      out.querySelectorAll('.vword[data-cite]').forEach(el => el.addEventListener('click', () => focusCite(el.dataset.cite)));
+      if (initialCite) focusCite(initialCite);
     } catch (e) {
       out.innerHTML = '<span class="st red"><span class="dot"></span>Verification error</span><p class="meta">' + esc(e.message || e) + '</p>';
     }
@@ -945,16 +991,18 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       verifyBundleFile(e.dataTransfer.files[0]);
     }
   });
-  document.getElementById('btn').addEventListener('click', runVerify);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runVerify(); });
-  if (window.location.hash && window.location.hash.length > 1) {
-    input.value = decodeURIComponent(window.location.hash.slice(1));
-    runVerify();
+  document.getElementById('btn').addEventListener('click', () => runVerify(''));
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') runVerify(''); });
+  const initParsed = parseHashTokenAndCite();
+  if (initParsed.token) {
+    input.value = initParsed.token;
+    runVerify(initParsed.cite);
   }
   window.addEventListener('hashchange', function(){
-    if (window.location.hash.length > 1) {
-      input.value = decodeURIComponent(window.location.hash.slice(1));
-      runVerify();
+    const nextParsed = parseHashTokenAndCite();
+    if (nextParsed.token) {
+      input.value = nextParsed.token;
+      runVerify(nextParsed.cite);
     }
   });
 })();

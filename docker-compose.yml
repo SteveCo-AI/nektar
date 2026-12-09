@@ -1,10 +1,10 @@
 # Nektar v0.1 Default Kit — Pure-Go Nektar Node + Local Private-Safe Multilingual bge-m3 (Ollama)
 #
-# Quickstart (Testnet default on http://127.0.0.1:18430):
+# Quickstart (Mainnet default on http://127.0.0.1:18420):
 #   docker compose up -d
 #
-# Mainnet (isolated volume on http://127.0.0.1:18420):
-#   NEKTAR_NETWORK=main NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND NEKTAR_PORT=18420 docker compose up -d
+# Testnet sandbox (isolated volume on http://127.0.0.1:18430):
+#   NEKTAR_NETWORK=testnet NEKTAR_PORT=18430 docker compose up -d
 #
 # Privacy:
 #   - `ollama` stays strictly on the internal Docker bridge (never exposed on 0.0.0.0).

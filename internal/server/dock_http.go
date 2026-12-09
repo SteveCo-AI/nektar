@@ -25,36 +25,71 @@ func (a *App) registerDockAndLaunchRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /v1/dock/detect", a.withAuth(http.HandlerFunc(a.handleDockDetect)))
 	mux.Handle("POST /v1/dock/apply", a.withOperatorAuth(http.HandlerFunc(a.handleDockApply)))
 	mux.Handle("POST /v1/dock/probe", a.withAuth(http.HandlerFunc(a.handleDockProbe)))
+	mux.Handle("POST /v1/dock/verify", a.withAuth(http.HandlerFunc(a.handleDockVerify)))
 	mux.Handle("GET /v1/hubs", a.withAuth(http.HandlerFunc(a.handleHubsDirectory)))
+}
+
+func (a *App) detectDockClientsWithActivity(home, base string) []dock.ClientStatus {
+	exePath, _ := os.Executable()
+	if isGoTestBinary(exePath) {
+		exePath = ""
+	}
+	clients := dock.DetectAllWithOptions(dock.DetectOptions{
+		Home:         home,
+		ExpectedExe:  exePath,
+		CheckMarket:  exePath != "",
+		ExpectMarket: a.MarketEnabled(),
+	})
+	var act map[string]ClientActivity
+	if a.toolbox != nil && a.toolbox.activity != nil {
+		act = a.toolbox.activity.Snapshot()
+	}
+	for i := range clients {
+		if clients[i].ID == "open-webui" && base != "" {
+			clients[i].Note = strings.TrimRight(base, "/") + "/mcp"
+		}
+		if aRec, ok := act[clients[i].ID]; ok {
+			clients[i].LastSeenAt = aRec.LastSeenAt
+			clients[i].LastTool = aRec.LastTool
+			clients[i].Calls = aRec.Calls
+			if (clients[i].Docked || clients[i].Health == "skill_only") && len(clients[i].Issues) == 0 {
+				clients[i].Docked = true
+				clients[i].Health = "verified"
+			}
+		}
+	}
+	return clients
 }
 
 func (a *App) handleDockDetect(w http.ResponseWriter, r *http.Request) {
 	home, _ := os.UserHomeDir()
 	base := requestBaseURL(r)
-	clients := dock.DetectAll(home)
+	clients := a.detectDockClientsWithActivity(home, base)
 	detectedCount := 0
 	dockedCount := 0
+	needsRepairCount := 0
 	for i := range clients {
-		if clients[i].ID == "open-webui" && base != "" {
-			clients[i].Note = strings.TrimRight(base, "/") + "/mcp"
-		}
 		if clients[i].Detected {
 			detectedCount++
 		}
 		if clients[i].Docked {
 			dockedCount++
 		}
+		if clients[i].Health == "needs_repair" || clients[i].Health == "disabled" {
+			needsRepairCount++
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"clients":        clients,
-		"detectedCount":  detectedCount,
-		"dockedCount":    dockedCount,
-		"containerMode":  IsContainerEnv(),
-		"mcpUrl":         base + "/mcp",
-		"openaiProxy":    base + "/v1/proxy/openai/v1",
-		"anthropicProxy": base + "/v1/proxy/anthropic",
-		"a2aCard":        base + "/.well-known/agent.json",
-		"samplePrompt":   "Remember that our production Postgres database runs version 16 on port 5432, then recall it with a verified receipt.",
+		"clients":          clients,
+		"detectedCount":    detectedCount,
+		"dockedCount":      dockedCount,
+		"needsRepairCount": needsRepairCount,
+		"containerMode":    IsContainerEnv(),
+		"mcpUrl":           base + "/mcp",
+		"openaiProxy":      base + "/v1/proxy/openai/v1",
+		"anthropicProxy":   base + "/v1/proxy/anthropic",
+		"a2aCard":          base + "/.well-known/agent.json",
+		"samplePrompt":     "Remember that our production Postgres database runs version 16 on port 5432, then recall it with a verified receipt.",
 	})
 }
 
@@ -66,8 +101,11 @@ func (a *App) handleDockApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var in struct {
-		Client    string `json:"client"` // "auto" | client id
-		Uninstall bool   `json:"uninstall"`
+		Client       string `json:"client"` // "auto" | client id
+		Uninstall    bool   `json:"uninstall"`
+		DisableHooks bool   `json:"disableHooks"`
+		NativeSlot   bool   `json:"nativeSlot"`
+		PinExe       bool   `json:"pinExe"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -89,6 +127,9 @@ func (a *App) handleDockApply(w http.ResponseWriter, r *http.Request) {
 		LiveURL:      base,
 		Token:        a.cfg.APIToken,
 		EnableMarket: a.MarketEnabled(),
+		DisableHooks: in.DisableHooks,
+		NativeSlot:   in.NativeSlot,
+		PinExe:       in.PinExe,
 		Uninstall:    in.Uninstall,
 	}, []string{targetID})
 
@@ -107,7 +148,7 @@ func (a *App) handleDockApply(w http.ResponseWriter, r *http.Request) {
 		"updated":  updated,
 		"errors":   errs,
 		"results":  results,
-		"clients":  dock.DetectAll(home),
+		"clients":  a.detectDockClientsWithActivity(home, base),
 		"nextStep": "Restart your docked AI app (Claude, Codex, Hermes, OpenClaw, Cursor, VS Code…) to load Nektar, then try the sample prompt.",
 	})
 }
@@ -118,7 +159,11 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 	if _, err := a.mem.EnsureWelcome(ctx); err != nil {
 		log.Printf("server: dock probe ensure welcome: %v", err)
 	}
-	shouldAutoAnchor := a.mem.Chain() != nil && a.mem.Chain().WalletMode() != "client" && a.mem.Chain().BalanceSats() > 0
+	// Keep Mainnet strictly read-only on probe (never spend real sats or trigger desktop prompts during a health check).
+	shouldAutoAnchor := a.mem.Chain() != nil &&
+		a.mem.Chain().Network() != "main" &&
+		a.mem.Chain().WalletMode() != "client" &&
+		a.mem.Chain().BalanceSats() > 0
 	if shouldAutoAnchor {
 		if _, err := a.mem.AnchorShard(ctx, "welcome"); err != nil {
 			log.Printf("server: dock probe anchor welcome: %v", err)
@@ -137,13 +182,23 @@ func (a *App) handleDockProbe(w http.ResponseWriter, r *http.Request) {
 		shards, items, _ = a.mem.RecallAllShards(ctx, recallIn)
 	}
 
+	exePath, _ := os.Executable()
+	netName := ""
+	if a.mem.Chain() != nil {
+		netName = a.mem.Chain().Network()
+	}
+	stdioRes := runStdioMCPProbe(ctx, exePath, netName, a.cfg.DataDir, a.MarketEnabled())
 	out := map[string]any{
-		"ok":           true,
+		"ok":           stdioRes.OK,
 		"shards":       shards,
 		"count":        len(items),
-		"network":      a.mem.Chain().Network(),
+		"network":      netName,
+		"stdio":        stdioRes,
 		"truthNote":    reasoning.TruthNote,
 		"samplePrompt": "Remember that our production Postgres database runs version 16 on port 5432, then recall it with a verified receipt.",
+	}
+	if a.toolbox != nil && a.toolbox.activity != nil {
+		out["clientActivity"] = a.toolbox.activity.Snapshot()
 	}
 	// Run a real live groundedAnswer + verifyReceipt check so users immediately experience Magic Moment #1!
 	if len(items) > 0 {
@@ -158,7 +213,10 @@ func (a *App) attachDockProbeReceipt(ctx context.Context, cc CallerContext, firs
 	if idx := strings.Index(snippet, ". "); idx > 0 {
 		snippet = snippet[:idx+1]
 	}
-	autoAnchor := a.mem.Chain() != nil && a.mem.Chain().WalletMode() != "client" && a.mem.Chain().BalanceSats() > 0
+	autoAnchor := a.mem.Chain() != nil &&
+		a.mem.Chain().Network() != "main" &&
+		a.mem.Chain().WalletMode() != "client" &&
+		a.mem.Chain().BalanceSats() > 0
 	gaIn := memory.GroundedAnswerInput{
 		AutoAnchor:           autoAnchor,
 		AllowUnanchoredDraft: first.AnchorState == "unanchored",

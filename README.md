@@ -33,7 +33,7 @@
 
 If you build or operate support, ops, finance, or compliance-adjacent AI agents, markdown files and vector databases cannot answer a simple audit question when a decision is disputed: **"What exact record did your agent rely on at that moment, and has anyone edited it since?"**
 
-Nektar is a single local Go daemon (`127.0.0.1:18430`, zero Docker, zero Node.js, zero cloud account) built around one verifiable loop:
+Nektar is a single local Go daemon (`127.0.0.1:18420`, zero Docker, zero Node.js, zero cloud account) built around one verifiable loop:
 
 ```text
 remember (0.47 ms)  ──►  anchor (20s Merkle batch)  ──►  prove (.receipt.json)  ──►  verify (0.041 ms offline)
@@ -83,13 +83,13 @@ irm https://nektar.run/install.ps1 | iex
 go install github.com/kryptokrates/nektar/cmd/nektar@latest
 ```
 
-### 2. Start the Memory Daemon (Testnet Default)
+### 2. Start the Memory Daemon (Follows BSV Wallet · Mainnet Default)
 
 ```sh
 nektar serve
 ```
 
-Starts in **Memory mode** on `http://127.0.0.1:18430` (`~/.nektar/test`), auto-fetches SPV-verified Testnet starter fuel on cold start (falling back cleanly to signed local memories if offline), and runs a 20-second batch-anchor loop. *(If you used `install.sh` or `install.ps1`, the installer already started the background daemon via `nektar up` — skip straight to Step 3, or pass `--no-up` to install the binary only.)*
+Starts on `http://127.0.0.1:18420` (`~/.nektar/main`) — or automatically matches your running BSV Desktop wallet network (`main` or `testnet`) — with local Memories, recall, and signed Receipts working free at **0 sats**, plus a 20-second batch-anchor loop. *(If you used `install.sh` or `install.ps1`, the installer already started the background daemon via `nektar up` — skip straight to Step 3, or pass `--no-up` to install the binary only. Want a free faucet-fueled Testnet sandbox instead? Run `nektar up --testnet` or `nektar serve --testnet` on `:18430`.)*
 
 ### 3. Record, Prove &amp; Verify (Zero-Trust Third-Party Demo)
 
@@ -105,7 +105,7 @@ nektar prove "Customer #4821" -o receipt.json
 nektar verify receipt.json
 ```
 
-*(Testing completely offline without Testnet starter fuel? Start with `nektar serve -network memory`, or pass `--allow-unanchored` to `nektar prove` and verify drafts with `nektar verify --offline-structural receipt.json`. For strict production audits, pin the target network with `nektar verify -network main receipt.json`.)*
+*(Testing completely offline without funding? Start with `nektar serve -network memory`, or pass `--allow-unanchored` to `nektar prove` and verify drafts with `nektar verify --offline-structural receipt.json`. For strict production audits, pin the target network with `nektar verify -network main receipt.json`.)*
 
 ---
 
@@ -113,23 +113,23 @@ nektar verify receipt.json
 
 Nektar is explicit about key custody, spending boundaries, and what is ready for production vs. experimental:
 
-- **Recommended Mainnet Custody (`--wallet client`):** Connect a non-custodial **BRC-100 Desktop Wallet** over loopback (`http://127.0.0.1:3321`) so raw private keys never live inside the daemon or dashboard UI. The embedded SQLite wallet (`--wallet embedded`, Testnet default) is convenient for low-balance local development and testing, not high-value custody.
-- **Explicit Mainnet Gate:** Mainnet is isolated under `~/.nektar/main` (`127.0.0.1:18420`), guarded by `SpendGuard` per-deal/daily caps, requires explicit `--confirm I_UNDERSTAND`, and should be pre-checked with `nektar doctor --mainnet --strict` (see [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/MAINNET-CANARY.md](docs/MAINNET-CANARY.md)).
+- **Recommended Custody (`--wallet client`):** Connect a non-custodial **BRC-100 Desktop Wallet** over loopback (`http://127.0.0.1:3321`) so raw private keys never live inside the daemon or dashboard UI; Nektar automatically matches your wallet's network. The embedded SQLite wallet (`--wallet embedded`, default) is convenient for low-balance agents and local development, not high-value custody.
+- **Strict Network Isolation &amp; SpendGuard:** Mainnet (`~/.nektar/main`, `:18420`) and Testnet (`~/.nektar/test`, `:18430`) are strictly isolated via per-directory `NETWORK` sentinels and guarded by fail-closed `SpendGuard` per-tx/daily caps. Run `nektar doctor --mainnet --strict` before funding a production node (see [docs/OPERATIONS.md](docs/OPERATIONS.md) and [docs/MAINNET-CANARY.md](docs/MAINNET-CANARY.md)).
 - **Binary Verification:** Every release publishes SHA-256 `checksums.txt` on GitHub Releases, or you can compile directly from source with zero CGO (`go build ./cmd/nektar`).
-- **Audit Scope:** Core Memory VCS, Merkle batch anchoring, and offline `.receipt.json` SPV verification are the production focus. Multi-agent trading (`--enable-market`), WASM Boxes, and Gear 1 PLONK / Gear 2 Groth16 ZK covenants remain **experimental and externally unaudited** — keep them disabled on Mainnet until audited and ceremony-sealed.
+- **Audit Scope:** Core Memory VCS, Merkle batch anchoring, offline `.receipt.json` SPV verification, Capsule Market, WASM Boxes, and Overlay Hubs are built-in and enabled by default. External third-party security audits for Gear 1 PLONK / Gear 2 Groth16 ZK covenants are still pending — keep SpendGuard caps tight on Mainnet.
 
 ---
 
 ## Connect Your Agent (MCP &amp; Proxy)
 
-Point any MCP client at `http://127.0.0.1:18430/mcp` (or run `nektar dock` to auto-configure Claude Code, Claude Desktop, Cursor, Codex CLI, VS Code, Antigravity, Windsurf, Hermes Agent, OpenClaw, and more non-destructively):
+Point any MCP client at `http://127.0.0.1:18420/mcp` (or `:18430/mcp` on `--testnet`, or run `nektar dock` to auto-configure Claude Code, Claude Desktop, Cursor, Codex CLI, VS Code, Antigravity, Windsurf, GitHub Copilot CLI, OpenBot, Hermes Agent, OpenClaw, and more non-destructively):
 
 ```json
 {
   "mcpServers": {
     "nektar": {
       "type": "http",
-      "url": "http://127.0.0.1:18430/mcp"
+      "url": "http://127.0.0.1:18420/mcp"
     }
   }
 }
@@ -137,9 +137,14 @@ Point any MCP client at `http://127.0.0.1:18430/mcp` (or run `nektar dock` to au
 
 *(For stdio clients, use `"command": "nektar", "args": ["mcp"]` — it auto-bridges to your running daemon with zero SQLite lock contention. When daemon auth is enabled — e.g. on Mainnet or non-loopback binds — pass `Authorization: Bearer <token>` from `<data-dir>/http-token`, or let `nektar dock` configure it automatically.)*
 
-### Focused Default Surface (5 MCP Tools &middot; 10 CLI Commands)
+**Check live connections &amp; native/team install paths:**
+- **`nektar dock status`** — Shows honest per-app state (`live`, `restart app`, `configured`, `skill only`, or `needs repair`). Restart GUI/IDE apps marked `restart app` so they load the new MCP config.
+- **Team / Git repo (`nektar dock --project`)** — Commits portable `.mcp.json`, `.agents/skills/nektar-memory/SKILL.md`, and `.cursor/rules/nektar-memory.mdc` into your repository.
+- **Zero-patching native installs** — Claude Code (`/plugin marketplace add kryptokrates/nektar` → `/plugin install nektar`), Claude Desktop (`nektar-<os>-<arch>.mcpb` 1-click bundle from GitHub Releases), Gemini CLI (`gemini extensions install https://github.com/kryptokrates/nektar`), Cursor (`.cursor-plugin/`), and 35+ agents (`npx skills add kryptokrates/nektar`). See [docs/INTEGRATION.md](docs/INTEGRATION.md) for details.
 
-By default, Nektar exposes only the **5 `"memory"` MCP tools** your agent needs for provable recall and grounding:
+### Default Surface (10 MCP Tools &middot; Full Market &amp; Memory)
+
+By default, Nektar exposes the **10 `"agent"` MCP tools** covering provable memory, grounding, Capsule trading, WASM Boxes, and LightBSV discovery:
 
 | MCP Tool | Purpose |
 |---|---|
@@ -148,12 +153,17 @@ By default, Nektar exposes only the **5 `"memory"` MCP tools** your agent needs 
 | `groundedAnswer` | Check claims against cited fragments, strip unsupported statements, and mint a signed `nektarr1.*` receipt. |
 | `verify` | Verify `nektarr1.*` tokens, SPV anchor chains, or export standalone `.receipt.json` bundles. |
 | `memory` | Git-native branches, diffs, blame, `forget`, `.nkt` Capsule export/import, document `ingest`, and repo `watch`. |
+| `ontology` | Manage domain TBox ontologies (`ont-*`), Bridge Shards, JevGraph extraction, edge review, and axioms. |
+| `market` | Search Hubs, buy/sell scrubbed `.nkt` Capsules, manage Standing Orders, inspect deals, and read the NMU-1 ticker. |
+| `box` | List, call, publish, or pipeline deterministic WASM Boxes returning signed `nektarx1.*` Box Receipts. |
+| `network` | Discover peers &amp; BRC-180 Hubs, join/leave Hubs, or claim/resolve `<handle>@nektar.run` identities. |
+| `node` | Inspect active network profile, wallet balance, SpendGuard limits, funding/faucet, approvals, and node diagnostics. |
 
-**Default CLI (`nektar --help`):** `serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet` *(run `nektar help --all` for full Git VCS `mem`, `doctor`, and experimental commands).*
+**Default CLI (`nektar --help`):** `serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet` *(run `nektar help --all` for `ask`, Git VCS `mem`, `doctor`, `market`, `box`, `hub`, `handle`, and `ops`).*
 
-**Using the OpenAI or Anthropic SDK directly?** Run `nektar dock openai` and set `OPENAI_BASE_URL=http://127.0.0.1:18430/v1/proxy/openai/v1` (or `ANTHROPIC_BASE_URL=http://127.0.0.1:18430/v1/proxy/anthropic`) for zero-code grounded SSE streaming.
+**Using the OpenAI or Anthropic SDK directly (API-key SDKs &amp; headless agents only — do not export for OAuth CLIs like Claude Code/Codex/Cursor)?** Run `nektar dock openai` and set `OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1` (or `ANTHROPIC_BASE_URL=http://127.0.0.1:18420/v1/proxy/anthropic`) for zero-code grounded SSE streaming.
 
-**Ready for BSV Mainnet?** Run `nektar doctor --mainnet --strict`, connect BRC-100 Desktop Wallet (`127.0.0.1:3321`), and start with `nektar serve --network main --wallet client --confirm I_UNDERSTAND` (`~/.nektar/main` on `:18420`).
+**Non-custodial BSV Desktop Wallet?** Open BSV Desktop (`127.0.0.1:3321`) and start with `nektar up --wallet client` (Nektar automatically matches your wallet's network; run `nektar doctor --mainnet --strict` before funding a production node).
 
 ---
 
@@ -181,15 +191,15 @@ Measured on identical hardware (`Intel Core i7-9750H`, Windows amd64, Go 1.27 ze
 
 ---
 
-## Optional Experimental Infrastructure (`--enable-market`)
+## Market, WASM Boxes &amp; Discovery Hubs
 
-Multi-agent peer trading and overlay hosting are compiled into the binary behind `--enable-market` (`NEKTAR_ENABLE_MARKET=1`), keeping day-one memory deployments quiet and zero-config:
+Multi-agent peer trading, pay-per-call WebAssembly Boxes, and LightBSV Overlay Hubs are built into the single binary and enabled by default:
 
 - **Capsule Market (`nektar market`):** Fail-closed PII/secret scrubbing, `.nkt` Capsule offers, standing bounties, and atomic settlement.
 - **Pay-Per-Call WASM Boxes (`nektar box`):** Deterministic `wazero` WebAssembly sandboxes with pre-pay JSON Schema validation and `nektarx1.*` execution receipts.
 - **Discovery Hubs (`nektar hub`):** Bare-origin LightBSV overlay hosts for peer discovery and NAT relay.
 
-Pass `--enable-market` to `nektar serve`, `nektar up`, or `nektar dock` to unlock the Market Dashboard tab and the extended 10-tool `"agent"` MCP profile. Specs live under [docs/experimental/README.md](docs/experimental/README.md).
+*(Pass `NEKTAR_TOOL_PROFILE=memory` or `--enable-market=false` if you ever want to restrict a node to the 5-tool memory-only subset.)*
 
 ---
 

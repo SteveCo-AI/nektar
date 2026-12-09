@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,32 +29,29 @@ func cmdDock(args []string) error {
 			return cmdHook(args[1:])
 		case "mcp":
 			return cmdMCP(args[1:])
+		case "status":
+			return cmdDockStatus(args[1:])
 		}
 	}
 	fs := flag.NewFlagSet("dock", flag.ContinueOnError)
-	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|roo-code|continue|opencode|gemini|goose|codex|hermes|openclaw|open-webui|postman|proxy")
+	target := fs.String("client", "auto", "Target client(s): auto|claude|claude-desktop|antigravity|openai|cursor|windsurf|vscode|zed|cline|roo-code|continue|opencode|gemini|goose|codex|hermes|openclaw|copilot|openbot|open-webui|postman|proxy")
 	dry := fs.Bool("dry", false, "Preview changes without writing files")
 	dryRun := fs.Bool("dry-run", false, "Alias for -dry")
 	uninstall := fs.Bool("uninstall", false, "Remove Nektar entries cleanly while leaving sibling configs untouched")
+	noHooks := fs.Bool("no-hooks", false, "Keep MCP docked without installing lifecycle hooks (Claude/Codex/Cursor/Gemini)")
+	projectMode := fs.Bool("project", false, "Dock repo-scoped .mcp.json + .agents/skills + .cursor/rules in current (or specified) project directory")
+	nativeSlot := fs.Bool("native-slot", false, "OpenClaw: install exclusive plugins.slots.memory plugin instead of conflict-free mcp.servers")
+	pinExe := fs.Bool("pin-exe", false, "Write absolute executable path even when `nektar` is on PATH")
 	urlFlag := fs.String("url", "", "Override daemon HTTP base URL")
 	tokFlag := fs.String("token", "", "Override bearer token")
 	shardFlag := fs.String("shard", "", "Optional default shard hint for L0 proxy")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
-	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Pass --enable-market to docked MCP entries to expose experimental market/box tools")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Include --enable-market on docked MCP entries (enabled by default)")
 	posArgs, err := parseInterspersedFlags(fs, args)
 	if err != nil {
 		return err
-	}
-
-	var targets []string
-	if len(posArgs) > 0 {
-		for _, a := range posArgs {
-			targets = append(targets, strings.ToLower(strings.TrimSpace(a)))
-		}
-	} else {
-		targets = []string{strings.ToLower(strings.TrimSpace(*target))}
 	}
 
 	effNet := core.ResolveEffectiveNetwork(*netName, "")
@@ -80,17 +78,53 @@ func cmdDock(args []string) error {
 	}
 	home, _ := os.UserHomeDir()
 	mcpURL := liveURL + "/mcp"
-
 	dryMode := *dry || *dryRun
-	results := dock.Apply(dock.Options{
+	dockOpts := dock.Options{
 		Home:         home,
 		ExePath:      exePath,
 		LiveURL:      liveURL,
 		Token:        tok,
 		EnableMarket: *enableMarket,
+		DisableHooks: *noHooks,
+		NativeSlot:   *nativeSlot,
+		PinExe:       *pinExe,
 		Dry:          dryMode,
 		Uninstall:    *uninstall,
-	}, targets)
+	}
+
+	if *projectMode {
+		projectDir := ""
+		if len(posArgs) > 0 {
+			projectDir = posArgs[0]
+		}
+		res := dock.ApplyProject(projectDir, dockOpts)
+		results := []dock.ApplyResult{res}
+		if *asJSON {
+			return printJSON(map[string]any{
+				"project":   true,
+				"dry":       dryMode,
+				"uninstall": *uninstall,
+				"clients":   results,
+			})
+		}
+		printDockSummaryHeader(exePath, liveURL, liveInfo, dryMode, *uninstall)
+		printDockResults(results, home, dryMode, *uninstall)
+		if !*uninstall && !dryMode && res.Error == "" {
+			fmt.Println("\nCommit .mcp.json, .agents/skills/nektar-memory/SKILL.md, and .cursor/rules/nektar-memory.mdc so teammates get Nektar automatically.")
+		}
+		return nil
+	}
+
+	var targets []string
+	if len(posArgs) > 0 {
+		for _, a := range posArgs {
+			targets = append(targets, strings.ToLower(strings.TrimSpace(a)))
+		}
+	} else {
+		targets = []string{strings.ToLower(strings.TrimSpace(*target))}
+	}
+
+	results := dock.Apply(dockOpts, targets)
 
 	showProxy := false
 	for _, t := range targets {
@@ -179,7 +213,7 @@ func printDockProxyInstructions(liveURL, tok, shardFlag string) {
 		antHint = "nkt:" + tok + ":sk-ant-..."
 	}
 	fmt.Printf(`
-Zero-Code LLM Memory Proxy (works with ANY OpenAI/Anthropic agent):
+Zero-Code LLM Memory Proxy (for raw API-key SDKs & headless agents ONLY — do NOT export for OAuth CLIs like Claude Code/Codex/Cursor):
   export OPENAI_BASE_URL="%s/v1/proxy/openai/v1"
   export OPENAI_API_KEY="%s"
   export ANTHROPIC_BASE_URL="%s/v1/proxy/anthropic"
@@ -207,8 +241,10 @@ func printDockResults(results []dock.ApplyResult, home string, dry, uninstall bo
 	if len(results) == 0 {
 		fmt.Printf("  No AI clients auto-detected in %s.\n", home)
 		fmt.Println("  Pass an explicit app name: `nektar dock claude codex hermes antigravity openai openclaw cursor claude-desktop vscode proxy`")
+		fmt.Println("  Or dock this repo for your team: `nektar dock --project`")
 		return
 	}
+	var restartLabels []string
 	for _, r := range results {
 		state := "already docked"
 		if r.Error != "" {
@@ -219,14 +255,25 @@ func printDockResults(results []dock.ApplyResult, home string, dry, uninstall bo
 				state = "would update"
 			case uninstall:
 				state = "removed"
+			case r.Client == "openbot":
+				state = "skill installed · import MCP in app"
 			default:
 				state = "docked ✓"
 			}
+		} else if r.Client == "openbot" && !uninstall {
+			state = "skill installed · import MCP in app"
 		}
-		fmt.Printf("  [%-14s] %-16s (%s)\n", tierDisplayName(r.Level), r.Label, state)
+		if r.RequiresRestart && !uninstall && !dry && r.Error == "" && r.Client != "openbot" {
+			state += " · restart app"
+			restartLabels = append(restartLabels, r.Label)
+		}
+		fmt.Printf("  [%-14s] %-18s (%s)\n", tierDisplayName(r.Level), r.Label, state)
 		for _, n := range r.Notes {
 			fmt.Printf("                    %s\n", n)
 		}
+	}
+	if len(restartLabels) > 0 {
+		fmt.Printf("\n  ↻ Restart required for GUI/IDE apps to reload MCP config: %s\n", strings.Join(restartLabels, ", "))
 	}
 }
 
@@ -234,6 +281,13 @@ func printDockProbe(probe map[string]any) {
 	switch {
 	case probe != nil && probe["ok"] == true:
 		fmt.Printf("\nLive probe: ✓ PASS — recalled %v fragment(s) in %vms (shards=%v)\n", probe["count"], probe["ttfcMs"], probe["shards"])
+		if stdio, ok := probe["stdio"].(map[string]any); ok && stdio["skipped"] != true {
+			if stdio["ok"] == true {
+				fmt.Printf("  stdio MCP: ✓ %v tools in %vms (%v)\n", stdio["toolCount"], stdio["handshakeMs"], stdio["groundedAppUri"])
+			} else if errMsg, _ := stdio["error"].(string); errMsg != "" {
+				fmt.Printf("  stdio MCP: ✗ %s\n", errMsg)
+			}
+		}
 		if tok, _ := probe["receiptToken"].(string); tok != "" {
 			verdict, _ := probe["verdict"].(string)
 			verifyURL, _ := probe["verifyUrl"].(string)
@@ -245,47 +299,129 @@ func printDockProbe(probe map[string]any) {
 	case probe != nil:
 		fmt.Printf("\nLive probe: ! WARN — daemon reachable but probe failed: %v\n", probe["note"])
 	default:
-		fmt.Println("\nLive probe: • daemon not running yet — start with `nektar up` (or `nektar up --network main --confirm I_UNDERSTAND`)")
+		fmt.Println("\nLive probe: • daemon not running yet — start with `nektar up`")
 	}
 }
 
 var receiptRe = regexp.MustCompile(`nektarr1\.[a-zA-Z0-9_-]{20,}`)
 
-// cmdHook provides native zero-Node.js Claude Code / Codex hooks:
-//   - `nektar hook session-start`: prints verified memory summary to stdout
-//   - `nektar hook prefetch`: reads user prompt from stdin, recalls matching fragments
-//   - `nektar hook verify-receipt [--codex]`: extracts any nektarr1.* token and blocks once on invalid/red receipts
+// cmdHook provides native zero-Node.js lifecycle hooks across Claude Code, Codex CLI, Cursor, and Gemini CLI:
+//   - `nektar hook session-start [--client claude|codex|gemini]`: prints verified memory summary to stdout
+//   - `nektar hook prefetch [--client auto|claude|codex|cursor|gemini]`: recalls matching fragments (<=250ms fail-open; prints {"continue":true} for Cursor)
+//   - `nektar hook verify-receipt [--client auto|claude|codex|cursor|gemini] [--codex]`: verifies nektarr1.* tokens per client protocol
+//   - `nektar hook outcome [--client auto|claude|cursor]`: reports task outcome to reputation engine
 func cmdHook(args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Println("usage: nektar dock hook [session-start | prefetch | verify-receipt | outcome]")
+		fmt.Println("usage: nektar dock hook [session-start | prefetch | verify-receipt | outcome] [--client auto|claude|codex|cursor|gemini]")
 		return nil
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	dataDir := fs.String("data-dir", "", "Data directory override")
-	codexMode := fs.Bool("codex", false, "Codex CLI notify hook formatting")
+	clientFlag := fs.String("client", "auto", "Hook protocol client (auto|claude|codex|cursor|gemini)")
+	codexMode := fs.Bool("codex", false, "Codex CLI notify hook formatting (alias for --client codex)")
 	verbose := fs.Bool("verbose", false, "Log hook diagnostics to stderr")
-	if err := fs.Parse(args[1:]); err != nil {
+	posArgs, err := parseInterspersedFlags(fs, args[1:])
+	if err != nil {
 		return err
 	}
+	client := normalizeHookClient(*clientFlag, *codexMode)
 
 	switch sub {
 	case "session-start":
-		return cmdHookSessionStart(*dataDir, *verbose)
+		return cmdHookSessionStart(*dataDir, client, *verbose)
 	case "prefetch":
-		return cmdHookPrefetch(*dataDir, *verbose)
+		return cmdHookPrefetch(*dataDir, client, *verbose)
 	case "verify-receipt":
-		return cmdHookVerifyReceipt(*dataDir, *codexMode, fs.Args())
+		return cmdHookVerifyReceipt(*dataDir, client, *codexMode, posArgs)
 	case "outcome":
-		return cmdHookOutcome(*dataDir, *verbose, fs.Args())
+		return cmdHookOutcome(*dataDir, client, *verbose, posArgs)
 	default:
 		return fmt.Errorf("unknown hook subcommand %q (use session-start, prefetch, verify-receipt, or outcome)", sub)
 	}
 }
 
-func cmdHookSessionStart(dataDir string, verbose bool) error {
+func normalizeHookClient(raw string, codexMode bool) string {
+	if codexMode {
+		return "codex"
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "claude", "claude-code":
+		return "claude"
+	case "codex":
+		return "codex"
+	case "cursor":
+		return "cursor"
+	case "gemini", "gemini-cli":
+		return "gemini"
+	default:
+		return "auto"
+	}
+}
+
+func detectHookClient(explicit string, stdinBytes []byte) string {
+	if explicit != "" && explicit != "auto" {
+		return explicit
+	}
+	var probe struct {
+		HookEvent      string `json:"hook_event"`
+		HookEventName  string `json:"hook_event_name"`
+		GenerationID   string `json:"generation_id"`
+		ConversationID string `json:"conversation_id"`
+	}
+	if json.Unmarshal(stdinBytes, &probe) == nil {
+		if probe.HookEvent == "beforeSubmitPrompt" || probe.HookEvent == "afterAgentResponse" || probe.GenerationID != "" || probe.ConversationID != "" {
+			return "cursor"
+		}
+		if probe.HookEventName == "BeforeAgent" || probe.HookEventName == "AfterAgent" {
+			return "gemini"
+		}
+	}
+	return "claude"
+}
+
+func callLiveHookTool(info *server.DaemonInfo, client, tool string, payload map[string]any, timeout time.Duration) (any, error) {
+	if info == nil || strings.TrimSpace(info.URL) == "" {
+		return nil, fmt.Errorf("no live daemon")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(info.URL, "/")+"/v1/tools/"+tool, strings.NewReader(string(body)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := strings.TrimSpace(info.AuthToken); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if client != "" && client != "auto" {
+		req.Header.Set("X-Nektar-Client", client)
+	}
+	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var out any
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func cmdHookSessionStart(dataDir, client string, verbose bool) error {
+	if client == "auto" {
+		client = "claude"
+	}
 	if info, ok := detectDaemon(dataDir, ""); ok {
-		if out, err := callLiveTool(info, "recall", map[string]any{"limit": 8}); err == nil {
+		if out, err := callLiveHookTool(info, client, "recall", map[string]any{"limit": 8}, 2*time.Second); err == nil {
 			if txt := formatHookMemoryBullets("nektar session-start memory", out); txt != "" {
 				fmt.Print(txt)
 			}
@@ -321,8 +457,100 @@ func cmdHookSessionStart(dataDir string, verbose bool) error {
 	return nil
 }
 
-func cmdHookPrefetch(dataDir string, verbose bool) error {
-	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+func formatClientHealthLabel(c dock.ClientStatus) string {
+	switch c.Health {
+	case "verified":
+		return "live"
+	case "configured":
+		if c.RequiresRestart {
+			return "restart app"
+		}
+		return "configured"
+	case "skill_only":
+		return "skill only"
+	case "needs_repair":
+		return "needs repair"
+	default:
+		return c.Health
+	}
+}
+
+func cmdDockStatus(args []string) error {
+	fs := flag.NewFlagSet("dock status", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "Emit machine-readable JSON output")
+	dataDir := fs.String("data-dir", "", "Data directory override")
+	netName := fs.String("network", "", "Network override")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	home, _ := os.UserHomeDir()
+	exePath, _ := os.Executable()
+	var clients []dock.ClientStatus
+	if info, ok := detectDaemon(*dataDir, *netName); ok && info != nil {
+		if raw, err := callLiveAPI(info, http.MethodGet, "/v1/dock/detect", nil); err == nil {
+			b, _ := json.Marshal(raw)
+			var parsed struct {
+				Clients []dock.ClientStatus `json:"clients"`
+			}
+			if json.Unmarshal(b, &parsed) == nil && len(parsed.Clients) > 0 {
+				clients = parsed.Clients
+			}
+		}
+	}
+	if len(clients) == 0 {
+		clients = dock.DetectAllWithOptions(dock.DetectOptions{
+			Home:         home,
+			ExpectedExe:  exePath,
+			CheckMarket:  envMarketEnabled(),
+			ExpectMarket: envMarketEnabled(),
+		})
+	}
+	if *asJSON {
+		return printJSON(map[string]any{"clients": clients})
+	}
+	fmt.Printf("%-18s %-14s %-16s %s\n", "CLIENT", "HEALTH", "LAST ACTIVE", "ISSUES / NOTES")
+	for _, c := range clients {
+		if !c.Detected && !c.Docked && c.Health != "skill_only" {
+			continue
+		}
+		last := "—"
+		if c.LastSeenAt > 0 {
+			ago := time.Since(time.UnixMilli(c.LastSeenAt)).Truncate(time.Second)
+			if c.LastTool != "" {
+				last = fmt.Sprintf("%s ago (%s)", ago, c.LastTool)
+			} else {
+				last = fmt.Sprintf("%s ago", ago)
+			}
+		}
+		note := ""
+		switch {
+		case len(c.Issues) > 0:
+			note = strings.Join(c.Issues, "; ")
+		case c.Health == "skill_only" && c.Note != "":
+			note = c.Note
+		case c.PluginManaged:
+			note = "MCP + plugin hooks"
+		case c.HooksEnabled != nil && *c.HooksEnabled:
+			note = "MCP + hooks"
+		case c.HooksEnabled != nil:
+			note = "MCP only"
+		}
+		fmt.Printf("%-18s %-14s %-16s %s\n", c.Label, formatClientHealthLabel(c), last, note)
+	}
+	return nil
+}
+
+func hookPrefetchTimeout() time.Duration {
+	if raw := strings.TrimSpace(os.Getenv("NEKTAR_HOOK_PREFETCH_TIMEOUT_MS")); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms >= 50 && ms <= 5000 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return 250 * time.Millisecond
+}
+
+func runHookPrefetchBytes(dataDir, explicitClient string, stdinBytes []byte, verbose bool, out io.Writer) error {
+	client := detectHookClient(explicitClient, stdinBytes)
 	var payload struct {
 		Prompt string `json:"prompt"`
 		Query  string `json:"query"`
@@ -336,20 +564,35 @@ func cmdHookPrefetch(dataDir string, verbose bool) error {
 		q = strings.TrimSpace(string(stdinBytes))
 	}
 	if info, ok := detectDaemon(dataDir, ""); ok {
-		if out, err := callLiveTool(info, "recall", map[string]any{"query": q, "limit": 6}); err == nil {
-			if txt := formatHookMemoryBullets("nektar prefetch", out); txt != "" {
-				fmt.Print(txt)
+		res, err := callLiveHookTool(info, client, "recall", map[string]any{"query": q, "limit": 6}, hookPrefetchTimeout())
+		if client == "cursor" {
+			// Cursor beforeSubmitPrompt strictly requires JSON {"continue": true} on stdout.
+			_, _ = io.WriteString(out, `{"continue":true}`+"\n")
+			return nil
+		}
+		if err == nil {
+			if txt := formatHookMemoryBullets("nektar prefetch", res); txt != "" {
+				_, _ = io.WriteString(out, txt)
 			}
 		}
 		return nil
 	}
-	if !runOfflineHookPrefetch(dataDir, q) && verbose {
+	if client == "cursor" {
+		_, _ = io.WriteString(out, `{"continue":true}`+"\n")
+		return nil
+	}
+	if !runOfflineHookPrefetch(dataDir, q, out) && verbose {
 		fmt.Fprintln(os.Stderr, "[nektar prefetch] no running daemon — start `nektar up`")
 	}
 	return nil
 }
 
-func runOfflineHookPrefetch(dataDir, query string) bool {
+func cmdHookPrefetch(dataDir, client string, verbose bool) error {
+	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+	return runHookPrefetchBytes(dataDir, client, stdinBytes, verbose, os.Stdout)
+}
+
+func runOfflineHookPrefetch(dataDir, query string, out io.Writer) bool {
 	dir := strings.TrimSpace(dataDir)
 	if dir == "" {
 		dir = defaultDataDir()
@@ -370,7 +613,7 @@ func runOfflineHookPrefetch(dataDir, query string) bool {
 	shards, items, _ := rt.mem.RecallAllShards(ctx, memory.RecallInput{Query: query, Limit: 6, AllowUnanchoredDraft: true})
 	rt.closeFn()
 	if txt := formatHookMemoryBullets("nektar prefetch", map[string]any{"shards": shards, "items": items}); txt != "" {
-		fmt.Print(txt)
+		_, _ = io.WriteString(out, txt)
 	}
 	return true
 }
@@ -391,11 +634,11 @@ func extractUniqueReceipts(text string) []string {
 	return tokens
 }
 
-func verifyHookReceiptToken(tok, dataDir string, info *server.DaemonInfo, live bool) (any, string) {
+func verifyHookReceiptToken(tok, dataDir, client string, info *server.DaemonInfo, live bool) (any, string) {
 	var res any
 	var vErr error
 	if live {
-		res, vErr = callLiveTool(info, "verifyReceipt", map[string]any{"token": tok})
+		res, vErr = callLiveHookTool(info, client, "verifyReceipt", map[string]any{"token": tok}, 5*time.Second)
 	} else {
 		ctx := context.Background()
 		rt, rErr := openRuntime(ctx, "", dataDir, DefaultLocalPort)
@@ -492,22 +735,49 @@ func readLastAssistantTranscriptText(transcriptPath string) string {
 	return ""
 }
 
-func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) error {
+type hookVerifyInput struct {
+	DataDir    string
+	Client     string
+	CodexMode  bool
+	StdinBytes []byte
+	ExtraArgs  []string
+	Stdout     io.Writer
+	Stderr     io.Writer
+}
+
+func cmdHookVerifyReceipt(dataDir, client string, codexMode bool, extraArgs []string) error {
 	stdinBytes, _ := io.ReadAll(io.LimitReader(os.Stdin, 512*1024))
+	return runHookVerifyReceipt(hookVerifyInput{
+		DataDir:    dataDir,
+		Client:     client,
+		CodexMode:  codexMode,
+		StdinBytes: stdinBytes,
+		ExtraArgs:  extraArgs,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
+	})
+}
+
+func runHookVerifyReceipt(in hookVerifyInput) error {
+	client := detectHookClient(in.Client, in.StdinBytes)
+	codexOut := in.CodexMode || client == "codex"
 	var hookEnv struct {
 		StopHookActive       bool   `json:"stop_hook_active"`
 		LastAssistantMessage string `json:"last_assistant_message"`
+		Response             string `json:"response"`
+		AssistantResponse    string `json:"assistant_response"`
+		LLMResponse          string `json:"llm_response"`
 		TranscriptPath       string `json:"transcript_path"`
 	}
-	if json.Unmarshal(stdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
+	if json.Unmarshal(in.StdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
 		return nil
 	}
-	text := strings.TrimSpace(hookEnv.LastAssistantMessage)
+	text := firstNonEmptyString(hookEnv.LastAssistantMessage, hookEnv.Response, hookEnv.AssistantResponse, hookEnv.LLMResponse)
 	if text == "" {
-		text = string(stdinBytes)
+		text = string(in.StdinBytes)
 	}
-	if len(extraArgs) > 0 {
-		text += " " + strings.Join(extraArgs, " ")
+	if len(in.ExtraArgs) > 0 {
+		text += " " + strings.Join(in.ExtraArgs, " ")
 	}
 	tokens := extractUniqueReceipts(text)
 	if len(tokens) == 0 && strings.TrimSpace(hookEnv.TranscriptPath) != "" {
@@ -518,11 +788,11 @@ func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) er
 	if len(tokens) == 0 {
 		return nil
 	}
-	info, live := detectDaemon(dataDir, "")
+	info, live := detectDaemon(in.DataDir, "")
 	var failedReasons []string
 	results := make([]any, 0, len(tokens))
 	for _, tok := range tokens {
-		res, failReason := verifyHookReceiptToken(tok, dataDir, info, live)
+		res, failReason := verifyHookReceiptToken(tok, in.DataDir, client, info, live)
 		if res != nil {
 			results = append(results, res)
 		}
@@ -531,23 +801,85 @@ func cmdHookVerifyReceipt(dataDir string, codexMode bool, extraArgs []string) er
 		}
 	}
 	if len(failedReasons) > 0 {
-		if !codexMode {
-			return printJSON(map[string]any{
+		msg := "nektar receipt verification failed: " + strings.Join(failedReasons, "; ")
+		switch {
+		case client == "cursor":
+			// Cursor afterAgentResponse is observational; log to stderr without corrupting stdout.
+			fmt.Fprintf(in.Stderr, "[nektar cursor] %s\n", msg)
+			return nil
+		case codexOut:
+			fmt.Fprintln(in.Stderr, msg)
+			return fmt.Errorf("%s", msg)
+		default:
+			b, _ := json.Marshal(map[string]any{
 				"decision": "block",
 				"reason":   "Nektar receipt verification failed: " + strings.Join(failedReasons, "; ") + " — re-ground via groundedAnswer or state answer is ungrounded.",
 			})
+			_, _ = io.WriteString(in.Stdout, string(b)+"\n")
+			return nil
 		}
-		return fmt.Errorf("nektar receipt verification failed: %s", strings.Join(failedReasons, "; "))
 	}
-	if codexMode {
-		return printJSON(map[string]any{"verified": results})
+	if codexOut {
+		b, _ := json.Marshal(map[string]any{"verified": results})
+		_, _ = io.WriteString(in.Stdout, string(b)+"\n")
 	}
-	// Claude Code Stop hooks approve silently on exit 0 with empty stdout.
 	return nil
 }
 
-func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {
-	ofs := flag.NewFlagSet("hook outcome", flag.ExitOnError)
+func firstNonEmptyString(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func parseHookOutcomeStdin(explicitExit bool, code int, outNote, client string) (int, string, string) {
+	st, err := os.Stdin.Stat()
+	if err != nil || (st.Mode()&os.ModeCharDevice) != 0 {
+		return code, outNote, client
+	}
+	raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, 256*1024))
+	if rErr != nil || len(raw) == 0 {
+		return code, outNote, client
+	}
+	client = detectHookClient(client, raw)
+	var hookPayload struct {
+		ExitCode     *int   `json:"exitCode"`
+		ExitCodeSnk  *int   `json:"exit_code"`
+		Status       string `json:"status"`
+		ToolName     string `json:"tool_name"`
+		ToolResponse struct {
+			ExitCode *int `json:"exit_code"`
+			IsError  bool `json:"is_error"`
+		} `json:"tool_response"`
+	}
+	if json.Unmarshal(raw, &hookPayload) != nil {
+		return code, outNote, client
+	}
+	if !explicitExit {
+		switch {
+		case hookPayload.ExitCode != nil:
+			code = *hookPayload.ExitCode
+		case hookPayload.ExitCodeSnk != nil:
+			code = *hookPayload.ExitCodeSnk
+		case hookPayload.ToolResponse.ExitCode != nil:
+			code = *hookPayload.ToolResponse.ExitCode
+		case hookPayload.ToolResponse.IsError,
+			strings.EqualFold(hookPayload.Status, "error"),
+			strings.EqualFold(hookPayload.Status, "failed"):
+			code = 1
+		}
+	}
+	if outNote == "" && hookPayload.ToolName != "" {
+		outNote = "hook:" + hookPayload.ToolName
+	}
+	return code, outNote, client
+}
+
+func cmdHookOutcome(dataDir, client string, verbose bool, extraArgs []string) error {
+	ofs := flag.NewFlagSet("hook outcome", flag.ContinueOnError)
 	exitCode := ofs.Int("exit-code", 0, "Task/test exit code (0 = success, non-zero = failure)")
 	dealID := ofs.String("deal-id", "", "Optional settled deal ID (defaults to latest session-consumed buyer deal)")
 	note := ofs.String("note", "", "Optional short note describing outcome")
@@ -560,42 +892,7 @@ func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {
 			explicitExit = true
 		}
 	})
-	code := *exitCode
-	outNote := strings.TrimSpace(*note)
-	// Parse Claude Code PostToolUse / Cursor stop JSON hook payloads from non-TTY stdin if present.
-	if st, err := os.Stdin.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) == 0 {
-		if raw, rErr := io.ReadAll(io.LimitReader(os.Stdin, 256*1024)); rErr == nil && len(raw) > 0 {
-			var hookPayload struct {
-				ExitCode     *int   `json:"exitCode"`
-				ExitCodeSnk  *int   `json:"exit_code"`
-				Status       string `json:"status"`
-				ToolName     string `json:"tool_name"`
-				ToolResponse struct {
-					ExitCode *int `json:"exit_code"`
-					IsError  bool `json:"is_error"`
-				} `json:"tool_response"`
-			}
-			if json.Unmarshal(raw, &hookPayload) == nil {
-				if !explicitExit {
-					switch {
-					case hookPayload.ExitCode != nil:
-						code = *hookPayload.ExitCode
-					case hookPayload.ExitCodeSnk != nil:
-						code = *hookPayload.ExitCodeSnk
-					case hookPayload.ToolResponse.ExitCode != nil:
-						code = *hookPayload.ToolResponse.ExitCode
-					case hookPayload.ToolResponse.IsError:
-						code = 1
-					case strings.EqualFold(hookPayload.Status, "error") || strings.EqualFold(hookPayload.Status, "failed"):
-						code = 1
-					}
-				}
-				if outNote == "" && hookPayload.ToolName != "" {
-					outNote = "hook:" + hookPayload.ToolName
-				}
-			}
-		}
-	}
+	code, outNote, client := parseHookOutcomeStdin(explicitExit, *exitCode, strings.TrimSpace(*note), client)
 
 	info, live := detectDaemon(*oDataDir, "")
 	if !live || info == nil {
@@ -610,6 +907,9 @@ func cmdHookOutcome(dataDir string, verbose bool, extraArgs []string) error {
 		if verbose {
 			fmt.Fprintf(os.Stderr, "[nektar hook outcome] %v\n", err)
 		}
+		return nil
+	}
+	if client == "cursor" {
 		return nil
 	}
 	return printJSON(out)

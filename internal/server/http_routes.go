@@ -21,13 +21,13 @@ import (
 func (a *App) buildMux() http.Handler {
 	mux := http.NewServeMux()
 
-	// 1. Official MCP Streamable HTTP transport (/mcp) with localhost protection & BRC-105 paywall.
+	// 1. Official MCP Streamable HTTP transport (/mcp) with localhost protection, client activity tracking & BRC-105 paywall.
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(_ *http.Request) *mcp.Server {
 		return a.mcpSrv
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
-	mux.Handle("/mcp", a.withAuth(a.withMCPPaywall(mcpHandler)))
+	mux.Handle("/mcp", a.withAuth(a.withMCPClientTracking(a.withMCPPaywall(mcpHandler))))
 
 	// 2. Auth session (supports BRC-104 mutual auth, local BRC-100 wallet unlock, or bearer login) & pairing.
 	mux.HandleFunc("GET /v1/auth/mode", a.handleAuthMode)

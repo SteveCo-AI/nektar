@@ -47,10 +47,10 @@ func parseServeFlags(args []string) (serveOptions, error) {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	addr := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420 main | 127.0.0.1:18430 testnet)")
 	withHub := fs.Bool("hub", os.Getenv("NEKTAR_EMBED_HUB") == "1", "Also start co-process bare-origin LightBSV Overlay Host")
-	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile (enabled by default)")
 	hubListen := fs.String("hub-listen", "", "Bare-origin listen address for co-process LightBSV Overlay Host")
 	getNet := registerNetworkFlags(fs, "")
-	confirmFlag := fs.String("confirm", "", "Mainnet acknowledgement (pass I_UNDERSTAND with --network main)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	walletModeFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: embedded (default + BSV Desktop 1-click bridge) | client (direct BSV Desktop signer) | auto")
 	walletWireFlag := fs.String("wallet-wire-url", os.Getenv("NEKTAR_WALLET_WIRE_URL"), "BSV Desktop / BRC-100 wire URL (default http://127.0.0.1:3321)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
@@ -61,7 +61,10 @@ func parseServeFlags(args []string) (serveOptions, error) {
 		return serveOptions{}, err
 	}
 	netOverride := getNet()
-	effectiveNet := resolveEffectiveNetworkForDir(netOverride, *dataDir)
+	effectiveNet, _, _ := resolveNetworkWithWallet(context.Background(), netOverride, *dataDir, *walletWireFlag)
+	if netOverride == "" && effectiveNet != "" && strings.TrimSpace(*dataDir) == "" && strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")) == "" {
+		netOverride = effectiveNet
+	}
 	spec := core.SpecForNetwork(effectiveNet)
 
 	resolvedAddr := strings.TrimSpace(*addr)

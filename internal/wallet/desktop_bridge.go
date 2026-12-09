@@ -31,6 +31,33 @@ func dialDesktop(ctx context.Context, originator, wireURL string, timeout time.D
 	return dialDesktopWalletResolved(ctx, originator, wireURL, timeout)
 }
 
+// IsDesktopPromptRejected reports whether err indicates an interactive BRC-100 desktop
+// wallet prompt (BSV Desktop / Metanet Desktop) was denied, canceled, or timed out.
+func IsDesktopPromptRejected(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"denied",
+		"rejected",
+		"declined",
+		"cancel",
+		"not authorized",
+		"unauthorized",
+		"permission",
+		"desktop wallet createaction",
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // DesktopProbeStatus summarizes whether a local BRC-100 desktop wallet (BSV Desktop / Metanet Desktop)
 // is currently listening on loopback (:3301 Cicada, :2121 secure-json-api, or :3321 json-api).
 type DesktopProbeStatus struct {

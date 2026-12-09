@@ -24,11 +24,22 @@ func TestNetworkProfileIsolationAndMigration(t *testing.T) {
 		t.Fatal("unexpected NetworksCompatible semantics")
 	}
 
+	// 1b. Fresh profile with no active-profile.json and no env defaults to BSV Mainnet ("main").
+	t.Setenv("NEKTAR_NETWORK", "")
+	if got := ResolveEffectiveNetwork("", base); got != "main" {
+		t.Fatalf("expected fresh profile default to be main, got %q", got)
+	}
+
 	// 2. ActiveProfile atomic persistence & reboot stickiness.
+	if err := WriteActiveProfile(base, ActiveProfile{Network: "testnet"}); err != nil {
+		t.Fatalf("WriteActiveProfile: %v", err)
+	}
+	if got := ResolveEffectiveNetwork("", base); got != "testnet" {
+		t.Fatalf("expected reboot-sticky testnet profile, got %q", got)
+	}
 	if err := WriteActiveProfile(base, ActiveProfile{Network: "main", MainnetConfirm: true}); err != nil {
 		t.Fatalf("WriteActiveProfile: %v", err)
 	}
-	t.Setenv("NEKTAR_NETWORK", "")
 	if got := ResolveEffectiveNetwork("", base); got != "main" {
 		t.Fatalf("expected reboot-sticky main profile, got %q", got)
 	}

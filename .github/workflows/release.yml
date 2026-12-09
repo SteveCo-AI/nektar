@@ -201,11 +201,11 @@ jobs:
     strategy:
       matrix:
         include:
-          - { goos: linux,   goarch: amd64, ext: '',     archive: nektar-linux-amd64.tar.gz }
-          - { goos: linux,   goarch: arm64, ext: '',     archive: nektar-linux-arm64.tar.gz }
-          - { goos: darwin,  goarch: arm64, ext: '',     archive: nektar-darwin-arm64.tar.gz }
-          - { goos: darwin,  goarch: amd64, ext: '',     archive: nektar-darwin-amd64.tar.gz }
-          - { goos: windows, goarch: amd64, ext: '.exe', archive: nektar-windows-amd64.zip }
+          - { goos: linux,   goarch: amd64, ext: '',     platform: linux, archive: nektar-linux-amd64.tar.gz,   mcpb: nektar-linux-amd64.mcpb }
+          - { goos: linux,   goarch: arm64, ext: '',     platform: linux, archive: nektar-linux-arm64.tar.gz,   mcpb: nektar-linux-arm64.mcpb }
+          - { goos: darwin,  goarch: arm64, ext: '',     platform: darwin, archive: nektar-darwin-arm64.tar.gz, mcpb: nektar-darwin-arm64.mcpb }
+          - { goos: darwin,  goarch: amd64, ext: '',     platform: darwin, archive: nektar-darwin-amd64.tar.gz, mcpb: nektar-darwin-amd64.mcpb }
+          - { goos: windows, goarch: amd64, ext: '.exe', platform: win32, archive: nektar-windows-amd64.zip,    mcpb: nektar-windows-amd64.mcpb }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -246,10 +246,21 @@ jobs:
             tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
               -cf - -C dist "nektar${{ matrix.ext }}" | gzip -n > "${{ matrix.archive }}"
           fi
+          # Build 1-click Claude Desktop MCPB (.mcpb) extension bundle (zero Node/npm required).
+          rm -rf dist-mcpb && mkdir -p dist-mcpb/bin
+          cp "dist/nektar${{ matrix.ext }}" "dist-mcpb/bin/nektar${{ matrix.ext }}"
+          sed -e "s|{{VERSION}}|${VERSION}|g" \
+              -e "s|{{EXT}}|${{ matrix.ext }}|g" \
+              -e "s|{{PLATFORM}}|${{ matrix.platform }}|g" \
+              packaging/mcpb/manifest.json.tmpl > dist-mcpb/manifest.json
+          touch -d "@$SOURCE_DATE_EPOCH" dist-mcpb/manifest.json "dist-mcpb/bin/nektar${{ matrix.ext }}"
+          (cd dist-mcpb && TZ=UTC zip -X -r -q "../${{ matrix.mcpb }}" manifest.json "bin/nektar${{ matrix.ext }}")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          path: |
+            ${{ matrix.archive }}
+            ${{ matrix.mcpb }}
 
   release-assets:
     # Auto-publish fresh binaries & checksums to the rolling v0.1.0 Latest release on every green
@@ -290,7 +301,7 @@ jobs:
           fi
           SHORT_SHA="${COMMIT_SHA::12}"
           BUILD_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          LC_ALL=C sha256sum nektar-*.tar.gz nektar-*.zip | sort -k2 > SHA256SUMS
+          LC_ALL=C sha256sum nektar-*.tar.gz nektar-*.zip nektar-*.mcpb | sort -k2 > SHA256SUMS
           cp SHA256SUMS checksums.txt
           cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
           EXTRA_FILES=(SHA256SUMS checksums.txt SHA256SUMS.sigstore.json)
@@ -325,7 +336,7 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --latest --title "nektar $TAG" --generate-notes
           fi
-          gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip "${EXTRA_FILES[@]}" --clobber
+          gh release upload "$TAG" nektar-*.tar.gz nektar-*.zip nektar-*.mcpb "${EXTRA_FILES[@]}" --clobber
           if [[ "$RAW_REF" != refs/tags/* ]]; then
             gh release edit "$TAG" --latest --title "nektar $TAG" \
               --notes "Latest verified build from \`master\` commit \`${SHORT_SHA}\` (${BUILD_UTC})."
@@ -338,4 +349,5 @@ jobs:
           subject-path: |
             nektar-*.tar.gz
             nektar-*.zip
+            nektar-*.mcpb
             SHA256SUMS

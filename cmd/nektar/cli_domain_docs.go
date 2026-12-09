@@ -14,7 +14,7 @@ func cmdDomainDocs(args []string) error {
 	fs := flag.NewFlagSet("domain-docs", flag.ExitOnError)
 	domain := fs.String("domain", "", "Custom DNS domain (e.g. agents.example.com)")
 	handle := fs.String("handle", envOr("NEKTAR_HANDLE", "alice"), "Agent handle on the domain (default: alice)")
-	netName := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network (testnet|main)")
+	netName := fs.String("network", envOr("NEKTAR_NETWORK", "main"), "Network (main|testnet)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	pubFlag := fs.String("pub", "", "Explicit 33-byte compressed identity public key hex (defaults to local node identity)")
 	hubURL := fs.String("hub-url", "", "Primary Hub URL hosting bbox & ls_finger")

@@ -309,6 +309,20 @@ func (e *Engine) TriggerAnchorCadenceLocal(ctx context.Context, shard string, in
 	a, aErr := e.mem.AnchorShard(ctx, shard)
 	if aErr != nil {
 		msg := aErr.Error()
+		isClient := e.mem.Chain() != nil && e.mem.Chain().WalletMode() == "client"
+		if isClient && nwallet.IsDesktopPromptRejected(aErr) {
+			// User denied or timed out a BSV Desktop spending prompt — switch auto-anchor
+			// to manual and stop re-prompting until they click "Seal now" explicitly.
+			st.LastRunAt = now
+			st.DeferredReason = "desktop_prompt_denied: " + msg
+			st.NextSlot = 0
+			e.saveAnchorCadenceState(st) //nolint:contextcheck // external non-ctx dependency
+			_ = e.mem.DB().SetJSON("anchor_policy_v1", map[string]any{
+				"mode":       "manual",
+				"cadenceSec": max(intervalSec, 20),
+			})
+			return &st, nil
+		}
 		if errors.Is(aErr, nwallet.ErrInsufficient) || errors.Is(aErr, nwallet.ErrSpendRejected) || strings.Contains(msg, "spendguard") {
 			st.LastRunAt = now
 			st.DeferredReason = msg
@@ -318,6 +332,13 @@ func (e *Engine) TriggerAnchorCadenceLocal(ctx context.Context, shard string, in
 			e.saveAnchorCadenceState(st) //nolint:contextcheck // external non-ctx dependency
 			return &st, nil
 		}
+		// Back off transient anchor errors (e.g. desktop unreachable / network error) so the
+		// 5s cadence ticker never hammers the wallet or node in a tight loop.
+		backoffSec := max(intervalSec, 60)
+		st.LastRunAt = now
+		st.DeferredReason = msg
+		st.NextSlot = now + backoffSec
+		e.saveAnchorCadenceState(st) //nolint:contextcheck // external non-ctx dependency
 		return nil, aErr
 	}
 

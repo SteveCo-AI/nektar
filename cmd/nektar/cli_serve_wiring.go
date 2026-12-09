@@ -21,6 +21,7 @@ import (
 	"github.com/kryptokrates/nektar/internal/market"
 	"github.com/kryptokrates/nektar/internal/memory"
 	"github.com/kryptokrates/nektar/internal/server"
+	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
 
 func ensureHubDefaultSellerPolicy(rt *runtimeBundle) {
@@ -163,15 +164,19 @@ func wireChainCallbacks(ctx context.Context, rt *runtimeBundle, broker *market.B
 }
 
 type dirtyShardQueue struct {
-	mu     sync.Mutex
-	shards map[string]struct{}
-	wake   chan struct{}
+	mu       sync.Mutex
+	shards   map[string]struct{}
+	retryAt  map[string]time.Time
+	failures map[string]int
+	wake     chan struct{}
 }
 
 func newDirtyShardQueue() *dirtyShardQueue {
 	return &dirtyShardQueue{
-		shards: make(map[string]struct{}, 16),
-		wake:   make(chan struct{}, 1),
+		shards:   make(map[string]struct{}, 16),
+		retryAt:  make(map[string]time.Time, 16),
+		failures: make(map[string]int, 16),
+		wake:     make(chan struct{}, 1),
 	}
 }
 
@@ -182,6 +187,7 @@ func (q *dirtyShardQueue) mark(shard string) {
 	}
 	q.mu.Lock()
 	q.shards[shard] = struct{}{}
+	delete(q.retryAt, shard)
 	q.mu.Unlock()
 	select {
 	case q.wake <- struct{}{}:
@@ -190,6 +196,7 @@ func (q *dirtyShardQueue) mark(shard string) {
 }
 
 func (q *dirtyShardQueue) drain() []string {
+	now := time.Now()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.shards) == 0 {
@@ -197,9 +204,13 @@ func (q *dirtyShardQueue) drain() []string {
 	}
 	batch := make([]string, 0, len(q.shards))
 	for sh := range q.shards {
+		if due, ok := q.retryAt[sh]; ok && now.Before(due) {
+			continue
+		}
 		batch = append(batch, sh)
+		delete(q.shards, sh)
+		delete(q.retryAt, sh)
 	}
-	clear(q.shards)
 	return batch
 }
 
@@ -209,17 +220,60 @@ func (q *dirtyShardQueue) requeue(shard string) {
 	q.mu.Unlock()
 }
 
+func (q *dirtyShardQueue) requeueWithBackoff(shard string) time.Duration {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.failures[shard]++
+	n := q.failures[shard]
+	delay := 30 * time.Second
+	for i := 1; i < n && delay < 15*time.Minute; i++ {
+		delay *= 2
+	}
+	if delay > 15*time.Minute {
+		delay = 15 * time.Minute
+	}
+	q.shards[shard] = struct{}{}
+	q.retryAt[shard] = time.Now().Add(delay)
+	return delay
+}
+
+func (q *dirtyShardQueue) clearBackoff(shard string) {
+	q.mu.Lock()
+	delete(q.failures, shard)
+	delete(q.retryAt, shard)
+	q.mu.Unlock()
+}
+
 func isAutoAnchorMode(rt *runtimeBundle) bool {
 	if rt == nil || rt.mem == nil || rt.mem.DB() == nil {
 		return true
 	}
+	isClientWallet := rt.mem.Chain() != nil && rt.mem.Chain().WalletMode() == "client"
 	var st struct {
 		Mode string `json:"mode"`
 	}
-	if ok, err := rt.mem.DB().GetJSON("anchor_policy_v1", &st); err == nil && ok && strings.EqualFold(strings.TrimSpace(st.Mode), "manual") {
-		return false
+	if ok, err := rt.mem.DB().GetJSON("anchor_policy_v1", &st); err == nil && ok {
+		switch strings.ToLower(strings.TrimSpace(st.Mode)) {
+		case "manual":
+			return false
+		case "auto":
+			return true
+		}
 	}
-	return true
+	// Interactive BRC-100 desktop wallets (BSV Desktop / Metanet Desktop) prompt on every
+	// CreateAction — default to manual so background timers never spam spending popups.
+	return !isClientWallet
+}
+
+func pauseAutoAnchorToManual(rt *runtimeBundle, cadenceSec int64, reason string) {
+	if rt == nil || rt.mem == nil || rt.mem.DB() == nil {
+		return
+	}
+	_ = rt.mem.DB().SetJSON("anchor_policy_v1", map[string]any{
+		"mode":       "manual",
+		"cadenceSec": max(cadenceSec, 20),
+	})
+	log.Printf("memory auto-anchor paused (switched to manual after BRC-100 wallet denial: %s); click 'Seal now' when ready to sign", reason)
 }
 
 func runDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
@@ -241,11 +295,11 @@ func runDirtyAnchorFlusher(hCtx context.Context, rt *runtimeBundle, wfClient *ma
 			case <-time.After(250 * time.Millisecond):
 			}
 			if isAutoAnchorMode(rt) {
-				flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+				flushDirtyAnchorBatch(hCtx, rt, wfClient, q, anchorCadenceSec)
 			}
 		case <-cadenceTick.C:
 			if isAutoAnchorMode(rt) {
-				flushDirtyAnchorBatch(hCtx, wfClient, q, anchorCadenceSec)
+				flushDirtyAnchorBatch(hCtx, rt, wfClient, q, anchorCadenceSec)
 			}
 		}
 	}
@@ -266,7 +320,8 @@ func seedDirtyUnanchoredShards(hCtx context.Context, rt *runtimeBundle, q *dirty
 	}
 }
 
-func flushDirtyAnchorBatch(hCtx context.Context, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
+func flushDirtyAnchorBatch(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, q *dirtyShardQueue, anchorCadenceSec int64) {
+	isClientWallet := rt != nil && rt.mem != nil && rt.mem.Chain() != nil && rt.mem.Chain().WalletMode() == "client"
 	for _, sh := range q.drain() {
 		if hCtx.Err() != nil {
 			return
@@ -275,13 +330,22 @@ func flushDirtyAnchorBatch(hCtx context.Context, wfClient *market.WorkflowClient
 		_, err := wfClient.TriggerAnchorCadence(pCtx, sh, anchorCadenceSec)
 		st, _ := wfClient.GetAnchorCadenceStatus(pCtx, sh)
 		cancel()
-		if err != nil || (st != nil && st.NextSlot > 0) {
+		if err != nil {
+			if isClientWallet && nwallet.IsDesktopPromptRejected(err) {
+				pauseAutoAnchorToManual(rt, anchorCadenceSec, err.Error())
+				return
+			}
+			q.requeueWithBackoff(sh)
+			continue
+		}
+		q.clearBackoff(sh)
+		if st != nil && st.NextSlot > 0 {
 			q.requeue(sh)
 		}
 	}
 }
 
-func runAutonomyLoops(hCtx context.Context, wfClient *market.WorkflowClient, sleepSec int64) {
+func runAutonomyLoops(hCtx context.Context, rt *runtimeBundle, wfClient *market.WorkflowClient, sleepSec int64) {
 	sleepTicker := time.NewTicker(time.Duration(sleepSec) * time.Second)
 	defer sleepTicker.Stop()
 	for {
@@ -292,7 +356,7 @@ func runAutonomyLoops(hCtx context.Context, wfClient *market.WorkflowClient, sle
 			sCtx, cancel := context.WithTimeout(hCtx, 30*time.Second)
 			if _, sErr := wfClient.TriggerSleepCycleAsync(sCtx, market.SleepCycleInput{
 				IdleThresholdSeconds: market.DefaultSleepIdleSeconds,
-				AutoAnchor:           true,
+				AutoAnchor:           isAutoAnchorMode(rt),
 			}); sErr != nil {
 				log.Printf("autonomy sleep cycle warning: %v", sErr)
 			}
@@ -336,6 +400,7 @@ func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBun
 		return
 	}
 	st.loggedNoFunds = false
+	isClientWallet := ch != nil && ch.WalletMode() == "client"
 	for _, sh := range batch {
 		if hCtx.Err() != nil {
 			return
@@ -344,9 +409,15 @@ func (st *localAnchorFlushState) flushBatch(hCtx context.Context, rt *runtimeBun
 		_, aErr := rt.mem.AnchorShard(pCtx, sh)
 		cancel()
 		if aErr != nil {
-			log.Printf("memory auto-anchor %q warning: %v", sh, aErr)
-			q.requeue(sh)
+			if isClientWallet && nwallet.IsDesktopPromptRejected(aErr) {
+				pauseAutoAnchorToManual(rt, 20, aErr.Error())
+				return
+			}
+			delay := q.requeueWithBackoff(sh)
+			log.Printf("memory auto-anchor %q warning (backing off %s): %v", sh, delay, aErr)
+			continue
 		}
+		q.clearBackoff(sh)
 	}
 }
 
@@ -466,7 +537,7 @@ func attachWorkflowClient(
 		})
 		sleepSec := max(envInt64("NEKTAR_SLEEP_INTERVAL_SEC", market.DefaultSleepIntervalSec), 30)
 		spawnHook(func(hCtx context.Context) {
-			runAutonomyLoops(hCtx, wfClient, sleepSec)
+			runAutonomyLoops(hCtx, rt, wfClient, sleepSec)
 		})
 	} else {
 		spawnHook(func(hCtx context.Context) {

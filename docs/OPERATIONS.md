@@ -26,31 +26,31 @@ cd ui && npm install && npm run build
 
 ## 2. Running & Operating a Node
 
-### Default Memory Mode vs. `--enable-market`
+### Default Full Mode vs. Memory-Only Mode (`--enable-market=false`)
 
-By default, `nektar serve` and `nektar up` start in **Memory mode**:
-- Exposes the 5-tool `"memory"` MCP profile, REST API, and Memory Dashboard (`127.0.0.1:18430` on Testnet in `~/.nektar/test`; `127.0.0.1:18420` on Mainnet in `~/.nektar/main`).
-- Runs a standalone 20-second debounced batch-anchor flusher (`NEKTAR_ANCHOR_CADENCE_SEC=20`).
-- On 0-sat Testnet cold start, requests SPV-verified starter fuel from `NEKTAR_SPONSOR_URL` (`https://testnet.nektar.run/v1/faucet`), falling back cleanly to signed local memories if offline.
-- Does **not** start background market brokers, Hub discovery, or trading policies unless `--enable-market` (`NEKTAR_ENABLE_MARKET=1`) is passed.
+By default, `nektar serve` and `nektar up` follow your running BSV Desktop wallet network (or default to BSV Mainnet `127.0.0.1:18420` in `~/.nektar/main`) with full Provable Memory + Market/Boxes/Hubs enabled:
+- Exposes the 10-tool `"agent"` MCP profile, REST API, and Dashboard (`127.0.0.1:18420` on Mainnet in `~/.nektar/main`; `127.0.0.1:18430` on Testnet in `~/.nektar/test`).
+- Runs a standalone 20-second debounced batch-anchor flusher (`NEKTAR_ANCHOR_CADENCE_SEC=20`) alongside the embedded SQLite broker and Hub discovery.
+- Local Memories, recall, and signed drafts work free at **0 sats**. On `--testnet` 0-sat cold start, requests SPV-verified starter fuel from `NEKTAR_SPONSOR_URL` (`https://testnet.nektar.run/v1/faucet`), falling back cleanly to signed local memories if offline.
+- Pass `--enable-market=false` (`NEKTAR_ENABLE_MARKET=0`) to run in compact **5-tool memory-only mode** with no background market broker or Hub discovery.
 
 ```sh
 # Foreground daemon (systemd / Docker / local terminal):
-nektar serve                                           # Testnet (:18430, ~/.nektar/test)
-nektar serve --network main --confirm I_UNDERSTAND     # Mainnet (:18420, ~/.nektar/main)
+nektar serve                                           # Follows BSV Wallet or Mainnet (:18420, ~/.nektar/main)
+nektar serve --testnet                                 # Testnet sandbox (:18430, ~/.nektar/test)
 
 # Detached background daemon + auto-dock:
-nektar up                                              # Testnet background daemon
-nektar up --mainnet --confirm I_UNDERSTAND             # Mainnet background daemon
+nektar up                                              # Follows BSV Wallet or Mainnet background daemon
+nektar up --testnet                                    # Testnet sandbox background daemon
 nektar up --install-service                            # Install login autostart service
 
 # Stop cleanly:
 nektar down
 nektar down --uninstall-service
 
-# Opt into experimental Capsule Market, WASM Boxes & Hubs:
-nektar serve --enable-market
-nektar up --enable-market
+# Compact 5-tool memory-only mode:
+nektar serve --enable-market=false
+nektar up --enable-market=false
 ```
 
 ### Custody & Funding Operations
@@ -63,7 +63,7 @@ nektar up --enable-market
   nektar wallet address --qr
   nektar wallet fund --from-desktop --sats 25000
   nektar wallet sync
-  nektar wallet sweep --to <cold-bsv-address> --confirm I_UNDERSTAND
+  nektar wallet sweep --to <cold-bsv-address>
   ```
 
 ### Health, Metrics & Self-Diagnosis
@@ -75,23 +75,23 @@ nektar doctor                 # Full [GREEN]/[AMBER]/[RED] pre-flight checks (sh
 nektar doctor --mainnet --strict
 ```
 
-HTTP observability & verification endpoints (`:18430` Testnet / `:18420` Mainnet):
+HTTP observability & verification endpoints (`:18420` Mainnet / `:18430` Testnet):
 - `GET /v1/health` (`/healthz`, `/readyz`) — Liveness & readiness probes
 - `GET /v1/metrics` — Authenticated Prometheus metrics (`nektar_uptime_seconds`, `nektar_fragments_total`, `nektar_unsettled_anchors`, `nektar_fee_balance_sats`, `nektar_spend_guard_*`)
 - `POST /v1/verify/bundle` & `GET /verify` — Standalone `.receipt.json` `AuditBundle` and `#nektarr1.*` verifier
 
 ---
 
-## 3. Mainnet Go / No-Go Gate Checklist
+## 3. Mainnet Go / No-Go Checklist
 
-Before running on real BSV Mainnet sats (`NEKTAR_NETWORK=main` + `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`), verify every gate below and complete the 5,000–10,000 sat walkthrough in [MAINNET-CANARY.md](MAINNET-CANARY.md):
+Before funding a node with real BSV Mainnet sats, verify every gate below and complete the 5,000–10,000 sat walkthrough in [MAINNET-CANARY.md](MAINNET-CANARY.md):
 
 | Gate | Command / Check | Pass Criterion |
 |---|---|---|
 | **Vet & tests** | `go vet ./... && go test -race -count=1 ./...` | All Go packages pass |
-| **Mainnet safety gate** | `nektar doctor --mainnet --strict` (or `nektar check-mainnet`) | `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`, `>= 2` independent non-circular PoW header witnesses, settlement broadcaster, and SpendGuard caps active |
-| **Fail-closed confirm** | `nektar serve --network main` *(without `--confirm`)* | Refuses to start before opening wallet or HTTP listener |
-| **Custody & SpendGuard** | `NEKTAR_MAX_FEE_SATS_PER_TX=2000`, `NEKTAR_MAX_SPEND_SATS_PER_DAY=10000` | Enforced fail-closed before every broadcast; pin `NEKTAR_OPERATOR_PUBKEY` if running `--enable-market` |
+| **Mainnet pre-flight** | `nektar doctor --mainnet --strict` (or `nektar check-mainnet`) | `>= 2` independent non-circular PoW header witnesses, settlement broadcaster, and SpendGuard caps active |
+| **Network isolation** | `~/.nektar/main/NETWORK` vs `~/.nektar/test/NETWORK` | Strict `NETWORK` dir sentinel prevents cross-network database or wallet reuse |
+| **Custody & SpendGuard** | `NEKTAR_MAX_FEE_SATS_PER_TX=2000`, `NEKTAR_MAX_SPEND_SATS_PER_DAY=10000` | Enforced fail-closed before every broadcast; connect BSV Desktop (`--wallet client`) or pin `NEKTAR_OPERATOR_PUBKEY` for high-value custody |
 | **Canary anchor & `.receipt.json`** | `nektar remember "..."` → `nektar prove "..." -o receipt.json` → wait 1 block → `nektar verify receipt.json` | Offline SPV verification passes against mined Mainnet block headers |
 | **Backup & kill-switch drill** | `nektar ops backup now && nektar ops backup verify` + `~/.nektar/main/KILL` | Encrypted WAL-safe snapshot verifies and kill switch halts spending immediately |
 
@@ -125,6 +125,6 @@ Covers `nektar.sqlite`, `wallet/wallet.sqlite`, `bstore/`, `NETWORK`, `spend-gua
 
 ---
 
-## 5. Experimental Overlay Hub Operations (`--enable-market`)
+## 5. Overlay Hub Operations
 
 If you are hosting an optional bare-origin LightBSV Overlay Hub (`nektar hub up|status|logs|down`), see [experimental/DOCKING-AND-HUBS.md](experimental/DOCKING-AND-HUBS.md), [experimental/RUNBOOK-MULTI-HUB.md](experimental/RUNBOOK-MULTI-HUB.md), and [MAINNET-CANARY.md](MAINNET-CANARY.md).

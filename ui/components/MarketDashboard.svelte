@@ -380,9 +380,6 @@
       const body: Record<string, unknown> = overrideSort
         ? { sortPreference: overrideSort }
         : { maxPerDeal, domains, sortPreference: activePolicy.sortPreference }
-      if (s.network === 'main' || s.network === 'mainnet') {
-        body.confirm = 'I_UNDERSTAND'
-      }
       const r = await operatorFetch('POST', '/v1/policies', body, 'Update market policy')
       if (r && r.ok) {
         if (!overrideSort) {

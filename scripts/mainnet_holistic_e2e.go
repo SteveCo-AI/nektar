@@ -20,7 +20,7 @@
 //   Phase 9: Guaranteed Return Sweep (Node B + Node A -> -return-to) + WhatsOnChain Live Verification
 //
 // Usage:
-//   NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND go run ./scripts/mainnet_holistic_e2e.go \
+//   go run ./scripts/mainnet_holistic_e2e.go \
 //     -return-to 1N4DevjkraLveKYb4czQgm5nbvdgfT4HAR \
 //     -report mainnet-acceptance-report.json
 package main
@@ -135,10 +135,6 @@ func main() {
 	sweepOnlyOnPass := flag.Bool("sweep-only-on-pass", false, "Only sweep Node A back to -return-to when all prior phases pass (always recovers ephemeral Node B back to Node A on failure)")
 	flag.Parse()
 
-	if strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM")) != "I_UNDERSTAND" {
-		fmt.Fprintln(os.Stderr, "ERROR: live Mainnet acceptance test requires NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
-		os.Exit(2)
-	}
 	// Allow local loopback httptest.Server for Phase 6 mock OpenAI L0 proxy upstream.
 	_ = os.Setenv("NEKTAR_ALLOW_LOCAL_PEERS", "1")
 	retAddr := strings.TrimSpace(*returnTo)
@@ -666,10 +662,9 @@ func bootLiveNode(ctx context.Context, name, dir, overlayURL, openAIUpstream str
 		return nil, err
 	}
 	port, err := chain.Open(ctx, chain.Config{
-		Network:        "main",
-		MainnetConfirm: "I_UNDERSTAND",
-		DataDir:        dir,
-		WalletMode:     "embedded",
+		Network:    "main",
+		DataDir:    dir,
+		WalletMode: "embedded",
 		SpendGuard: core.SpendGuardOpts{
 			MaxFeeSatsPerTx: 5000,
 			MaxSpendSatsDay: 100000,

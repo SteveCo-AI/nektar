@@ -124,7 +124,7 @@ func walletSend(args []string) error {
 	to := fs.String("to", "", "Destination P2PKH address, <handle>@domain, or 66-hex BRC-100 identity pubkey")
 	sats := fs.Uint64("sats", 0, "Amount in satoshis to send")
 	desc := fs.String("desc", "nektar wallet send", "Action description")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
@@ -137,7 +137,6 @@ func walletSend(args []string) error {
 			"to":          *to,
 			"sats":        *sats,
 			"description": *desc,
-			"confirm":     *confirm,
 		})
 		if err != nil {
 			return err
@@ -152,9 +151,6 @@ func walletSend(args []string) error {
 	defer rt.closeFn()
 	if rt.mem.Chain().WalletMode() == "client" {
 		return errors.New("direct wallet sends are disabled in BSV Desktop client mode — send funds directly from BSV Desktop (Nektar holds zero signing keys)")
-	}
-	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet send requires --confirm I_UNDERSTAND")
 	}
 	sa := nwallet.SendArgs{Satoshis: *sats, Description: *desc}
 	t := strings.TrimSpace(*to)
@@ -186,7 +182,7 @@ func walletSweep(args []string) error {
 	revokeCarriers := fs.Bool("revoke-carriers", false, "Emergency kill-switch: also spend 1-sat PushDrop carrier funding slots")
 	maxPerTx := fs.Int("max-per-tx", nwallet.DefaultSweepChunkInputs, "Maximum inputs per sweep transaction chunk")
 	paymail := fs.Bool("paymail", false, "Force BSValias Paymail resolution for <alias>@<domain>")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
@@ -204,7 +200,6 @@ func walletSweep(args []string) error {
 			"revokeCarriers":  *revokeCarriers,
 			"maxPerTx":        *maxPerTx,
 			"paymail":         *paymail,
-			"confirm":         *confirm,
 		})
 		if err != nil {
 			return err
@@ -219,9 +214,6 @@ func walletSweep(args []string) error {
 	defer rt.closeFn()
 	if rt.mem.Chain().WalletMode() == "client" {
 		return errors.New("direct wallet sends are disabled in BSV Desktop client mode — send funds directly from BSV Desktop (Nektar holds zero signing keys)")
-	}
-	if rt.mem.Chain().Mainnet() && !*dryRun && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet sweep requires --confirm I_UNDERSTAND (or pass --dry-run)")
 	}
 	if *toDesktop {
 		res, err := rt.mem.Chain().SweepToDesktop(ctx, *wireURL, true)

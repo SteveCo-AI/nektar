@@ -60,7 +60,7 @@ type NetworkSpec struct {
 // across CLI commands, UI switchboards, MCP stdio bridges, and OS reboots.
 type ActiveProfile struct {
 	Network        string `json:"network"`                  // "main" | "testnet" | "regtest"
-	MainnetConfirm bool   `json:"mainnetConfirm,omitempty"` // true once operator explicitly confirmed I_UNDERSTAND
+	MainnetConfirm bool   `json:"mainnetConfirm,omitempty"` // deprecated no-op kept for JSON compatibility
 	UpdatedAt      int64  `json:"updatedAt"`
 }
 
@@ -84,12 +84,12 @@ func NormalizeNetwork(raw string) string {
 	}
 }
 
-// NormalizeNetworkDefault normalizes raw and defaults empty strings to "testnet".
+// NormalizeNetworkDefault normalizes raw and defaults empty strings to "main".
 func NormalizeNetworkDefault(raw string) string {
 	if n := NormalizeNetwork(raw); n != "" {
 		return n
 	}
-	return "testnet"
+	return "main"
 }
 
 // NetworksCompatible reports whether two network strings refer to the same BSV network.
@@ -298,7 +298,7 @@ func WriteActiveProfile(baseDir string, prof ActiveProfile) error {
 //  1. Explicit CLI flag (flagNet)
 //  2. Explicit NEKTAR_NETWORK env var
 //  3. Persisted ~/.nektar/active-profile.json (survives reboots & MCP restarts!)
-//  4. Default "testnet"
+//  4. Default "main"
 func ResolveEffectiveNetwork(flagNet, baseDir string) string {
 	if n := NormalizeNetwork(flagNet); n != "" {
 		return n
@@ -309,7 +309,7 @@ func ResolveEffectiveNetwork(flagNet, baseDir string) string {
 	if prof, ok := ReadActiveProfile(baseDir); ok && prof.Network != "" {
 		return prof.Network
 	}
-	return "testnet"
+	return "main"
 }
 
 // ReadDataDirSentinel returns the network recorded in <dataDir>/NETWORK, if present.

@@ -301,7 +301,42 @@ func isUnderTempDir(dataDir string) bool {
 	return strings.HasPrefix(strings.ToLower(absDir), strings.ToLower(absTmp))
 }
 
-func postBridgeLine(ctx context.Context, hc *http.Client, endpoint, bearerToken, line string) (*http.Response, error) {
+type bridgeClientHeaders struct {
+	name    string
+	version string
+	mcpApps bool
+}
+
+func inspectBridgeInitializeLine(line string, hdr *bridgeClientHeaders) {
+	if !strings.Contains(line, `"initialize"`) {
+		return
+	}
+	var env struct {
+		Method string `json:"method"`
+		Params struct {
+			ClientInfo struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"clientInfo"`
+			Capabilities struct {
+				Extensions   map[string]any `json:"extensions"`
+				Experimental map[string]any `json:"experimental"`
+			} `json:"capabilities"`
+		} `json:"params"`
+	}
+	if json.Unmarshal([]byte(line), &env) != nil || env.Method != "initialize" {
+		return
+	}
+	if n := strings.TrimSpace(env.Params.ClientInfo.Name); n != "" {
+		hdr.name = n
+		hdr.version = strings.TrimSpace(env.Params.ClientInfo.Version)
+	}
+	_, extOK := env.Params.Capabilities.Extensions["io.modelcontextprotocol/ui"]
+	_, expOK := env.Params.Capabilities.Experimental["io.modelcontextprotocol/ui"]
+	hdr.mcpApps = extOK || expOK
+}
+
+func postBridgeLine(ctx context.Context, hc *http.Client, endpoint, bearerToken, line string, hdr bridgeClientHeaders) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader([]byte(line)))
 	if err != nil {
 		return nil, err
@@ -310,6 +345,15 @@ func postBridgeLine(ctx context.Context, hc *http.Client, endpoint, bearerToken,
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
+	}
+	if hdr.name != "" {
+		req.Header.Set("X-Nektar-Client", hdr.name)
+	}
+	if hdr.version != "" {
+		req.Header.Set("X-Nektar-Client-Version", hdr.version)
+	}
+	if hdr.mcpApps {
+		req.Header.Set("X-Nektar-MCP-Apps", "1")
 	}
 	return hc.Do(req)
 }
@@ -394,6 +438,7 @@ func RunStdioBridgeForNetwork(ctx context.Context, daemonURL, bearerToken, expec
 	}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	var clientHdr bridgeClientHeaders
 
 	for sc.Scan() {
 		select {
@@ -405,9 +450,10 @@ func RunStdioBridgeForNetwork(ctx context.Context, daemonURL, bearerToken, expec
 		if line == "" {
 			continue
 		}
+		inspectBridgeInitializeLine(line, &clientHdr)
 		reqID, hasID := extractJSONRPCID([]byte(line))
 
-		resp, err := postBridgeLine(ctx, hc, endpoint, bearerToken, line)
+		resp, err := postBridgeLine(ctx, hc, endpoint, bearerToken, line, clientHdr)
 		if err != nil {
 			// On connection refused / daemon restart, re-discover the live daemon once.
 			// When expectedNetwork is explicitly pinned (--network / NEKTAR_NETWORK), enforce strict match;
@@ -427,7 +473,7 @@ func RunStdioBridgeForNetwork(ctx context.Context, daemonURL, bearerToken, expec
 				} else if info.Token != "" {
 					bearerToken = info.Token
 				}
-				resp, err = postBridgeLine(ctx, hc, endpoint, bearerToken, line)
+				resp, err = postBridgeLine(ctx, hc, endpoint, bearerToken, line, clientHdr)
 			}
 		}
 		if err != nil {

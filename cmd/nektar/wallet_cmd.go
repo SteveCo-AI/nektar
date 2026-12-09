@@ -85,7 +85,7 @@ Subcommands:
   nektar wallet consolidate [--below 10000] [--max 100]          Merge fragmented small UTXOs into clean reserve outputs
   nektar wallet fuel [--target 64] [--sats 2000]                 Pre-warm exact-denomination fuel UTXOs for high-load bursts
   nektar wallet recovery split|combine [--threshold 2 --shares 3] Shamir GF(256) k-of-n root seed threshold recovery
-  nektar wallet network <test|main> [--confirm I_UNDERSTAND]     Switch active BSV network profile (main :18420 <-> test :18430)
+  nektar wallet network <main|test>                              Switch active BSV network profile (main :18420 <-> test :18430)
   nektar wallet vault <deploy|status|pause|resume|rotate-agent|sweep>  Manage on-chain agent spending vault covenant
   nektar wallet bond <open|commit|status|seize|close>            Manage on-chain checkpoint SLA bond covenant`)
 }

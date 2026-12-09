@@ -15,6 +15,8 @@
     enrichDiffLines,
     formatFreshnessLabel,
     formatRightsLabel,
+    normalizeFreshnessOption,
+    normalizeRightsOption,
     summarizeInlineDiff
   } from '../lib/diff'
   import { agoUnix, decodeInline, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
@@ -106,8 +108,8 @@
   let marketEditOpen = $state(false)
   let publishBusy = $state(false)
   let priceDraft = $state('150')
-  let rightsDraft = $state('commercial')
-  let freshnessDraft = $state('daily')
+  let rightsDraft = $state<'inference_only' | 'distill_resellable'>('inference_only')
+  let freshnessDraft = $state<'ephemeral' | 'versioned' | 'evergreen'>('versioned')
 
   const isListedLive = $derived(Boolean(links.listing?.active))
 
@@ -130,8 +132,8 @@
   // Sync draft market fields whenever listing changes
   $effect(() => {
     priceDraft = String(links.listing?.priceSats ?? 150)
-    rightsDraft = links.listing?.usageRights || 'commercial'
-    freshnessDraft = links.listing?.freshnessClass || 'daily'
+    rightsDraft = normalizeRightsOption(links.listing?.usageRights)
+    freshnessDraft = normalizeFreshnessOption(links.listing?.freshnessClass)
   })
 
   const compareDiff = $derived.by(() => {
@@ -603,18 +605,16 @@
           <label class="cf-fld">
             <span class="mut xs">Usage rights</span>
             <select class="msg-in" bind:value={rightsDraft}>
-              <option value="commercial">Commercial</option>
-              <option value="internal">Internal use</option>
-              <option value="citation_only">Citation only</option>
+              <option value="inference_only">Inference only</option>
+              <option value="distill_resellable">Distill &amp; resell</option>
             </select>
           </label>
           <label class="cf-fld">
             <span class="mut xs">Freshness</span>
             <select class="msg-in" bind:value={freshnessDraft}>
-              <option value="live">Live feed</option>
-              <option value="daily">Daily</option>
-              <option value="weekly">Weekly</option>
-              <option value="static">Static</option>
+              <option value="ephemeral">Ephemeral (live)</option>
+              <option value="versioned">Versioned</option>
+              <option value="evergreen">Evergreen (static)</option>
             </select>
           </label>
           <button type="submit" class="btn-pri" disabled={publishBusy}>

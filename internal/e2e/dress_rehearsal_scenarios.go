@@ -620,7 +620,7 @@ func runScenarioS5ProxyAndMCPApps(ctx context.Context, dir string, lr *latencyRe
 	if !strings.Contains(string(initBytes), "io.modelcontextprotocol/ui") {
 		return 5, "", fmt.Errorf("missing io.modelcontextprotocol/ui extension in initialize: %s", string(initBytes))
 	}
-	for _, uri := range []string{server.MCPAppProvenanceURI, server.MCPAppWalletSwitchboardURI, server.MCPAppMarketExplorerURI} {
+	for _, uri := range []string{server.MCPAppGroundedAnswerURI, server.MCPAppWalletSwitchboardURI, server.MCPAppMarketExplorerURI} {
 		rOut, rErr := mcpCall(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": map[string]any{"uri": uri}})
 		if rErr != nil {
 			return 6, "", rErr

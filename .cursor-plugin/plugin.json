@@ -1,0 +1,21 @@
+{
+  "name": "nektar",
+  "displayName": "Nektar — Provable Agent Memory",
+  "version": "0.2.2",
+  "description": "Encrypted, Git-versioned agent memory anchored on BSV with checkable nektarr1.* receipts and offline .receipt.json audit bundles.",
+  "author": {
+    "name": "kryptokrates",
+    "url": "https://github.com/kryptokrates/nektar"
+  },
+  "repository": "https://github.com/kryptokrates/nektar",
+  "license": "MIT",
+  "skills": ["./skills/nektar-memory"],
+  "rules": ["./.cursor-plugin/rules/nektar-memory.mdc"],
+  "hooks": "./.cursor-plugin/hooks/hooks.json",
+  "mcpServers": {
+    "nektar": {
+      "command": "nektar",
+      "args": ["mcp"]
+    }
+  }
+}

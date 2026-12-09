@@ -118,6 +118,18 @@ func TestProvenanceSpansStrictWordsOnly(t *testing.T) {
 	if strings.Contains(ga.LinkedAnswer, "[$45]") || strings.Contains(ga.LinkedAnswer, "[around $45]") {
 		t.Fatalf("unverified AI guess '$45' MUST NOT be hyperlinked: %s", ga.LinkedAnswer)
 	}
+	if !strings.Contains(ga.RefLinkedAnswer, "[peanuts][1]") || !strings.Contains(ga.RefLinkedAnswer, "[1]: "+ga.VerifyURL+"#cite-1") {
+		t.Fatalf("expected reference-style Markdown link for peanuts, got: %s", ga.RefLinkedAnswer)
+	}
+	if strings.Contains(ga.RefLinkedAnswer, "[$45]") {
+		t.Fatalf("unverified AI guess '$45' MUST NOT be reference-linked: %s", ga.RefLinkedAnswer)
+	}
+	if got := FormatCiteURL("https://verify.nektar.run/#nektarr1.abc", 2); got != "https://verify.nektar.run/?cite=2#nektarr1.abc" {
+		t.Fatalf("FormatCiteURL fragment URL = %q, want ?cite=2#nektarr1.abc", got)
+	}
+	if got := FormatCiteURL("http://127.0.0.1:18420/v1/verify/nektarr1.abc", 2); got != "http://127.0.0.1:18420/v1/verify/nektarr1.abc#cite-2" {
+		t.Fatalf("FormatCiteURL path URL = %q, want #cite-2", got)
+	}
 	if !strings.Contains(ga.TraceText, "Nektar verified memory trace (3 sources):") {
 		t.Fatalf("expected concise TraceText, got: %s", ga.TraceText)
 	}

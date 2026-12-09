@@ -56,6 +56,7 @@ var canonicalCLICommands = map[string]func([]string) error{
 	"dock":     cmdDock,
 	"remember": cmdRemember,
 	"recall":   cmdRecall,
+	"ask":      cmdAsk,
 	"prove":    cmdProve,
 	"verify":   cmdVerify,
 	"status":   cmdStatus,
@@ -155,8 +156,8 @@ func printUsage() {
 Usage: nektar <command> [flags]
 
 Server & AI Integration:
-  serve       Run Nektar MCP & HTTP server in foreground (127.0.0.1:18430 testnet | :18420 mainnet)
-  up          Start background Nektar daemon & auto-dock AI apps (--mainnet --confirm I_UNDERSTAND | --offline)
+  serve       Run Nektar MCP & HTTP server in foreground (127.0.0.1:18420 mainnet | :18430 testnet)
+  up          Start background Nektar daemon & auto-dock AI apps (follows BSV Wallet or Mainnet; --testnet | --offline)
   down        Stop running background Nektar daemon (--uninstall-service)
   dock        Connect AI apps & MCP clients (Claude, Cursor, Codex, VS Code, OpenAI…)
 
@@ -170,25 +171,29 @@ Node & Funding:
   status      Show live node identity, network, wallet balance & anchored Memories
   wallet      BRC-100 wallet & network profile: status | address | fund | sync | sweep | network
 
-Run 'nektar <command> --help' for options, or 'nektar help --all' for Git VCS (mem) & experimental market/hub commands.`)
+Run 'nektar <command> --help' for options, or 'nektar help --all' for Git VCS (mem), market, box & hub commands.`)
 }
 
 func printUsageAll() {
 	printUsage()
 	fmt.Println(`
-Advanced VCS, Diagnostics & Experimental Infrastructure (--enable-market):
+Market, Boxes, Hubs, Git VCS & Diagnostics:
+  ask         Ask a question grounded in your Memories with underlined clickable terminal links (` + "`nektar ask --help`" + `)
   mem         Git-style Memory VCS, branches, merge, diff, ingest, watch & embeddings (` + "`nektar mem --help`" + `)
   doctor      Run health & pre-flight checks (--mainnet | --hub | --strict)
-  market      Experimental Capsule market: search | buy | sell | standing | ticker | policy (` + "`nektar market --help`" + `)
-  box         Experimental pay-per-call WASM Boxes: list | publish | call | run | pack | pipeline (` + "`nektar box --help`" + `)
-  hub         Experimental Discovery Hubs & overlay infra: list | join | leave | up | down | status
-  handle      Experimental human identity (<name>@nektar.run): claim | show | resolve | rotate
+  market      Capsule market: search | buy | sell | standing | ticker | policy (` + "`nektar market --help`" + `)
+  box         Pay-per-call WASM Boxes: list | publish | call | run | pack | pipeline (` + "`nektar box --help`" + `)
+  hub         Discovery Hubs & overlay infra: list | join | leave | up | down | status
+  handle      Human identity (<name>@nektar.run): claim | show | resolve | rotate
   ops         Maintenance: backup | service | zk | seed | version | upgrade`)
 }
 
 func envMarketEnabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_ENABLE_MARKET")))
-	return v == "1" || v == "true" || v == "yes"
+	if v == "0" || v == "false" || v == "no" || v == "off" {
+		return false
+	}
+	return true
 }
 
 func resolveDefaultToolProfile(enableMarket bool) string {
@@ -267,19 +272,21 @@ func buildJevMatcherFromEnv(network string) market.Matcher {
 
 // registerNetworkFlags attaches consistent --network and --mainnet flags to fs.
 func registerNetworkFlags(fs *flag.FlagSet, defaultNet string) func() string {
-	netFlag := fs.String("network", defaultNet, "Network override (testnet|main|regtest|memory)")
+	netFlag := fs.String("network", defaultNet, "Network override (main|testnet|regtest|memory; default follows BSV Wallet or main)")
 	mainnetFlag := fs.Bool("mainnet", false, "Shorthand for --network main")
+	testnetFlag := fs.Bool("testnet", false, "Shorthand for --network testnet")
 	return func() string {
-		if *mainnetFlag {
-			visitedNet := false
-			fs.Visit(func(f *flag.Flag) {
-				if f.Name == "network" {
-					visitedNet = true
-				}
-			})
-			if !visitedNet || strings.TrimSpace(*netFlag) == "" {
-				return "main"
+		visitedNet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "network" {
+				visitedNet = true
 			}
+		})
+		if *testnetFlag && (!visitedNet || strings.TrimSpace(*netFlag) == "") {
+			return "testnet"
+		}
+		if *mainnetFlag && (!visitedNet || strings.TrimSpace(*netFlag) == "") {
+			return "main"
 		}
 		return strings.TrimSpace(*netFlag)
 	}
@@ -312,13 +319,11 @@ func shouldPersistActiveProfile(dataDirFlag, effectiveNet string) bool {
 	return strings.TrimSpace(dataDirFlag) == "" && strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")) == ""
 }
 
-func persistActiveNetworkProfile(effectiveNet, confirm string) error {
+func persistActiveNetworkProfile(effectiveNet, _ string) error {
 	norm := core.NormalizeNetworkDefault(effectiveNet)
-	prev, _ := core.ReadActiveProfile("")
-	confirmedMain := prev.MainnetConfirm || (norm == "main" && strings.TrimSpace(confirm) == "I_UNDERSTAND")
 	return core.WriteActiveProfile("", core.ActiveProfile{
 		Network:        norm,
-		MainnetConfirm: confirmedMain,
+		MainnetConfirm: norm == "main",
 	})
 }
 
@@ -340,21 +345,21 @@ func detectDaemon(dataDirFlag, networkFlag string) (*server.DaemonInfo, bool) {
 	if prof, ok := core.ReadActiveProfile(""); ok && prof.Network != "" {
 		return server.DetectLiveDaemon(defaultDataDirForNetwork(prof.Network))
 	}
-	if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork("testnet")); ok {
-		return info, true
-	}
 	if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork("main")); ok {
 		return info, true
 	}
-	return server.DetectAnyLiveDaemon(defaultDataDirForNetwork("testnet"))
+	if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork("testnet")); ok {
+		return info, true
+	}
+	return server.DetectAnyLiveDaemon(defaultDataDirForNetwork("main"))
 }
 
-// detectAllLiveDaemons enumerates all currently reachable local profile daemons (testnet, main, regtest)
+// detectAllLiveDaemons enumerates all currently reachable local profile daemons (main, testnet, regtest)
 // deduplicated by URL so CLI commands like `verify` can auto-fallback and warn on multi-daemon hosts.
 func detectAllLiveDaemons() []*server.DaemonInfo {
 	seen := make(map[string]bool, 3)
 	var out []*server.DaemonInfo
-	for _, netName := range []string{"testnet", "main", "regtest"} {
+	for _, netName := range []string{"main", "testnet", "regtest"} {
 		if info, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(netName)); ok && info != nil {
 			key := strings.TrimRight(info.URL, "/")
 			if key == "" || seen[key] {
@@ -392,7 +397,7 @@ func resolveEffectiveNetworkForDir(flagNet, dataDirOverride string) string {
 		if sentNet, ok, err := core.ReadDataDirSentinel(explicitDir); err == nil && ok && sentNet != "" {
 			return sentNet
 		}
-		return "testnet"
+		return "main"
 	}
 	return core.ResolveEffectiveNetwork("", "")
 }
@@ -411,12 +416,6 @@ func buildChainConfigForRuntime(net, dir string) chain.Config {
 		maxDay = envUint64("NEKTAR_MAX_SPEND_SATS_PER_DAY", spec.MaxSpendDay)
 	}
 	minIntervalMs := envUint64("NEKTAR_MIN_BROADCAST_INTERVAL_MS", 0)
-	mainnetConfirm := strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-	if mainnetConfirm == "" && net == "main" && strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR")) == "" && filepath.Clean(dir) == filepath.Clean(defaultDataDirForNetwork("main")) {
-		if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
-			mainnetConfirm = "I_UNDERSTAND"
-		}
-	}
 	return chain.Config{
 		Network:                  net,
 		DataDir:                  dir,
@@ -431,10 +430,9 @@ func buildChainConfigForRuntime(net, dir string) chain.Config {
 		ZeroConfMaxSats:          envUint64("NEKTAR_ZERO_CONF_MAX_SATS", 0),
 		ZeroConfMaxAggregateSats: envUint64("NEKTAR_ZERO_CONF_AGG_SATS", 0),
 		ArcadeKey:                os.Getenv("NEKTAR_ARCADE_KEY"),
-		RPCUser:         os.Getenv("NEKTAR_RPC_USER"),
-		RPCPass:         os.Getenv("NEKTAR_RPC_PASS"),
-		WoCKey:          os.Getenv("NEKTAR_WOC_KEY"),
-		MainnetConfirm:  mainnetConfirm,
+		RPCUser:                  os.Getenv("NEKTAR_RPC_USER"),
+		RPCPass:                  os.Getenv("NEKTAR_RPC_PASS"),
+		WoCKey:                   os.Getenv("NEKTAR_WOC_KEY"),
 		SpendGuard: core.SpendGuardOpts{
 			MaxFeeSatsPerTx: maxFee,
 			MaxSpendSatsDay: maxDay,

@@ -1,18 +1,18 @@
 # Nektar
 
-> Provable memory for AI agents: one static zero-CGO Go binary (`nektar`) implementing the `remember → anchor → prove → verify` loop — Git-versioned encrypted Memories, automatic 20-second Bitcoin (BSV) Merkle batch anchors, and standalone `.receipt.json` proofs (`AuditBundle` + `nektarr1.*`) verifiable offline with zero database or trust in the operator. Optional experimental Capsule Market, WASM Boxes, and Discovery Hubs are available behind `--enable-market` (`NEKTAR_ENABLE_MARKET=1`).
+> Provable memory for AI agents: one static zero-CGO Go binary (`nektar`) implementing the `remember → anchor → prove → verify` loop — Git-versioned encrypted Memories, automatic 20-second Bitcoin (BSV) Merkle batch anchors, standalone `.receipt.json` proofs (`AuditBundle` + `nektarr1.*`) verifiable offline with zero database or trust in the operator, plus built-in Capsule Market, pay-per-call WASM Boxes, and LightBSV Discovery Hubs (enabled by default; pass `--enable-market=false` or `NEKTAR_ENABLE_MARKET=0` for 5-tool memory-only mode).
 
 ## Core Pages
 
-- [Home](https://nektar.run/): 1-line install and quickstart for agent builders & operators (`Connect AI agents` vs `Prove & audit`, Testnet `:18430` / Mainnet `:18420`).
-- [Commands & Handbook](https://nektar.run/docs/): Interactive reference covering the **10 core default CLI commands** (`serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet`), the **5 default `"memory"` MCP tools** (`remember`, `recall`, `groundedAnswer`, `verify`, `memory`), `POST /v1/verify/bundle`, and opt-in `--enable-market` commands/tools.
+- [Home](https://nektar.run/): 1-line install and quickstart for agent builders & operators (`Connect AI agents` vs `Prove & audit`; follows your running BSV Desktop wallet or defaults to Mainnet `:18420`, `--testnet` for sandbox `:18430`).
+- [Commands & Handbook](https://nektar.run/docs/): Interactive reference covering all CLI commands (`serve`, `up`, `down`, `dock`, `remember`, `recall`, `ask`, `prove`, `verify`, `status`, `wallet`, `mem`, `doctor`, `market`, `box`, `hub`, `handle`, `ops`), the **10 default `"agent"` MCP tools** (plus the 5-tool `"memory"` subset and 11-tool `"operator"` profile), and local HTTP REST + `POST /v1/verify/bundle` APIs.
 - [Receipt Verifier](https://nektar.run/verify): Drag-and-drop `.receipt.json` bundle verifier and zero-leakage `#nektarr1.*` browser verifier.
-- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Full technical reference for autonomous AI agents (install, Memory-mode defaults, 5-tool MCP surface, `nektar prove` + standalone `nektar verify receipt.json`, L0 OpenAI/Anthropic proxy, Mainnet custody, environment variables, and opt-in `--enable-market` subsystems).
+- [Complete Agent & Operator Manual (llm.txt)](https://nektar.run/llm.txt): Full technical reference for autonomous AI agents (install, default 10-tool MCP surface & 5-tool memory-only option, 21-client docking + native plugins/`.mcpb`/`--project`, `nektar prove` + standalone `nektar verify receipt.json`, L0 OpenAI/Anthropic proxy, BSV Wallet integration, Market/Boxes/Hubs, and environment variables).
 - [Full LLM Manual Mirror (llms-full.txt)](https://nektar.run/llms-full.txt): Byte-identical mirror of `llm.txt` at the standard `llms-full.txt` path.
 
-## Public Testnet Faucet & Optional Experimental Hubs (`--enable-market`)
+## Public Discovery Hubs
 
-- Testnet Starter Fuel & Hub EU: https://testnet.nektar.run
-- Testnet Hub US: https://testnet2.nektar.run
 - Mainnet Hub EU: https://overlay.nektar.run
 - Mainnet Hub US: https://overlay2.nektar.run
+- Testnet Starter Fuel & Hub EU (`--testnet`): https://testnet.nektar.run
+- Testnet Hub US (`--testnet`): https://testnet2.nektar.run

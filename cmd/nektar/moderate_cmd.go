@@ -50,7 +50,7 @@ func resolveModerateDenyPath(explicitDeny, dataDir, netName string) string {
 	if dir == "" {
 		net := strings.TrimSpace(netName)
 		if net == "" {
-			net = envOr("NEKTAR_NETWORK", "testnet")
+			net = envOr("NEKTAR_NETWORK", "main")
 		}
 		dir = defaultDataDirForNetwork(net)
 	}
@@ -102,7 +102,7 @@ func cmdModerateBlockOrTombstone(tombstone bool, args []string) error {
 		} else {
 			effNet := strings.TrimSpace(*netName)
 			if effNet == "" {
-				effNet = envOr("NEKTAR_NETWORK", "testnet")
+				effNet = envOr("NEKTAR_NETWORK", "main")
 			}
 			effDir := strings.TrimSpace(*dataDir)
 			if effDir == "" {

@@ -191,9 +191,6 @@ func (tb *Toolbox) ExecSwitchNetwork(ctx context.Context, in SwitchNetworkInput)
 	default:
 		return nil, fmt.Errorf("network must be main|test|regtest, got %q", in.Network)
 	}
-	if raw == "main" && strings.TrimSpace(in.Confirm) != "I_UNDERSTAND" {
-		return nil, errors.New("switching to BSV Mainnet requires confirm: \"I_UNDERSTAND\"")
-	}
 	spec := core.SpecForNetwork(raw)
 	targetURL := fmt.Sprintf("http://127.0.0.1:%d", spec.DefaultHTTPPort)
 	targetDir := core.ProfileDataDir("", raw)
@@ -248,9 +245,6 @@ func autoStartSiblingDaemon(ctx context.Context, raw string, defaultPort int) (b
 		return false, ""
 	}
 	upArgs := []string{"up", "--network", raw, "--no-open", "--no-dock", "--json"}
-	if raw == "main" {
-		upArgs = append(upArgs, "--confirm", "I_UNDERSTAND")
-	}
 	sCtx, sCancel := context.WithTimeout(ctx, 20*time.Second)
 	defer sCancel()
 	cmd := exec.CommandContext(sCtx, exePath, upArgs...)
@@ -281,7 +275,8 @@ func redockOnNetworkSwitch(targetDir, targetURL string) string {
 		}
 		_ = WriteActiveDaemonPointer("", targetDir, *info)
 	}
-	enableMkt := strings.EqualFold(os.Getenv("NEKTAR_ENABLE_MARKET"), "1") || strings.EqualFold(os.Getenv("NEKTAR_ENABLE_MARKET"), "true")
+	mktEnv := strings.ToLower(strings.TrimSpace(os.Getenv("NEKTAR_ENABLE_MARKET")))
+	enableMkt := mktEnv != "0" && mktEnv != "false" && mktEnv != "no" && mktEnv != "off"
 	_ = dock.Apply(dock.Options{
 		Home:         home,
 		ExePath:      exePath,

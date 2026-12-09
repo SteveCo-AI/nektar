@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "hooks": {
+    "beforeSubmitPrompt": [
+      {
+        "type": "command",
+        "command": "nektar hook prefetch --client cursor"
+      }
+    ],
+    "afterAgentResponse": [
+      {
+        "type": "command",
+        "command": "nektar hook verify-receipt --client cursor"
+      }
+    ],
+    "stop": [
+      {
+        "type": "command",
+        "command": "nektar hook outcome --client cursor"
+      }
+    ]
+  }
+}

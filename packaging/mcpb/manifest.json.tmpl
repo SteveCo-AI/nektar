@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/modelcontextprotocol/mcpb/main/schemas/mcpb-manifest-v0.4.schema.json",
+  "manifest_version": "0.4",
+  "name": "nektar",
+  "display_name": "Nektar — Provable Agent Memory",
+  "version": "{{VERSION}}",
+  "description": "Encrypted, Git-versioned agent memory anchored on BSV with checkable nektarr1.* receipts and offline .receipt.json bundles.",
+  "author": {
+    "name": "kryptokrates",
+    "url": "https://github.com/kryptokrates/nektar"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kryptokrates/nektar"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "bin/nektar{{EXT}}",
+    "mcp_config": {
+      "command": "${__dirname}/bin/nektar{{EXT}}",
+      "args": ["mcp"]
+    }
+  },
+  "tools": [
+    {
+      "name": "remember",
+      "description": "Save encrypted, Git-versioned memory fragments anchored on BSV."
+    },
+    {
+      "name": "recall",
+      "description": "Recall verified fragments across memories or historical anchor commits."
+    },
+    {
+      "name": "groundedAnswer",
+      "description": "Emit a claim-checked answer with a verifiable nektarr1.* receipt footer."
+    },
+    {
+      "name": "verify",
+      "description": "Verify receipts or export standalone offline-verifiable .receipt.json bundles."
+    },
+    {
+      "name": "memory",
+      "description": "Manage Git-versioned memories (list, log, diff, branch, merge, anchor, ingest)."
+    }
+  ],
+  "compatibility": {
+    "platforms": ["{{PLATFORM}}"]
+  }
+}

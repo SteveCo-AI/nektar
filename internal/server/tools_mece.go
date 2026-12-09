@@ -172,7 +172,7 @@ type MCPNodeInput struct {
 	Mainnet         bool   `json:"mainnet,omitempty" jsonschema:"Run mainnet pre-flight checks (action=doctor)"`
 	Hub             bool   `json:"hub,omitempty" jsonschema:"Run Hub diagnostics (action=doctor)"`
 	Network         string `json:"network,omitempty" jsonschema:"Target profile for UI switchNetwork (main|test|regtest)"`
-	Confirm         string `json:"confirm,omitempty" jsonschema:"Mainnet confirmation string (I_UNDERSTAND)"`
+	Confirm         string `json:"confirm,omitempty" jsonschema:"Deprecated no-op field kept for backwards compatibility"`
 	MaxPerDaySats   uint64 `json:"maxPerDaySats,omitempty" jsonschema:"Daily SpendGuard cap in sats"`
 	MaxFeePerTxSats uint64 `json:"maxFeePerTxSats,omitempty" jsonschema:"Per-tx SpendGuard fee cap in sats"`
 	ApprovalID      string `json:"approvalId,omitempty" jsonschema:"Pending SpendPolicy approval ID"`

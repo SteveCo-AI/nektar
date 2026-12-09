@@ -277,32 +277,61 @@ export function summarizeInlineDiff(tokens: InlineDiffToken[]): DiffSummary {
   return { addedChars, removedChars, label }
 }
 
-export function formatRightsLabel(rights?: string): string {
-  switch (rights) {
+export function normalizeRightsOption(rights?: string): 'inference_only' | 'distill_resellable' {
+  switch ((rights ?? '').trim().toLowerCase()) {
+    case 'distill_resellable':
     case 'commercial':
-      return 'Commercial'
-    case 'internal':
-      return 'Internal'
-    case 'citation_only':
-      return 'Citation only'
-    case 'private_use':
-      return 'Private use'
+      return 'distill_resellable'
     default:
-      return rights ? rights.replace(/_/g, ' ') : 'Commercial'
+      return 'inference_only'
+  }
+}
+
+export function normalizeFreshnessOption(freshness?: string): 'ephemeral' | 'versioned' | 'evergreen' {
+  switch ((freshness ?? '').trim().toLowerCase()) {
+    case 'ephemeral':
+    case 'live':
+    case 'realtime':
+      return 'ephemeral'
+    case 'evergreen':
+    case 'static':
+      return 'evergreen'
+    default:
+      return 'versioned'
+  }
+}
+
+export function formatRightsLabel(rights?: string): string {
+  switch ((rights ?? '').trim().toLowerCase()) {
+    case 'distill_resellable':
+    case 'commercial':
+      return 'Distill & resell'
+    case 'inference_only':
+    case 'internal':
+    case 'citation_only':
+    case 'private_use':
+    case '':
+      return 'Inference only'
+    default:
+      return rights ? rights.replace(/_/g, ' ') : 'Inference only'
   }
 }
 
 export function formatFreshnessLabel(freshness?: string): string {
-  switch (freshness) {
+  switch ((freshness ?? '').trim().toLowerCase()) {
+    case 'ephemeral':
     case 'live':
-      return 'Live'
+    case 'realtime':
+      return 'Ephemeral'
+    case 'versioned':
     case 'daily':
-      return 'Daily'
     case 'weekly':
-      return 'Weekly'
+    case '':
+      return 'Versioned'
+    case 'evergreen':
     case 'static':
-      return 'Static'
+      return 'Evergreen'
     default:
-      return freshness || 'Daily'
+      return freshness || 'Versioned'
   }
 }

@@ -235,7 +235,7 @@ func firstNonEmptyLine(text string) string {
 // via Broker.QueryPeer402 against a discovered NetworkOffer with an active QueryEndpoint.
 func (a *App) handleMarketProbeQuery(w http.ResponseWriter, r *http.Request) {
 	if a.broker == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market broker not attached (start with --enable-market)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market broker not attached"})
 		return
 	}
 	var in struct {

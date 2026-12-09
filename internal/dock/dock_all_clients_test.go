@@ -9,7 +9,7 @@ import (
 	"testing"
 )
 
-// TestDockAll19ClientsSchemaIdempotencyAndUninstall exercises every single one of the 19 supported AI
+// TestDockAll19ClientsSchemaIdempotencyAndUninstall exercises every single one of the 21 supported AI
 // clients end-to-end: detection, valid config schema generation, --enable-market propagation,
 // idempotent re-docking, and non-destructive uninstall.
 func TestDockAll19ClientsSchemaIdempotencyAndUninstall(t *testing.T) {
@@ -17,11 +17,11 @@ func TestDockAll19ClientsSchemaIdempotencyAndUninstall(t *testing.T) {
 	allIDs := []string{
 		"claude", "claude-desktop", "cursor", "vscode", "windsurf",
 		"zed", "cline", "roo-code", "opencode", "gemini", "antigravity",
-		"continue", "codex", "hermes", "openclaw", "goose", "openai",
-		"open-webui", "postman",
+		"copilot", "continue", "codex", "hermes", "openclaw", "goose",
+		"openbot", "openai", "open-webui", "postman",
 	}
 
-	// Verify DetectAll returns all 19 clients cleanly.
+	// Verify DetectAll returns all 21 clients cleanly.
 	detected := DetectAll(home)
 	if len(detected) != len(allIDs) {
 		t.Fatalf("expected %d supported clients in DetectAll, got %d", len(allIDs), len(detected))
@@ -65,9 +65,15 @@ func TestDockAll19ClientsSchemaIdempotencyAndUninstall(t *testing.T) {
 	validateJSONClients(t, resMap, exe)
 	validateNonJSONClients(t, home, resMap)
 
-	// 3. Verify DetectAll reports all 19 as Docked=true!
+	// 3. Verify DetectAll reports all MCP-dockable clients as Docked=true and OpenBot honestly as skill_only!
 	afterDock := DetectAll(home)
 	for _, c := range afterDock {
+		if c.ID == "openbot" {
+			if c.Docked || c.Health != "skill_only" {
+				t.Fatalf("after dock: expected openbot Docked=false Health=skill_only, got %+v", c)
+			}
+			continue
+		}
 		if !c.Docked {
 			t.Fatalf("after dock: expected client %q Docked=true (path=%s)", c.ID, c.ConfigPath)
 		}
@@ -102,7 +108,7 @@ func TestDockAll19ClientsSchemaIdempotencyAndUninstall(t *testing.T) {
 
 func validateJSONClients(t *testing.T, resMap map[string]ApplyResult, exe string) {
 	t.Helper()
-	stdMCP := []string{"claude", "claude-desktop", "cursor", "windsurf", "cline", "roo-code", "gemini", "antigravity"}
+	stdMCP := []string{"claude", "claude-desktop", "cursor", "windsurf", "cline", "roo-code", "gemini", "antigravity", "copilot"}
 	for _, id := range stdMCP {
 		raw, err := os.ReadFile(resMap[id].Files[0])
 		if err != nil {
@@ -204,17 +210,20 @@ func validateNonJSONClients(t *testing.T, home string, resMap map[string]ApplyRe
 		}
 	}
 
-	// OpenClaw embedded plugin includes Testnet 18430 discovery
-	ocPlugRaw, err := os.ReadFile(filepath.Join(home, ".openclaw", "plugins", "nektar", "index.mjs"))
+	// OpenClaw default mode writes conflict-free mcp.servers.nektar + SKILL.md
+	ocCfgRaw, err := os.ReadFile(filepath.Join(home, ".openclaw", "openclaw.json"))
 	if err != nil {
-		t.Fatalf("openclaw index.mjs missing: %v", err)
+		t.Fatalf("openclaw openclaw.json missing: %v", err)
 	}
-	if !strings.Contains(string(ocPlugRaw), "18430") || !strings.Contains(string(ocPlugRaw), "'test'") {
-		t.Fatalf("openclaw index.mjs missing Testnet :18430 / test daemon.json discovery")
+	if !strings.Contains(string(ocCfgRaw), `"servers"`) || !strings.Contains(string(ocCfgRaw), `"--enable-market"`) {
+		t.Fatalf("openclaw openclaw.json missing conflict-free mcp.servers.nektar:\n%s", string(ocCfgRaw))
+	}
+	if !fileExists(filepath.Join(home, ".openclaw", "skills", "nektar-memory", "SKILL.md")) {
+		t.Fatalf("openclaw SKILL.md missing")
 	}
 
-	// OpenAI SDK, Open WebUI, Postman JSON snippets valid
-	for _, id := range []string{"openai", "open-webui", "postman"} {
+	// OpenBot, OpenAI SDK, Open WebUI, Postman JSON snippets valid
+	for _, id := range []string{"openbot", "openai", "open-webui", "postman"} {
 		p := resMap[id].Files[len(resMap[id].Files)-1]
 		b, err := os.ReadFile(p)
 		if err != nil {

@@ -1471,16 +1471,11 @@ func RestoreArchiveFileWithPassphrase(ctx context.Context, archivePath, targetDa
 	if err := os.WriteFile(filepath.Join(keyDir, "wallet", "identity.json"), normID, 0o600); err != nil {
 		return nil, err
 	}
-	confirm := ""
-	if core.NormalizeNetwork(targetNet) == "main" {
-		confirm = "I_UNDERSTAND"
-	}
 	port, err := chain.Open(ctx, chain.Config{
-		Network:        core.NormalizeNetworkDefault(targetNet),
-		DataDir:        keyDir,
-		WalletMode:     "embedded",
-		MainnetConfirm: confirm,
-		TestTracker:    chain.NewSharedMemoryChain(),
+		Network:     core.NormalizeNetworkDefault(targetNet),
+		DataDir:     keyDir,
+		WalletMode:  "embedded",
+		TestTracker: chain.NewSharedMemoryChain(),
 	})
 	if err != nil {
 		return nil, err

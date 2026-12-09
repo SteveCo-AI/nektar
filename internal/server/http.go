@@ -58,7 +58,7 @@ type Config struct {
 	WorkflowAdminURL  string
 	ExposeWalletWire   bool // opt-in loopback-only BRC-100 wire at /v1/wallet/wire/
 	LoopbackBRC100Auth bool // allow direct bare-metal loopback browser sessions via local BRC-100 wallet (never set for remote/container/explicit-token deployments)
-	MarketDisabled     bool // true in default Memory mode unless --enable-market / NEKTAR_ENABLE_MARKET=1 is set
+	MarketDisabled     bool // opt-out flag to disable market/hub/box features (enabled by default)
 	DenyList          *policy.DenyList
 	HTTPClient        *http.Client
 }
@@ -365,6 +365,11 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 			app.auth104 = aSrv
 		}
 	}
+	if tb != nil && tb.activity != nil {
+		tb.activity.SetOnActivity(func(_ string, _ bool) {
+			app.BroadcastDashboardEvent("dock_activity")
+		})
+	}
 	if cfg.Broker != nil {
 		cfg.Broker.OnMarketTape(func(event string, ev market.MarketTapeEvent) {
 			evCopy := ev
@@ -495,7 +500,7 @@ func (a *App) BroadcastDashboardPayload(kind string, tape *market.MarketTapeEven
 	a.evMu.Unlock()
 }
 
-// MarketEnabled reports whether experimental market/hub/box features are active on this server.
+// MarketEnabled reports whether market/hub/box features are active on this server (true by default).
 func (a *App) MarketEnabled() bool {
 	return a == nil || !a.cfg.MarketDisabled
 }

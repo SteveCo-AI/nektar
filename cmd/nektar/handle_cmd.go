@@ -253,13 +253,13 @@ func cmdHandleRotate(args []string) error {
 	toPub := fs.String("to-pubkey", "", "New 66-hex compressed secp256k1 identity pubkey")
 	publicURL := fs.String("public-url", "", "Optional updated public HTTPS URL")
 	messagebox := fs.String("messagebox", "", "Optional updated bbox office")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
 
 	if strings.TrimSpace(*toPub) == "" {
-		return errors.New("usage: nektar handle rotate --to-pubkey <66-hex-pubkey> [--public-url https://...] [--confirm I_UNDERSTAND]")
+		return errors.New("usage: nektar handle rotate --to-pubkey <66-hex-pubkey> [--public-url https://...]")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -268,9 +268,6 @@ func cmdHandleRotate(args []string) error {
 		return err
 	}
 	defer rt.closeFn()
-	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet handle rotation requires --confirm I_UNDERSTAND")
-	}
 	fields := map[string]string{}
 	if strings.TrimSpace(*publicURL) != "" {
 		fields["publicUrl"] = strings.TrimSpace(*publicURL)
@@ -296,7 +293,7 @@ func cmdHandleRotate(args []string) error {
 func cmdHandleRetire(args []string) error {
 	fs := flag.NewFlagSet("handle retire", flag.ExitOnError)
 	reason := fs.String("reason", "operator retired handle", "Retirement reason")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
@@ -308,9 +305,6 @@ func cmdHandleRetire(args []string) error {
 		return err
 	}
 	defer rt.closeFn()
-	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet handle retirement requires --confirm I_UNDERSTAND")
-	}
 	res, err := rt.disc.RetireHandleCtx(ctx, *reason)
 	if err != nil {
 		return err
@@ -327,7 +321,7 @@ func cmdHandleRetire(args []string) error {
 
 func cmdHandleKill(args []string) error {
 	fs := flag.NewFlagSet("handle kill", flag.ExitOnError)
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	netName := fs.String("network", "", "Network override")
 	_ = fs.Parse(args)
@@ -339,9 +333,6 @@ func cmdHandleKill(args []string) error {
 		return err
 	}
 	defer rt.closeFn()
-	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet handle kill-switch requires --confirm I_UNDERSTAND")
-	}
 	res, err := rt.disc.KillHandleCarriersCtx(ctx)
 	if err != nil {
 		return err

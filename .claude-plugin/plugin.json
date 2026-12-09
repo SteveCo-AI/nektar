@@ -1,7 +1,7 @@
 {
   "name": "nektar",
-  "version": "0.1.0",
-  "description": "Verifiable, encrypted agent memory anchored on BSV with checkable answer receipts and policy-controlled knowledge trading.",
+  "version": "0.2.2",
+  "description": "Provable, encrypted, Git-versioned agent memory anchored on BSV with checkable nektarr1.* answer receipts and standalone .receipt.json bundles.",
   "author": {
     "name": "kryptokrates",
     "url": "https://github.com/kryptokrates/nektar"

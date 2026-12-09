@@ -5,7 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"os"
 	"strings"
+
+	"github.com/kryptokrates/nektar/internal/memory"
 )
 
 // cmdPipeline runs composable Memory -> WASM Box -> Grounded Receipt pipelines via the running daemon.
@@ -104,15 +107,17 @@ func cmdPipelineRun(args []string) error {
 		BoxOutput       string `json:"boxOutput"`
 		BoxReceiptToken string `json:"boxReceiptToken"`
 		Grounded        struct {
-			Answer       string `json:"answer"`
-			ReceiptToken string `json:"receiptToken"`
-			VerifyURL    string `json:"verifyUrl"`
-			TruthNote    string `json:"truthNote"`
+			Answer        string                `json:"answer"`
+			ReceiptToken  string                `json:"receiptToken"`
+			VerifyURL     string                `json:"verifyUrl"`
+			TruthNote     string                `json:"truthNote"`
+			VerifiedSpans []memory.VerifiedSpan `json:"verifiedSpans"`
 		} `json:"grounded"`
 	}
 	_ = json.Unmarshal(b, &parsed)
+	styled := ShouldUseTerminalLinks(os.Stdout)
 	if parsed.Grounded.Answer != "" {
-		fmt.Println(parsed.Grounded.Answer)
+		fmt.Println(RenderTerminalGroundedAnswer(parsed.Grounded.Answer, parsed.Grounded.VerifiedSpans, parsed.Grounded.VerifyURL, styled))
 	} else if parsed.BoxOutput != "" {
 		fmt.Println(parsed.BoxOutput)
 	}
@@ -125,7 +130,7 @@ func cmdPipelineRun(args []string) error {
 	if parsed.Grounded.ReceiptToken != "" {
 		fmt.Printf("\nreceipt: %s\n", parsed.Grounded.ReceiptToken)
 		if parsed.Grounded.VerifyURL != "" {
-			fmt.Printf("verify: %s\n", parsed.Grounded.VerifyURL)
+			fmt.Printf("verify: %s\n", RenderTerminalHyperlink(parsed.Grounded.VerifyURL, parsed.Grounded.VerifyURL, styled))
 		}
 	} else {
 		fmt.Println("\n(ungrounded — no receipt token emitted)")

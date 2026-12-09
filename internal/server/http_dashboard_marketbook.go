@@ -1373,7 +1373,7 @@ func buildMarketBookSummary(in marketBookSummaryInput) MarketBookSummary {
 // atomic purchase via the connected Market Broker for a discovered NetworkOffer.
 func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 	if a.broker == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market broker not attached (start with --enable-market)"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "market broker not attached"})
 		return
 	}
 	var in struct {

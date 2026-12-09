@@ -165,7 +165,7 @@ locals {
       exec_start       = "/usr/local/bin/nektar hub run -listen 127.0.0.1:18432 -network main -data-dir /var/lib/nektar/overlay2"
       data_subdir      = "overlay2"
       env_file         = "/etc/nektar/overlay2.env"
-      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/overlay2.env (0600) with NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND + OVERLAY_METRICS_TOKEN
+      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/overlay2.env (0600) with OVERLAY_METRICS_TOKEN
       memory_max       = "2G"
       env = {
         NEKTAR_NETWORK                = "main"

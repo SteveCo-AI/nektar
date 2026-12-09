@@ -1,0 +1,1046 @@
+<script lang="ts">
+  import type {
+    PlaygroundToolTrace,
+    PlaygroundTurn,
+    State
+  } from '../../lib/types'
+  import { downloadReceiptBundle, mcpJsonRpc, postJSON, proveReceiptBundle } from '../../lib/api'
+  import { firstLine, prettyMemoryName } from '../../lib/format'
+  import { isInternalToolRecord } from '../../lib/graph'
+  import {
+    buildCliMarkdownPreview,
+    buildStarterPrompts,
+    parseMcpGroundedResult,
+    type DockRollupSummary
+  } from '../../lib/playground'
+  import type { ResolvedTheme } from '../../lib/theme'
+  import McpAppFrame from '../McpAppFrame.svelte'
+
+  interface Props {
+    s: State
+    dockSummary: DockRollupSummary
+    marketEnabled: boolean
+    theme: ResolvedTheme
+    mcpReady: boolean
+    mcpToolCount: number
+    mcpAppResourceUri: string
+    onOpenMemory: (shard: string, seq?: number) => void
+    onInspectReceipt: (token: string) => void
+    onOpenDocksTab: () => void
+    onAskMarket: (question: string) => Promise<void>
+    onRefresh: () => Promise<void>
+    onToast: (msg: string, isErr?: boolean) => void
+  }
+
+  let {
+    s,
+    dockSummary,
+    marketEnabled,
+    theme,
+    mcpReady,
+    mcpToolCount,
+    mcpAppResourceUri,
+    onOpenMemory,
+    onInspectReceipt,
+    onOpenDocksTab,
+    onAskMarket,
+    onRefresh,
+    onToast
+  }: Props = $props()
+
+  type RenderView = 'app' | 'cli' | 'json'
+
+  let mode = $state<'local' | 'live-llm'>('local')
+  let scope = $state<'all' | 'mine' | 'bought'>('all')
+  let questionInput = $state('')
+  let asking = $state(false)
+  let seeding = $state(false)
+  let proving = $state(false)
+  let turns = $state<PlaygroundTurn[]>([])
+  let activeTurnId = $state<string | null>(null)
+  let renderViewByTurn = $state<Record<string, RenderView>>({})
+  let chatScrollEl = $state<HTMLDivElement | null>(null)
+
+  const cleanFeed = $derived((s.feed ?? []).filter((f) => !isInternalToolRecord(f)))
+  const boughtFacts = $derived(cleanFeed.filter((f) => f.origin === 'bought'))
+  const mineFacts = $derived(cleanFeed.filter((f) => f.origin !== 'bought'))
+  const starterPrompts = $derived(buildStarterPrompts(s.feed))
+
+  const inspectedTurn = $derived<PlaygroundTurn | null>(
+    (activeTurnId ? turns.find((t) => t.id === activeTurnId) : null) ?? turns[turns.length - 1] ?? null
+  )
+
+  function getRenderView(turnId: string): RenderView {
+    return renderViewByTurn[turnId] ?? 'app'
+  }
+
+  function setRenderView(turnId: string, view: RenderView) {
+    renderViewByTurn = { ...renderViewByTurn, [turnId]: view }
+  }
+
+  function appendProtocolTrace(turnId: string, step: PlaygroundToolTrace) {
+    turns = turns.map((t) => {
+      if (t.id !== turnId) return t
+      const prev = t.toolTrace ?? []
+      if (prev.some((x) => x.tool === step.tool && x.detail === step.detail)) return t
+      return { ...t, toolTrace: [...prev, step] }
+    })
+  }
+
+  async function seedSampleFact() {
+    if (seeding) return
+    seeding = true
+    try {
+      const r = await mcpJsonRpc<{ structuredContent?: { ok?: boolean } }>(
+        'tools/call',
+        {
+          name: 'remember',
+          arguments: {
+            memory: 'refund-policy',
+            text: 'Customer #4821 approved for $500 refund under enterprise SLA policy v2.3.'
+          }
+        },
+        `seed-${Date.now()}`
+      )
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error?.message ?? 'Could not seed sample fact', true)
+        return
+      }
+      onToast('Saved sample fact in refund-policy')
+      await onRefresh()
+    } finally {
+      seeding = false
+    }
+  }
+
+  async function submitQuestion(e?: Event, overrideQ?: string) {
+    e?.preventDefault()
+    const q = (overrideQ ?? questionInput).trim()
+    if (!q || asking) return
+    asking = true
+    if (!overrideQ) questionInput = ''
+
+    const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+    const clientLabel = mode === 'local' ? 'Local /mcp Simulator' : 'Live LLM Simulator'
+    const clientProtocol = `MCP · ${mcpToolCount} tools`
+
+    try {
+      if (mode === 'local') {
+        const tCall = performance.now()
+        const rpc = await mcpJsonRpc<{
+          structuredContent?: Record<string, unknown>
+          content?: Array<{ type?: string; text?: string }>
+        }>(
+          'tools/call',
+          {
+            name: 'groundedAnswer',
+            arguments: { question: q, scope }
+          },
+          turnId
+        )
+        const rpcMs = Math.max(1, Math.round(performance.now() - tCall))
+        const sc = parseMcpGroundedResult(rpc.data.result as Parameters<typeof parseMcpGroundedResult>[0])
+
+        if (!rpc.ok || rpc.data.error || !sc) {
+          const errMsg = rpc.data.error?.message ?? `MCP call failed (${rpc.status})`
+          const errTurn: PlaygroundTurn = {
+            id: turnId,
+            question: q,
+            createdAt: Date.now(),
+            clientId: 'local-mcp',
+            clientLabel,
+            clientProtocol,
+            mode: 'local',
+            modelLabel: 'Nektar Local Recall',
+            scope,
+            mcpApp: { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
+            grounded: false,
+            verdict: 'red',
+            answer: errMsg,
+            error: errMsg,
+            truthNote: 'Proofs confirm recorded and unaltered — never objective truth.',
+            recalledFragments: [],
+            toolTrace: [{ tool: 'mcp tools/call', ms: rpcMs, detail: errMsg }]
+          }
+          turns = [...turns, errTurn]
+          activeTurnId = turnId
+          onToast(errMsg, true)
+          return
+        }
+
+        const turn: PlaygroundTurn = {
+          id: turnId,
+          question: q,
+          createdAt: Date.now(),
+          clientId: 'local-mcp',
+          clientLabel,
+          clientProtocol,
+          mode: 'local',
+          modelLabel: sc.modelLabel ?? 'Nektar Local Recall',
+          scope,
+          mcpApp: { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
+          grounded: Boolean(sc.grounded),
+          verdict: sc.verdict ?? (sc.grounded ? 'green' : 'ungrounded'),
+          answer: sc.answer ?? '',
+          linkedAnswer: sc.linkedAnswer,
+          refLinkedAnswer: sc.refLinkedAnswer,
+          footer: sc.footer,
+          receiptToken: sc.receiptToken,
+          verifyUrl: sc.verifyUrl,
+          verifiedSpans: sc.verifiedSpans ?? [],
+          sources: sc.sources ?? [],
+          citationsChecked: sc.citationsChecked,
+          citationsMined: sc.citationsMined,
+          truthNote: sc.truthNote,
+          recalledFragments: sc.recalledFragments ?? [],
+          toolTrace: [
+            { tool: 'POST /mcp', ms: rpcMs, detail: `tools/call groundedAnswer (scope: ${scope})` },
+            ...(sc.toolTrace ?? [])
+          ]
+        }
+        turns = [...turns, turn]
+        activeTurnId = turnId
+        if (turn.grounded) await onRefresh()
+        scrollBottom()
+        return
+      }
+
+      const r = await postJSON<{
+        mode?: 'local' | 'live-llm'
+        modelLabel?: string
+        mcpApp?: { resourceUri: string; mimeType: string; toolName: string }
+        grounded?: boolean
+        verdict?: string
+        answer?: string
+        linkedAnswer?: string
+        refLinkedAnswer?: string
+        footer?: string
+        receiptToken?: string
+        verifyUrl?: string
+        verifiedSpans?: PlaygroundTurn['verifiedSpans']
+        sources?: PlaygroundTurn['sources']
+        citationsChecked?: number
+        citationsMined?: number
+        truthNote?: string
+        recalledFragments?: PlaygroundTurn['recalledFragments']
+        toolTrace?: PlaygroundTurn['toolTrace']
+        error?: string
+      }>('/v1/playground/ask', {
+        question: q,
+        mode,
+        scope,
+        clientLabel
+      })
+
+      if (!r.ok || r.data.error) {
+        const errMsg = r.data.error ?? `Request failed (${r.status})`
+        const errTurn: PlaygroundTurn = {
+          id: turnId,
+          question: q,
+          createdAt: Date.now(),
+          clientId: 'live-llm',
+          clientLabel,
+          clientProtocol,
+          mode,
+          modelLabel: 'Live LLM',
+          scope,
+          mcpApp: { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
+          grounded: false,
+          verdict: 'red',
+          answer: errMsg,
+          error: errMsg,
+          truthNote: 'Proofs confirm recorded and unaltered — never objective truth.',
+          recalledFragments: [],
+          toolTrace: []
+        }
+        turns = [...turns, errTurn]
+        activeTurnId = turnId
+        onToast(errMsg, true)
+        return
+      }
+
+      const turn: PlaygroundTurn = {
+        id: turnId,
+        question: q,
+        createdAt: Date.now(),
+        clientId: 'live-llm',
+        clientLabel,
+        clientProtocol,
+        mode: r.data.mode ?? mode,
+        modelLabel: r.data.modelLabel ?? 'Live LLM',
+        scope,
+        mcpApp: r.data.mcpApp ?? { resourceUri: mcpAppResourceUri, mimeType: 'text/html;profile=mcp-app', toolName: 'groundedAnswer' },
+        grounded: Boolean(r.data.grounded),
+        verdict: r.data.verdict ?? (r.data.grounded ? 'green' : 'ungrounded'),
+        answer: r.data.answer ?? '',
+        linkedAnswer: r.data.linkedAnswer,
+        refLinkedAnswer: r.data.refLinkedAnswer,
+        footer: r.data.footer,
+        receiptToken: r.data.receiptToken,
+        verifyUrl: r.data.verifyUrl,
+        verifiedSpans: r.data.verifiedSpans ?? [],
+        sources: r.data.sources ?? [],
+        citationsChecked: r.data.citationsChecked,
+        citationsMined: r.data.citationsMined,
+        truthNote: r.data.truthNote,
+        recalledFragments: r.data.recalledFragments ?? [],
+        toolTrace: r.data.toolTrace ?? []
+      }
+      turns = [...turns, turn]
+      activeTurnId = turnId
+      if (turn.grounded) await onRefresh()
+      scrollBottom()
+    } finally {
+      asking = false
+    }
+  }
+
+  function scrollBottom() {
+    requestAnimationFrame(() => {
+      if (chatScrollEl) chatScrollEl.scrollTop = chatScrollEl.scrollHeight
+    })
+  }
+
+  async function rememberFromMcpApp(text: string, retestQuestion: string) {
+    const clean = text.trim()
+    if (!clean) return
+    const r = await mcpJsonRpc<{ structuredContent?: { ok?: boolean } }>(
+      'tools/call',
+      { name: 'remember', arguments: { memory: 'default', text: clean } },
+      `rem-${Date.now()}`
+    )
+    if (!r.ok || r.data.error) {
+      onToast(r.data.error?.message ?? 'Could not save memory', true)
+      return
+    }
+    onToast('Saved via MCP remember — re-testing…')
+    await onRefresh()
+    if (retestQuestion.trim()) {
+      await submitQuestion(undefined, retestQuestion)
+    }
+  }
+
+  async function copyText(txt: string, label: string) {
+    await navigator.clipboard.writeText(txt).catch(() => {})
+    onToast(`${label} copied`)
+  }
+
+  async function exportTurnReceipt(turn: PlaygroundTurn) {
+    if (!turn.receiptToken || proving) return
+    proving = true
+    try {
+      let res = await proveReceiptBundle({ token: turn.receiptToken })
+      if (!res.ok && res.error?.toLowerCase().includes('allow-unanchored')) {
+        res = await proveReceiptBundle({ token: turn.receiptToken, allowUnanchored: true })
+      }
+      if (!res.ok || !res.bundle) {
+        onToast(res.error ?? 'Could not export .receipt.json', true)
+        return
+      }
+      const fname = downloadReceiptBundle(res.bundle, 'playground-receipt')
+      onToast(`Downloaded ${fname}`)
+    } finally {
+      proving = false
+    }
+  }
+</script>
+
+<div class="chat-layout">
+  <!-- Main Grounded Chat Column -->
+  <section class="chat-main" aria-label="Local MCP Grounding Simulator">
+    <!-- Compact Soft Pre-Flight Strip -->
+    <div class="preflight-strip" data-testid="playground-preflight">
+      <div class="pf-items">
+        <span class="pf-item">
+          <span class="dot" class:ok={cleanFeed.length > 0} class:warn={cleanFeed.length === 0}></span>
+          <span class="mono xs">Memories: <strong>{cleanFeed.length}</strong></span>
+          {#if cleanFeed.length === 0}
+            <button type="button" class="mini-act" disabled={seeding} onclick={() => void seedSampleFact()}>
+              {seeding ? 'Seeding…' : 'Seed sample fact'}
+            </button>
+          {/if}
+        </span>
+        <span class="sep" aria-hidden="true">·</span>
+        <span class="pf-item">
+          <span class="dot" class:ok={mcpReady}></span>
+          <span class="mono xs">/mcp: <strong>{mcpReady ? `${mcpToolCount} tools` : 'connecting'}</strong></span>
+        </span>
+        <span class="sep" aria-hidden="true">·</span>
+        <button type="button" class="pf-link xs mono" onclick={onOpenDocksTab}>
+          <span
+            class="dot"
+            class:ok={dockSummary.live > 0 && dockSummary.needsAttention === 0}
+            class:warn={dockSummary.needsAttention > 0}
+          ></span>
+          AI Docks:
+          {#if dockSummary.needsAttention > 0}
+            <strong class="amber">{dockSummary.needsAttention} need repair</strong>
+          {:else}
+            <strong>{dockSummary.live} live · {dockSummary.configured} configured</strong>
+          {/if}
+          →
+        </button>
+      </div>
+    </div>
+
+    <!-- Honest Control Bar -->
+    <header class="chat-bar">
+      <div class="cb-left">
+        <strong class="cb-title">Local <code>/mcp</code> Grounding Simulator</strong>
+        <span class="mut xs">Tests Nektar's real recall &amp; receipt pipeline directly from this browser</span>
+      </div>
+
+      <div class="cb-controls">
+        <div class="seg" role="group" aria-label="Answer generation mode">
+          <button type="button" class:on={mode === 'local'} aria-pressed={mode === 'local'} onclick={() => (mode = 'local')}>
+            Local Recall
+          </button>
+          <button type="button" class:on={mode === 'live-llm'} aria-pressed={mode === 'live-llm'} onclick={() => (mode = 'live-llm')}>
+            Live LLM
+          </button>
+        </div>
+
+        <div class="seg" role="group" aria-label="Memory scope">
+          <button type="button" class:on={scope === 'all'} aria-pressed={scope === 'all'} onclick={() => (scope = 'all')}>
+            All
+          </button>
+          <button type="button" class:on={scope === 'mine'} aria-pressed={scope === 'mine'} onclick={() => (scope = 'mine')}>
+            Mine ({mineFacts.length})
+          </button>
+          <button type="button" class:on={scope === 'bought'} aria-pressed={scope === 'bought'} onclick={() => (scope = 'bought')}>
+            Bought ({boughtFacts.length})
+          </button>
+        </div>
+
+        {#if turns.length > 0}
+          <button
+            type="button"
+            class="link-act"
+            onclick={() => {
+              turns = []
+              activeTurnId = null
+            }}
+          >
+            Clear
+          </button>
+        {/if}
+      </div>
+    </header>
+
+    <!-- Conversation Stream -->
+    <div class="chat-stream" bind:this={chatScrollEl}>
+      {#if turns.length === 0}
+        <div class="chat-empty">
+          <div class="ce-head">
+            <h2>Verify recall, citations &amp; honest refusals</h2>
+            <p class="mut">
+              Every prompt calls real <span class="mono">POST /mcp</span> (<span class="mono">recall</span> → <span class="mono">groundedAnswer</span>).
+              Inspect each reply as an interactive <span class="mono">SEP-1865</span> card, terminal <span class="mono">CLI Markdown</span>, or raw JSON-RPC.
+            </p>
+          </div>
+          <div class="starter-grid">
+            {#each starterPrompts as sp (sp.prompt)}
+              <button type="button" class="starter-card" disabled={asking} onclick={() => void submitQuestion(undefined, sp.prompt)}>
+                <div class="sc-top">
+                  <span class="sc-lbl">{sp.label}</span>
+                  {#if sp.tag === 'bought'}
+                    <span class="xs ok mono">Bought</span>
+                  {:else if sp.tag === 'test'}
+                    <span class="xs amber mono">Refusal check</span>
+                  {/if}
+                </div>
+                <span class="sc-q mut sm">{sp.prompt}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {:else}
+        <div class="turns">
+          {#each turns as turn (turn.id)}
+            {@const isFocused = inspectedTurn?.id === turn.id}
+            {@const rView = getRenderView(turn.id)}
+            <div class="turn-pair" data-testid="playground-turn">
+              <div class="user-msg">
+                <div class="um-bubble">
+                  <p>{turn.question}</p>
+                  <span class="um-meta xs mut mono">
+                    {turn.mode === 'local' ? 'POST /mcp' : 'Live LLM'} · scope: {turn.scope}
+                  </span>
+                </div>
+              </div>
+
+              <div class="turn-view-bar">
+                <div class="seg seg-sm" role="group" aria-label="Answer preview format">
+                  <button type="button" class:on={rView === 'app'} onclick={() => setRenderView(turn.id, 'app')}>
+                    MCP App
+                  </button>
+                  <button type="button" class:on={rView === 'cli'} onclick={() => setRenderView(turn.id, 'cli')}>
+                    CLI Markdown
+                  </button>
+                  <button type="button" class:on={rView === 'json'} onclick={() => setRenderView(turn.id, 'json')}>
+                    Raw JSON
+                  </button>
+                </div>
+                {#if rView === 'cli'}
+                  <button
+                    type="button"
+                    class="link-act"
+                    onclick={() => void copyText(buildCliMarkdownPreview(turn), 'CLI markdown')}
+                  >
+                    Copy Markdown
+                  </button>
+                {/if}
+              </div>
+
+              {#if rView === 'app'}
+                <McpAppFrame
+                  resourceUri={turn.mcpApp?.resourceUri || mcpAppResourceUri}
+                  {turn}
+                  {marketEnabled}
+                  {theme}
+                  focused={isFocused}
+                  onFocus={() => (activeTurnId = turn.id)}
+                  {onOpenMemory}
+                  {onInspectReceipt}
+                  onRememberFact={rememberFromMcpApp}
+                  {onAskMarket}
+                  onCopyReceipt={(tok) => void copyText(`receipt: ${tok}`, 'Receipt')}
+                  onProtocolEvent={appendProtocolTrace}
+                />
+              {:else if rView === 'cli'}
+                <div class="cli-preview" data-testid="cli-markdown-preview" onclick={() => (activeTurnId = turn.id)} role="presentation">
+                  <pre class="mono">{buildCliMarkdownPreview(turn)}</pre>
+                </div>
+              {:else}
+                <div class="cli-preview" data-testid="raw-json-preview" onclick={() => (activeTurnId = turn.id)} role="presentation">
+                  <pre class="mono">{JSON.stringify(
+                    {
+                      grounded: turn.grounded,
+                      verdict: turn.verdict,
+                      modelLabel: turn.modelLabel,
+                      receiptToken: turn.receiptToken,
+                      citationsChecked: turn.citationsChecked,
+                      citationsMined: turn.citationsMined,
+                      sources: turn.sources,
+                      toolTrace: turn.toolTrace
+                    },
+                    null,
+                    2
+                  )}</pre>
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <!-- Bottom Composer -->
+    <form class="chat-composer" onsubmit={(e) => void submitQuestion(e)}>
+      <label class="sr-only" for="pg-chat-question">Ask a question to test Nektar memory grounding</label>
+      <input
+        id="pg-chat-question"
+        type="text"
+        class="chat-in"
+        bind:value={questionInput}
+        placeholder="Ask a question to test recall, citations & receipt minting…"
+        disabled={asking}
+      />
+      <button type="submit" class="btn-pri" disabled={asking || !questionInput.trim()}>
+        {asking ? 'Testing…' : 'Test memory'}
+      </button>
+    </form>
+  </section>
+
+  <!-- Right-Side Recall & Receipt Trace Inspector -->
+  <aside class="trace-rail" aria-label="MCP and recall trace inspector">
+    <div class="tr-head">
+      <div class="tr-title">
+        <span class="kicker">MCP &amp; RECALL TRACE</span>
+        {#if inspectedTurn}
+          <span class="mut xs mono">
+            {inspectedTurn.grounded ? `${inspectedTurn.recalledFragments?.length ?? 0} cited` : '0 matched'}
+          </span>
+        {/if}
+      </div>
+      {#if inspectedTurn?.receiptToken}
+        <div class="tr-acts">
+          <button
+            type="button"
+            class="link-act"
+            disabled={proving}
+            onclick={() => void exportTurnReceipt(inspectedTurn)}
+          >
+            {proving ? '…' : '.receipt.json'}
+          </button>
+          <button type="button" class="link-act amber" onclick={() => onInspectReceipt(inspectedTurn.receiptToken!)}>
+            Verify →
+          </button>
+        </div>
+      {/if}
+    </div>
+
+    {#if !inspectedTurn}
+      <div class="empty-trace xs mut">
+        Run any test prompt on the left to inspect exact <span class="mono">POST /mcp</span> step latencies, recalled memory fragments, and receipt proofs.
+      </div>
+    {:else}
+      {#if inspectedTurn.toolTrace && inspectedTurn.toolTrace.length > 0}
+        <div class="trace-steps">
+          {#each inspectedTurn.toolTrace as step, idx (idx)}
+            <div class="ts-row">
+              <span class="ts-tool mono">{step.tool}</span>
+              <span class="ts-ms mono num mut">{step.ms}ms</span>
+              <span class="ts-det xs mut">{step.detail}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      <div class="recalled-list">
+        {#each inspectedTurn.recalledFragments ?? [] as frag (`${frag.shard}#${frag.seq}`)}
+          <button type="button" class="rec-item" onclick={() => onOpenMemory(frag.shard, frag.seq)}>
+            <div class="ri-top">
+              <strong class="ri-name">{prettyMemoryName(frag.shard)}</strong>
+              <span class="mono xs mut">#{frag.seq}{frag.rev ? ` · v${frag.rev}` : ''}</span>
+            </div>
+            <div class="ri-meta xs">
+              {#if frag.origin === 'bought'}
+                <span class="ok">Bought{frag.purchase?.sellerHandle ? ` · ${frag.purchase.sellerHandle}` : ''}</span>
+              {:else}
+                <span class="mut">Mine</span>
+              {/if}
+              <span class="mut">·</span>
+              <span class:ok={frag.settled} class:amber={!frag.settled}>
+                {frag.settled ? 'Sealed' : 'Draft'}
+              </span>
+            </div>
+            <p class="ri-snip">{firstLine(frag.text, 96)}</p>
+          </button>
+        {:else}
+          <div class="empty-trace xs mut">
+            No memory fragments matched in scope <strong class="mono">{inspectedTurn.scope}</strong>.
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </aside>
+</div>
+
+<style>
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+  .chat-layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 316px;
+    gap: 1rem;
+    align-items: start;
+  }
+  .chat-main {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    min-height: 580px;
+    max-height: calc(100vh - 168px);
+    overflow: hidden;
+  }
+  .preflight-strip {
+    padding: 0.48rem 0.9rem;
+    border-bottom: 1px solid var(--line);
+    background: var(--surf2);
+  }
+  .pf-items {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+  .pf-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: var(--ink2);
+  }
+  .pf-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--ink2);
+    cursor: pointer;
+  }
+  .pf-link:hover {
+    color: var(--ink);
+  }
+  .sep {
+    color: var(--mut);
+  }
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--mut);
+    opacity: 0.5;
+    flex-shrink: 0;
+  }
+  .dot.ok {
+    background: var(--ok);
+    opacity: 1;
+  }
+  .dot.warn {
+    background: var(--amber);
+    opacity: 1;
+  }
+  .mini-act {
+    background: none;
+    border: 1px solid var(--line2);
+    border-radius: 4px;
+    padding: 0.1rem 0.42rem;
+    font-size: 11px;
+    color: var(--amber);
+    cursor: pointer;
+  }
+  .mini-act:hover:not(:disabled) {
+    border-color: var(--amber);
+  }
+  .chat-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    padding: 0.65rem 0.9rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .cb-left {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+  }
+  .cb-title {
+    font-size: 13.5px;
+    font-weight: 600;
+  }
+  .cb-title code {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--amber);
+  }
+  .cb-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .seg {
+    display: inline-flex;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 2px;
+  }
+  .seg button {
+    background: none;
+    border: 0;
+    padding: 0.22rem 0.56rem;
+    border-radius: 4px;
+    font-size: 11.5px;
+    color: var(--mut);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg-sm button {
+    padding: 0.14rem 0.45rem;
+    font-size: 11px;
+  }
+  .seg button.on {
+    background: var(--surf);
+    color: var(--ink);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .chat-stream {
+    flex: 1;
+    overflow-y: auto;
+    padding: 1rem 1.05rem;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .chat-empty {
+    margin: auto 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    max-width: 680px;
+  }
+  .ce-head h2 {
+    margin: 0 0 0.35rem;
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .ce-head p {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+  .starter-card {
+    text-align: left;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 0.68rem 0.8rem;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+  .starter-card:hover:not(:disabled) {
+    border-color: var(--amber);
+  }
+  .sc-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem;
+  }
+  .sc-lbl {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .sc-q {
+    line-height: 1.38;
+  }
+  .turns {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+  .turn-pair {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .user-msg {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .um-bubble {
+    max-width: 82%;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 10px 10px 2px 10px;
+    padding: 0.55rem 0.8rem;
+  }
+  .um-bubble p {
+    margin: 0;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  .um-meta {
+    display: block;
+    margin-top: 0.25rem;
+  }
+  .turn-view-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .cli-preview {
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    padding: 0.75rem 0.9rem;
+    overflow-x: auto;
+  }
+  .cli-preview pre {
+    margin: 0;
+    font-size: 12px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+    color: var(--code-ink);
+  }
+  .chat-composer {
+    display: flex;
+    gap: 0.55rem;
+    padding: 0.7rem 0.9rem;
+    border-top: 1px solid var(--line);
+    background: var(--surf2);
+  }
+  .chat-in {
+    flex: 1;
+    min-width: 0;
+    background: var(--surf);
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    padding: 0.55rem 0.78rem;
+    color: var(--ink);
+    font-size: 13.5px;
+  }
+  .chat-in:focus {
+    outline: none;
+    border-color: var(--amber);
+  }
+  .btn-pri {
+    background: var(--amber);
+    color: var(--on-amber);
+    border: 0;
+    border-radius: 6px;
+    padding: 0.5rem 0.95rem;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-pri:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .trace-rail {
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tr-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.65rem 0.85rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .tr-title {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+  }
+  .tr-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+  }
+  .kicker {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    color: var(--mut);
+  }
+  .link-act {
+    background: none;
+    border: 0;
+    padding: 0;
+    color: var(--mut);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .link-act:hover:not(:disabled) {
+    color: var(--ink);
+  }
+  .link-act.amber {
+    color: var(--amber);
+  }
+  .empty-trace {
+    padding: 0.9rem;
+    line-height: 1.5;
+  }
+  .trace-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.7rem 0.85rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .ts-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 0.1rem 0.45rem;
+    align-items: baseline;
+  }
+  .ts-tool {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .ts-ms {
+    justify-self: end;
+    font-size: 11px;
+  }
+  .ts-det {
+    grid-column: 1 / -1;
+    line-height: 1.35;
+  }
+  .recalled-list {
+    display: flex;
+    flex-direction: column;
+    padding: 0.55rem;
+    gap: 0.45rem;
+    max-height: 400px;
+    overflow-y: auto;
+  }
+  .rec-item {
+    text-align: left;
+    background: var(--surf2);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.55rem 0.68rem;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 0.22rem;
+  }
+  .rec-item:hover {
+    border-color: var(--line2);
+  }
+  .ri-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.4rem;
+  }
+  .ri-name {
+    font-size: 12.5px;
+    color: var(--ink);
+  }
+  .ri-meta {
+    display: flex;
+    gap: 0.35rem;
+  }
+  .ri-snip {
+    margin: 0;
+    font-size: 12px;
+    color: var(--ink2);
+    line-height: 1.4;
+  }
+  @media (max-width: 960px) {
+    .chat-layout {
+      grid-template-columns: 1fr;
+    }
+    .starter-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

@@ -47,20 +47,20 @@ flowchart LR
 ### Recommended Custody Pattern (BSV Desktop + Full BRC-100 Separation)
 - **Personal attended machine (zero spending keys in Nektar):**
   ```sh
-  nektar up --network main --confirm I_UNDERSTAND --wallet client
+  nektar up --wallet client
   ```
   BSV Desktop / Metanet Desktop (`http://127.0.0.1:3321`) holds 100% of custody and enforces interactive spend consent over standard BRC-100 wire; Nektar owns memory, Cedar, Mangle, embedded SQLite workflows, and independent SPV verification.
 - **24/7 autonomous trading or public Hub (Treasury + Hot-Float separation):**
   ```sh
   # 1. Boot isolated Mainnet node (~/.nektar/main) with embedded BRC-100 hot float
-  nektar up --network main --confirm I_UNDERSTAND
+  nektar up --network main
 
   # 2. Top up SpendGuard-capped allowance from BSV Desktop in 1 click (BRC-29 + AtomicBEEF)
   nektar wallet fund --from-desktop --sats 25000 --network main
   # (Or scan the Wallet QR: nektar wallet address --network main --qr)
 
   # 3. Sweep 100% of balance + trading profits back into BSV Desktop anytime
-  nektar wallet sweep --to-desktop --network main --confirm I_UNDERSTAND
+  nektar wallet sweep --to-desktop --network main
   ```
   Run `nektar doctor` (or `GET /v1/wallet/desktop`) to auto-detect BSV Desktop on `127.0.0.1:3321`.
 
@@ -98,7 +98,7 @@ flowchart TB
    See [`deploy/iac/README.md`](../../deploy/iac/README.md) — provisions Hetzner EU (`deploy/iac/hetzner/main.tf`) or GCP (`deploy/iac/gcp/main.tf`) with detached persistent SSD volumes and zero Docker.
 2. **Single-host Native CLI (`systemd` bare-origin `nektar hub run`):**
    ```sh
-   nektar hub up --native --domain overlay.example.com --network main --confirm I_UNDERSTAND
+   nektar hub up --native --domain overlay.example.com --network main
    ```
 
 Verify your live Overlay Host anytime:

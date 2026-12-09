@@ -28,9 +28,9 @@ ${rpc_max_clients:-128}` to the rpc service's `environment:` in
 - Embedded BRC-100 wallet state lives under `<NEKTAR_DATA_DIR>/wallet/`
   (`identity.json`, `wallet.db`). Inspect address & balance with
   `nektar wallet status`; run `nektar wallet sync` to refresh UTXOs.
-- On testnet, fund via `POST https://testnet.nektar.run/v1/faucet` or the
-  Dashboard faucet button. On mainnet, `NEKTAR_NETWORK=main` requires
-  `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND` (run `nektar check-mainnet` first).
+- On testnet (`--testnet`), fund via `POST https://testnet.nektar.run/v1/faucet` or the
+  Dashboard faucet button. On mainnet (default), verify witnesses & caps with
+  `nektar check-mainnet` before funding.
 - `NEKTAR_MAX_FEE_PER_TX` and `NEKTAR_MAX_SPEND_PER_DAY` are the SpendGuard
   fail-closed ceilings enforced before broadcast.
 

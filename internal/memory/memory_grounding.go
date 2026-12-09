@@ -42,6 +42,7 @@ type GroundedAnswerInput struct {
 type GroundedAnswerResult struct {
 	Answer           string                     `json:"answer"`
 	LinkedAnswer     string                     `json:"linkedAnswer,omitempty"`
+	RefLinkedAnswer  string                     `json:"refLinkedAnswer,omitempty"`
 	TraceText        string                     `json:"traceText,omitempty"`
 	Sources          []CitedSource              `json:"sources,omitempty"`
 	VerifiedSpans    []VerifiedSpan             `json:"verifiedSpans,omitempty"`
@@ -606,12 +607,14 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 	spans := ComputeVerifiedSpans(answer, report.Kept, sources, in.PrivateMode)
 	attachMatchedTextToSources(sources, spans)
 	linkedAnswer := BuildLinkedAnswer(answer, spans, verifyURL)
+	refLinkedAnswer := BuildReferenceLinkedAnswer(answer, spans, sources, verifyURL)
 	traceText := BuildReasoningTraceText(report, sources, verifyURL, in.PrivateMode)
 
 	return &GroundedAnswerResult{
-		Answer:        answer,
-		LinkedAnswer:  linkedAnswer,
-		TraceText:     traceText,
+		Answer:          answer,
+		LinkedAnswer:    linkedAnswer,
+		RefLinkedAnswer: refLinkedAnswer,
+		TraceText:       traceText,
 		Sources:       sources,
 		VerifiedSpans: spans,
 		Ungrounded:    false,

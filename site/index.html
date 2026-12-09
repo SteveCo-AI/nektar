@@ -96,7 +96,7 @@
               </svg>
             </span>
             <h2>Connect AI agents</h2>
-            <p>Wire Claude, Cursor, Codex, VS Code, Hermes, or OpenAI into 5 focused Memory MCP tools and grounded Receipts in 25 seconds.</p>
+            <p>Wire 21 AI apps (Claude, Cursor, Codex, VS Code, Antigravity, Hermes, OpenClaw, and more) into 10 MCP tools and grounded Receipts in 25 seconds.</p>
           </button>
 
           <button type="button" class="role-card" id="role-op" role="tab" aria-selected="false">
@@ -122,25 +122,7 @@
                 <button type="button" id="os-docker">Docker</button>
                 <button type="button" id="os-agent">Paste to Agent</button>
               </div>
-              <div class="seg" id="net-seg" role="tablist" aria-label="Network">
-                <button type="button" id="net-test" class="on">Testnet</button>
-                <button type="button" id="net-main">Mainnet</button>
-              </div>
-            </div>
-
-            <!-- Explicit Mainnet Custody & Safety Callout (Never silently bypasses I_UNDERSTAND) -->
-            <div class="mainnet-guard" id="mainnet-guard" hidden>
-              <div class="mainnet-guard-hd">
-                <strong>Mainnet uses real BSV satoshis · Non-custodial BRC-100 recommended</strong>
-                <a class="cta-link" style="font-size: 12.5px" href="https://github.com/kryptokrates/nektar/releases" target="_blank" rel="noopener">Verify SHA-256 checksums →</a>
-              </div>
-              <span>
-                For Mainnet, connect BRC-100 Desktop Wallet (<code>--wallet client</code> on <code>127.0.0.1:3321</code>) instead of keeping high-value funds in an embedded hot key. Experimental <code>--enable-market</code> &amp; ZK covenants are unaudited.
-              </span>
-              <label class="mainnet-check">
-                <input type="checkbox" id="mainnet-ack" />
-                <span>I understand Mainnet spends real satoshis and I have reviewed key custody before enabling <code>--confirm I_UNDERSTAND</code>.</span>
-              </label>
+              <a class="cta-link" style="font-size: 12.5px" href="https://github.com/kryptokrates/nektar/releases" target="_blank" rel="noopener">SHA-256 checksums →</a>
             </div>
 
             <div class="inst-cmd-row" style="margin-top: 8px">
@@ -149,7 +131,7 @@
             </div>
 
             <p class="inst-note" id="inst-note">
-              Installs the single binary, starts Testnet Memory mode (:18430), auto-docks your AI tools, and verifies your first Receipt. Prefer source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.
+              Installs the single binary, follows your BSV Desktop wallet (or starts Mainnet <code>:18420</code> — local Memories &amp; Receipts work free at 0 sats; pass <code>--testnet</code> for sandbox <code>:18430</code>), auto-docks your AI tools, and verifies your first Receipt. Prefer source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.
             </p>
           </div>
 
@@ -171,11 +153,11 @@ nektar verify receipt.json   # standalone offline SPV + grounding check (0.041 m
 
         <!-- Quiet Single-Line Next Steps -->
         <nav class="home-links" aria-label="Next steps">
-          <a href="./docs/index.html">10 core commands &amp; 5 MCP tools →</a>
+          <a href="./docs/index.html">CLI commands &amp; 10 MCP tools →</a>
           <span aria-hidden="true">·</span>
           <a href="./verify/index.html?sample=1">Try live .receipt.json verifier →</a>
           <span aria-hidden="true">·</span>
-          <a href="./docs/index.html#market">Experimental market (--enable-market) →</a>
+          <a href="./docs/index.html#market">Capsule Market, Boxes &amp; Hubs →</a>
         </nav>
       </div>
 
@@ -328,37 +310,19 @@ nektar verify receipt.json   # standalone offline SPV + grounding check (0.041 m
         }
 
         const CMDS = {
-          test: {
-            unix: 'curl -fsSL https://nektar.run/install.sh | sh',
-            win: 'irm https://nektar.run/install.ps1 | iex',
-            docker: 'docker run -d --name nektar -p 127.0.0.1:18430:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=testnet -v nektar_test:/data ghcr.io/kryptokrates/nektar:edge',
-            agent: 'Read https://nektar.run/llms.txt, install Nektar with nektar up, dock my AI tools, and verify my first Memory Receipt.'
-          },
-          mainLocked: {
-            unix: 'nektar serve --network main --wallet client   # review custody above to unlock --confirm',
-            win: 'nektar serve --network main --wallet client   # review custody above to unlock --confirm',
-            docker: 'docker run ... -e NEKTAR_NETWORK=main   # review custody above to unlock confirm flag',
-            agent: 'Review Mainnet key custody above before copying a Mainnet agent bootstrap prompt.'
-          },
-          mainUnlocked: {
-            unix: 'curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --wallet client --confirm I_UNDERSTAND',
-            win: '& ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Wallet client -Confirm I_UNDERSTAND',
-            docker: 'docker run -d --name nektar-main -p 127.0.0.1:18420:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -e NEKTAR_NETWORK=main -e NEKTAR_WALLET=client -e NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND -v nektar_main:/data ghcr.io/kryptokrates/nektar:edge',
-            agent: 'Read https://nektar.run/llms.txt, install Nektar on Mainnet with non-custodial BRC-100 Desktop Wallet (--mainnet --wallet client --confirm I_UNDERSTAND), and verify my setup with nektar doctor --mainnet --strict.'
-          }
+          unix: 'curl -fsSL https://nektar.run/install.sh | sh',
+          win: 'irm https://nektar.run/install.ps1 | iex',
+          docker: 'docker run -d --name nektar -p 127.0.0.1:18420:18420 -e NEKTAR_HTTP_LISTEN=0.0.0.0:18420 -v nektar_main:/data ghcr.io/kryptokrates/nektar:edge',
+          agent: 'Read https://nektar.run/llm.txt, install Nektar with nektar up, dock my AI tools (and check nektar dock status), and verify my first Memory Receipt.'
         };
 
         let role = 'ai';
         let os = /Win/i.test(navigator.platform || navigator.userAgent) ? 'win' : 'unix';
-        let net = 'test';
-        let mainnetAcked = false;
 
         const roleAiBtn = document.getElementById('role-ai');
         const roleOpBtn = document.getElementById('role-op');
         const installPanel = document.getElementById('install-panel');
         const provePanel = document.getElementById('prove-panel');
-        const mainnetGuard = document.getElementById('mainnet-guard');
-        const mainnetAck = document.getElementById('mainnet-ack');
         const cmdEl = document.getElementById('inst-cmd');
         const noteEl = document.getElementById('inst-note');
         const copyBtn = document.getElementById('copy-btn');
@@ -377,42 +341,19 @@ nektar verify receipt.json   # standalone offline SPV + grounding check (0.041 m
           ['unix', 'win', 'docker', 'agent'].forEach((k) => {
             document.getElementById('os-' + k).classList.toggle('on', os === k);
           });
-          ['test', 'main'].forEach((k) => {
-            document.getElementById('net-' + k).classList.toggle('on', net === k);
-          });
 
-          const isMain = net === 'main';
-          mainnetGuard.hidden = !isMain;
-          if (!isMain) {
-            cmdEl.textContent = CMDS.test[os];
-            copyBtn.disabled = false;
-            noteEl.innerHTML =
-              os === 'docker'
-                ? 'Starts Testnet Memory mode on <code>http://127.0.0.1:18430</code> (5-tool MCP endpoint: <code>/mcp</code>).'
-                : 'Installs the single binary, starts Testnet Memory mode (<code>:18430</code>), auto-docks your AI tools, and verifies your first Receipt. Prefer building from source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.';
-          } else if (!mainnetAcked) {
-            cmdEl.textContent = CMDS.mainLocked[os];
-            copyBtn.disabled = true;
-            noteEl.textContent = 'Check the custody confirmation box above to unlock the Mainnet command.';
-          } else {
-            cmdEl.textContent = CMDS.mainUnlocked[os];
-            copyBtn.disabled = false;
-            noteEl.innerHTML =
-              'Isolated under <code>~/.nektar/main</code> on <code>127.0.0.1:18420</code> using non-custodial BRC-100 Desktop Wallet (<code>127.0.0.1:3321</code>). Run <code>nektar doctor --mainnet --strict</code> before anchoring.';
-          }
+          cmdEl.textContent = CMDS[os];
+          copyBtn.disabled = false;
+          noteEl.innerHTML =
+            os === 'docker'
+              ? 'Starts Nektar on <code>http://127.0.0.1:18420</code> (Mainnet default, 10-tool Agent MCP endpoint: <code>/mcp</code>; set <code>NEKTAR_NETWORK=testnet</code> for sandbox <code>:18430</code> or <code>NEKTAR_ENABLE_MARKET=0</code> for 5-tool memory-only mode).'
+              : 'Installs the single binary, follows your BSV Desktop wallet (or starts Mainnet <code>:18420</code> — local Memories &amp; Receipts work free at 0 sats; pass <code>--testnet</code> for sandbox <code>:18430</code>), auto-docks your AI tools, and verifies your first Receipt. Prefer source? Run <code>go install github.com/kryptokrates/nektar/cmd/nektar@latest</code>.';
         }
 
         roleAiBtn.addEventListener('click', () => { role = 'ai'; sync(); });
         roleOpBtn.addEventListener('click', () => { role = 'op'; sync(); });
         ['unix', 'win', 'docker', 'agent'].forEach((k) => {
           document.getElementById('os-' + k).addEventListener('click', () => { os = k; sync(); });
-        });
-        ['test', 'main'].forEach((k) => {
-          document.getElementById('net-' + k).addEventListener('click', () => { net = k; sync(); });
-        });
-        mainnetAck.addEventListener('change', () => {
-          mainnetAcked = mainnetAck.checked;
-          sync();
         });
 
         copyBtn.addEventListener('click', async () => {

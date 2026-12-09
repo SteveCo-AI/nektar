@@ -31,7 +31,6 @@ Then create the box-local `0600` secrets file to arm Mainnet:
 ```bash
 ssh root@<overlay1_ipv4> 'install -m 0600 /dev/null /etc/nektar/mainnet.env'
 # Populate /etc/nektar/mainnet.env with:
-#   NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND
 #   NEKTAR_HTTP_TOKEN=<32-byte-hex>
 #   NEKTAR_OPERATOR_TOKEN=<32-byte-hex>
 #   OVERLAY_METRICS_TOKEN=<32-byte-hex>
@@ -49,7 +48,7 @@ tofu apply \
 ```
 
 Point DNS `A` records for `overlay2.nektar.run` and `testnet2.nektar.run` to `overlay2_ipv4`.
-Create `/etc/nektar/overlay2.env` (`0600`, owned by `root:root`) with `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND` and `OVERLAY_METRICS_TOKEN=<32-byte-hex>`, then start the replica:
+Create `/etc/nektar/overlay2.env` (`0600`, owned by `root:root`) with `OVERLAY_METRICS_TOKEN=<32-byte-hex>`, then start the replica:
 
 ```bash
 ssh nektarops@<overlay2_ipv4> 'sudo systemctl start nektar-overlay2'

@@ -9,12 +9,16 @@
     "build": "vite build",
     "check": "svelte-check",
     "knip": "knip",
-    "test": "node --experimental-strip-types --test lib/telemetry.test.ts lib/orderBook.test.ts"
+    "test": "node --experimental-strip-types --test lib/telemetry.test.ts lib/orderBook.test.ts lib/playground.test.ts",
+    "test:e2e": "playwright test"
   },
   "knip": {
-    "entry": ["lib/*.test.ts"]
+    "entry": [
+      "lib/*.test.ts"
+    ]
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@sveltejs/vite-plugin-svelte": "7.3.1",
     "knip": "^6.49.0",
     "svelte": "5.57.3",

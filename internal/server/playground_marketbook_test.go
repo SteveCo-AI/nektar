@@ -50,7 +50,10 @@ func TestPlaygroundMCPAndFragmentVCSAndCedarMarketBook(t *testing.T) {
 	ctx := context.Background()
 	app, ts := newPlaygroundTestApp(t)
 
-	// 1. Seed a memory fragment.
+	// 1. Seed welcome + a memory fragment so honest ungrounded refusal is tested with welcome shards present.
+	if _, err := app.mem.EnsureWelcome(ctx); err != nil {
+		t.Fatalf("EnsureWelcome: %v", err)
+	}
 	rem, err := app.mem.Remember(ctx, memory.RememberInput{
 		Shard: "refund-policy",
 		Path:  "policy/refund.md",

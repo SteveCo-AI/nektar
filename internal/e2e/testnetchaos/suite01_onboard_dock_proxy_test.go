@@ -213,8 +213,8 @@ func verifyChildMCPAndA2A(t *testing.T, ctx context.Context, cd *ChildDaemon) {
 	}
 	resBody, _ := io.ReadAll(rResp.Body)
 	_ = rResp.Body.Close()
-	if !strings.Contains(string(resBody), "ui://nektar/provenance-inspector") {
-		t.Fatalf("expected SEP-1865 MCP App ui://nektar/provenance-inspector in resources/list, got: %s", string(resBody))
+	if !strings.Contains(string(resBody), "ui://nektar/grounded-answer") {
+		t.Fatalf("expected SEP-1865 MCP App ui://nektar/grounded-answer in resources/list, got: %s", string(resBody))
 	}
 }
 

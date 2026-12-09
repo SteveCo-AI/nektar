@@ -178,7 +178,7 @@ export async function mcpJsonRpc<T = Record<string, unknown>>(
   return { ok: res.ok, status: res.status, data }
 }
 
-export async function switchNetworkProfile(network: 'main' | 'test', confirm?: string) {
+export async function switchNetworkProfile(network: 'main' | 'test') {
   return operatorJSON<{
     ok: boolean
     network: string
@@ -186,7 +186,7 @@ export async function switchNetworkProfile(network: 'main' | 'test', confirm?: s
     url: string
     daemonLive: boolean
     badgeColor: string
-  }>('POST', '/v1/network/switch', { network, ...(confirm ? { confirm } : {}) }, 'Switch active Nektar network profile')
+  }>('POST', '/v1/network/switch', { network }, 'Switch active Nektar network profile')
 }
 
 export async function proveReceiptBundle(params: {

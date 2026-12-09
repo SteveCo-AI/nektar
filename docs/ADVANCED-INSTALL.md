@@ -1,33 +1,20 @@
 # Advanced Install & Developer Setups (v0.1 Pure-Go)
 
 The primary user path is the **zero-dependency static Go binary**:
-`curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh`
-(or `irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1 | iex` on Windows).
+`curl -fsSL https://nektar.run/install.sh | sh`
+(or `irm https://nektar.run/install.ps1 | iex` on Windows).
 
 Use the paths below for Docker/GHCR, BSV Desktop wallet custody, Docker MCP Toolkit, Homebrew, or building from source.
 
 ---
 
-## 1. Docker / GHCR (`--docker` opt-in)
+## 1. Docker / GHCR
 
-```sh
-# macOS / Linux thin GHCR launcher (manages ghcr.io/kryptokrates/nektar:latest on :18420)
-curl -fsSL https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.sh | sh -s -- --docker
-nektar up && nektar dock
-```
-
-```powershell
-# Windows PowerShell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/kryptokrates/nektar/master/install/install.ps1))) -Docker
-nektar up
-nektar dock
-```
-
-Or run the container directly:
+Run the container directly (Mainnet default on `:18420`; set `-e NEKTAR_NETWORK=testnet` and `-p 127.0.0.1:18430:18430` for Testnet):
 
 ```sh
 docker run -d --name nektar --restart unless-stopped \
-  -p 127.0.0.1:18430:18430 -v nektar-data:/data \
+  -p 127.0.0.1:18420:18420 -v nektar-data:/data \
   ghcr.io/kryptokrates/nektar:latest serve
 ```
 
@@ -36,7 +23,7 @@ docker run -d --name nektar --restart unless-stopped \
 ## 2. Host-Native Desktop Wallet (`NEKTAR_WALLET=client`)
 
 Desktop BRC-100 wallets (BSV Desktop / Metanet Desktop) listen on loopback `http://127.0.0.1:3321`.
-Run the native Go binary on the host alongside your unlocked desktop wallet:
+Run the native Go binary on the host alongside your unlocked desktop wallet (Nektar automatically matches your wallet's Mainnet or Testnet network):
 
 ```sh
 NEKTAR_WALLET=client nektar serve
@@ -54,7 +41,7 @@ Pass `"mcp"` explicitly so the container speaks MCP over stdio instead of starti
 claude mcp add nektar -- docker run -i --rm -v nektar-data:/data ghcr.io/kryptokrates/nektar:latest mcp
 ```
 
-> Note: do not run a long-lived `nektar serve` daemon on the same `nektar-data` volume simultaneously with a direct stdio container, or `instance.lock` will reject the second writer. For multiple clients sharing one brain, run `nektar serve` (or `nektar up`) and dock via `nektar dock` (Streamable HTTP MCP on `:18430` Testnet / `:18420` Mainnet).
+> Note: do not run a long-lived `nektar serve` daemon on the same `nektar-data` volume simultaneously with a direct stdio container, or `instance.lock` will reject the second writer. For multiple clients sharing one brain, run `nektar serve` (or `nektar up`) and dock via `nektar dock` (Streamable HTTP MCP on `:18420` Mainnet / `:18430` Testnet).
 
 ---
 

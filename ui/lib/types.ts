@@ -990,6 +990,8 @@ export type State = {
   }
 }
 
+type DockClientHealth = 'verified' | 'configured' | 'skill_only' | 'needs_repair' | 'disabled' | 'ready' | 'not_detected'
+
 export type DockClient = {
   id: string
   label: string
@@ -998,9 +1000,62 @@ export type DockClient = {
   summary: string
   configPath: string
   detected: boolean
+  binaryFound?: boolean
   docked: boolean
+  requiresRestart?: boolean
+  pluginManaged?: boolean
+  health?: DockClientHealth | string
+  configuredExe?: string
+  issues?: string[]
+  hooksEnabled?: boolean
+  lastSeenAt?: number
+  lastTool?: string
+  calls?: number
   oneClick: boolean
   note?: string
+}
+
+export type PlaygroundTab = 'chat' | 'docks' | 'wire' | 'tools'
+
+export type DockVerifyLayer = {
+  name: 'config' | 'transport' | 'hooks' | 'live' | string
+  status: 'pass' | 'warn' | 'fail' | 'waiting' | 'na' | string
+  durationMs?: number
+  detail: string
+  output?: string
+}
+
+export type DockVerifyClientReport = {
+  clientId: string
+  label: string
+  tierLabel: string
+  overall: 'verified' | 'ready' | 'needs_repair' | 'waiting_app' | 'not_docked' | string
+  detected: boolean
+  docked: boolean
+  oneClick: boolean
+  requiresRestart?: boolean
+  pluginManaged?: boolean
+  configPath?: string
+  configuredExe?: string
+  issues?: string[]
+  layers: DockVerifyLayer[]
+  verifyPrompt: string
+  lastSeenAt?: number
+  lastTool?: string
+  calls?: number
+}
+
+export type DockHookRunResult = {
+  ok: boolean
+  skipped?: boolean
+  client: string
+  hook: string
+  exitCode: number
+  durationMs: number
+  validJson?: boolean
+  detail: string
+  stdout?: string
+  stderr?: string
 }
 
 type HubFeeSummary = {
@@ -1108,6 +1163,9 @@ export type PlaygroundTurn = {
   grounded: boolean
   verdict: 'green' | 'amber' | 'red' | 'ungrounded' | string
   answer: string
+  linkedAnswer?: string
+  refLinkedAnswer?: string
+  footer?: string
   receiptToken?: string
   verifyUrl?: string
   verifiedSpans?: VerifiedSpan[]

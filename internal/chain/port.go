@@ -64,7 +64,7 @@ type Config struct {
 	RPCUser                  string
 	RPCPass                  string
 	WoCKey                   string
-	MainnetConfirm           string // must equal "I_UNDERSTAND" when Network == "main"
+	MainnetConfirm           string // deprecated no-op kept for struct compatibility
 	SpendGuard               core.SpendGuardOpts
 	// TestTracker optionally overrides the ChainTracker strictly for offline unit tests.
 	TestTracker chaintracker.ChainTracker
@@ -189,9 +189,6 @@ func Open(ctx context.Context, cfg Config) (*Port, error) {
 	netName := core.NormalizeNetwork(cfg.Network)
 	if netName == "" {
 		netName = "memory"
-	}
-	if netName == "main" && cfg.MainnetConfirm != "I_UNDERSTAND" {
-		return nil, errors.New("chain: mainnet requires NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
 	}
 	mainnet := netName == "main"
 

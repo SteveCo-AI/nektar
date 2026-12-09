@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -27,27 +26,19 @@ func cmdInit(args []string) error {
 	t0 := time.Now()
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	getNet := registerNetworkFlags(fs, "")
-	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when initializing --network main")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
 	dockTarget := fs.String("dock", "auto", "AI clients to dock (auto or comma-separated IDs)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
-	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market & 10-tool MCP profile")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable Capsule market & 10-tool MCP profile (enabled by default)")
 	asJSON := fs.Bool("json", false, "Machine-readable JSON output")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	effNet := core.ResolveEffectiveNetwork(getNet(), "")
+	effNet, _, _ := resolveNetworkWithWallet(context.Background(), getNet(), *dataDirFlag, os.Getenv("NEKTAR_WALLET_WIRE_URL"))
 	confirm := strings.TrimSpace(*confirmFlag)
-	if effNet == "main" {
-		if confirm == "" {
-			if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
-				confirm = "I_UNDERSTAND"
-			}
-		}
-		if confirm != "I_UNDERSTAND" {
-			return errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --offline --network main --confirm I_UNDERSTAND`)")
-		}
+	if confirm != "" {
 		_ = os.Setenv("NEKTAR_MAINNET_CONFIRM", confirm)
 	}
 
@@ -101,7 +92,7 @@ func cmdInit(args []string) error {
 		return fmt.Errorf("seed welcome memory: %w", wErr)
 	}
 
-	// Auto-arm bounded policy only when experimental market mode is enabled.
+	// Auto-arm bounded policy when market mode is enabled (default).
 	policyStatus := "memory_only"
 	if *enableMarket {
 		policyStatus = maybeArmDefaultMarketPolicy(rt)
@@ -189,7 +180,7 @@ func cmdInit(args []string) error {
 func cmdSwitchNetwork(args []string) error {
 	fs := flag.NewFlagSet("switch-network", flag.ContinueOnError)
 	getNet := registerNetworkFlags(fs, "")
-	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when switching to main")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	startDaemon := fs.Bool("start", false, "Ensure the target network's background daemon is started immediately")
 	noStart := fs.Bool("no-start", false, "Only switch active-profile.json without auto-starting the target daemon")
 	noDock := fs.Bool("no-dock", false, "Do not update docked AI client URLs")
@@ -218,17 +209,6 @@ func cmdSwitchNetwork(args []string) error {
 	}
 
 	confirm := strings.TrimSpace(*confirmFlag)
-	if targetNet == "main" {
-		if confirm == "" {
-			if prof, ok := core.ReadActiveProfile(""); ok && prof.MainnetConfirm {
-				confirm = "I_UNDERSTAND"
-			}
-		}
-		if confirm != "I_UNDERSTAND" {
-			return errors.New("switching to BSV Mainnet requires --confirm I_UNDERSTAND (e.g. `nektar wallet network main --confirm I_UNDERSTAND`)")
-		}
-	}
-
 	prevNet := core.ResolveEffectiveNetwork("", "")
 	otherDaemonLive := prevNet != targetNet && func() bool {
 		_, ok := server.DetectLiveDaemon(defaultDataDirForNetwork(prevNet))
@@ -260,10 +240,11 @@ func cmdSwitchNetwork(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
 		info, sErr := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
-			Network: targetNet,
-			Confirm: confirm,
-			DataDir: targetDir,
-			Quiet:   *asJSON,
+			Network:      targetNet,
+			Confirm:      confirm,
+			DataDir:      targetDir,
+			EnableMarket: envMarketEnabled(),
+			Quiet:        *asJSON,
 		})
 		if sErr != nil {
 			return sErr
@@ -283,10 +264,11 @@ func cmdSwitchNetwork(args []string) error {
 		}
 		home, _ := os.UserHomeDir()
 		dockRes = dock.Apply(dock.Options{
-			Home:    home,
-			ExePath: exePath,
-			LiveURL: targetURL,
-			Token:   tok,
+			Home:         home,
+			ExePath:      exePath,
+			LiveURL:      targetURL,
+			Token:        tok,
+			EnableMarket: envMarketEnabled(),
 		}, []string{"auto"})
 	}
 

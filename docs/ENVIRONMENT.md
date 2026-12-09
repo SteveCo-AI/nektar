@@ -1,8 +1,8 @@
 # `NEKTAR_*` Environment Contract — v0.1 Pure-Go
 
-Every variable below is read directly by the single zero-CGO Go binary (`cmd/nektar`) or its embedded packages (`internal/*`). None are required for zero-env local boot (`nektar serve` / `nektar up` default to `testnet`, `127.0.0.1:18430`, `~/.nektar/test`, Memory mode, and embedded BRC-100 wallet custody).
+Every variable below is read directly by the single zero-CGO Go binary (`cmd/nektar`) or its embedded packages (`internal/*`). None are required for zero-env local boot (`nektar serve` / `nektar up` follow a running BSV Desktop wallet or default to `main`, `127.0.0.1:18420`, `~/.nektar/main`, the 10-tool `agent` MCP profile, and embedded BRC-100 wallet custody; pass `--testnet` for isolated Testnet on `:18430`).
 
-> **Load-Bearing Safety Gates:** `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND` is required before any `main` network wallet or daemon will start. SpendGuard caps (`NEKTAR_MAX_FEE_SATS_PER_TX`, `NEKTAR_MAX_SPEND_SATS_PER_DAY`) are enforced fail-closed before every broadcast.
+> **Load-Bearing Safety Guards:** SpendGuard caps (`NEKTAR_MAX_FEE_SATS_PER_TX`, `NEKTAR_MAX_SPEND_SATS_PER_DAY`) are enforced fail-closed before every broadcast, and each profile directory is locked by its `NETWORK` sentinel (`~/.nektar/main` vs `~/.nektar/test`).
 
 ---
 
@@ -10,11 +10,10 @@ Every variable below is read directly by the single zero-CGO Go binary (`cmd/nek
 
 | Variable | Default | Purpose | Readers |
 |---|---|---|---|
-| `NEKTAR_NETWORK` | `testnet` | Target BSV network (`memory` \| `regtest` \| `testnet` \| `main`) | `cmd/nektar/{main,cli_serve,cli_up,cli_memory,cli_ops,hub_cmd,hub_deploy,repo_cmd}.go` |
-| `NEKTAR_MAINNET_CONFIRM` | *(unset)* | Must be `I_UNDERSTAND` to boot or spend on `main` | `cmd/nektar/{main,cli_serve,cli_up,cli_mcp,cli_memory,cli_ops,hub_deploy,wallet_ops}.go`, `internal/chain/port.go` |
-| `NEKTAR_DATA_DIR` | `~/.nektar` (`~/.nektar/main` on `main`) | Persistent SQLite, BRC-100 `wallet/`, CHIRP objects, and auth tokens | `cmd/nektar/{main,cli_serve_wiring,hub_cmd,hub_deploy}.go` |
+| `NEKTAR_NETWORK` | `main` *(or follows running BSV Wallet)* | Target BSV network (`main` \| `testnet` \| `regtest` \| `memory`) | `cmd/nektar/{main,cli_serve,cli_up,cli_memory,cli_ops,hub_cmd,hub_deploy,repo_cmd}.go` |
+| `NEKTAR_DATA_DIR` | `~/.nektar/main` (`~/.nektar/test` on `testnet`) | Persistent SQLite, BRC-100 `wallet/`, CHIRP objects, and auth tokens | `cmd/nektar/{main,cli_serve_wiring,hub_cmd,hub_deploy}.go` |
 | `NEKTAR_EPHEMERAL` | `0` | Set `1` to run with in-memory SQLite (`:memory:`) | `cmd/nektar/{main,cli_serve,cli_mcp}.go` |
-| `NEKTAR_WALLET` | `auto` | Custody mode: `auto` (BSV Desktop `:3321` if unlocked, else `embedded`), `client`, or `embedded` | `cmd/nektar/{main,cli_serve,cli_up}.go`, `internal/chain/port.go` |
+| `NEKTAR_WALLET` | `embedded` | Custody mode: `embedded` (built-in SQLite BRC-100), `client` (BSV Desktop `:3321`), or `auto` | `cmd/nektar/{main,cli_serve,cli_up}.go`, `internal/chain/port.go` |
 | `NEKTAR_WALLET_WIRE_URL` | `http://127.0.0.1:3321` | Loopback BRC-100 wire URL for BSV Desktop / Metanet Desktop | `cmd/nektar/{main,cli_serve,cli_up,wallet_ops}.go` |
 | `NEKTAR_WALLET_PROFILE` | `standard` | Wallet UTXO pool profile | `cmd/nektar/main.go` |
 | `NEKTAR_EXPOSE_WALLET_WIRE` | `0` | Opt-in loopback-only BRC-100 wire endpoint at `/v1/wallet/wire/` | `cmd/nektar/cli_serve.go`, `internal/server/wallet_http.go` |
@@ -25,7 +24,7 @@ Every variable below is read directly by the single zero-CGO Go binary (`cmd/nek
 
 | Variable | Default | Purpose | Readers |
 |---|---|---|---|
-| `NEKTAR_HTTP_PORT` | `18430` (`18420` on `main`) | Unified HTTP / MCP / Dashboard / Hub listen port | `cmd/nektar/{main,cli_serve,dock_hook,hub_deploy}.go` |
+| `NEKTAR_HTTP_PORT` | `18420` (`18430` on `testnet`) | Unified HTTP / MCP / Dashboard / Hub listen port | `cmd/nektar/{main,cli_serve,dock_hook,hub_deploy}.go` |
 | `NEKTAR_PUBLIC_URL` | *(empty)* | Public HTTPS base URL for direct A2A trades & verification links (empty = NAT bbox relay) | `cmd/nektar/{main,cli_serve,hub_deploy}.go` |
 | `NEKTAR_VERIFY_BASE` | `<NEKTAR_PUBLIC_URL>/v1/verify` | Base URL embedded in `nektarr1.*` receipt verify footers | `cmd/nektar/main.go` |
 | `NEKTAR_PUBLIC_VERIFY_RELAY` | *(empty)* | Optional public verify relay URL for loopback nodes (`off` to disable) | `cmd/nektar/main.go` |
@@ -34,8 +33,8 @@ Every variable below is read directly by the single zero-CGO Go binary (`cmd/nek
 | `NEKTAR_OPERATOR_TOKEN` | *(auto-generated on container/non-loopback)* | Higher-privilege token for policies, approvals, pairing codes, host joins, and repo admin mutations | `cmd/nektar/{cli_serve,cli_ops,hub_deploy,repo_cmd,wallet_cmd}.go` |
 | `NEKTAR_OPERATOR_PUBKEY` | *(empty)* | Pinned 33-byte compressed cold pubkey required to sign operator spending policies | `cmd/nektar/{main,vault_cmd}.go`, `internal/market/policy.go` |
 | `NEKTAR_CONTAINER` | `0` (`1` in Dockerfile) | Forces non-loopback bind and auto-generated mode-0600 auth tokens | `internal/server/auth_tokens.go` |
-| `NEKTAR_ENABLE_MARKET` | `0` | Opt into experimental Capsule Market, WASM Boxes, Hub discovery & 10-tool `agent` MCP profile (`1`/`true`/`yes` or `--enable-market`) | `cmd/nektar/{main,cli_serve,cli_up,cli_mcp,init_cmd}.go` |
-| `NEKTAR_TOOL_PROFILE` | `memory` (`agent` when `--enable-market`) | Exposed MCP `tools/list` surface (`memory` [5 tools] \| `agent` [10 tools] \| `operator` [11 tools]) | `cmd/nektar/{cli_serve,cli_mcp}.go`, `internal/server/tools_registry.go` |
+| `NEKTAR_ENABLE_MARKET` | `1` (enabled by default) | Capsule Market, WASM Boxes, Hub discovery & 10-tool `agent` MCP profile (set `0`/`false`/`off` or `--enable-market=false` for 5-tool memory-only mode) | `cmd/nektar/{main,cli_serve,cli_up,cli_mcp}.go` |
+| `NEKTAR_TOOL_PROFILE` | `agent` (`memory` when `NEKTAR_ENABLE_MARKET=0`) | Exposed MCP `tools/list` surface (`agent` [10 tools, default] \| `memory` [5 tools] \| `operator` [11/12 tools]) | `cmd/nektar/{main,cli_serve,cli_mcp}.go`, `internal/server/tools_registry.go` |
 | `NEKTAR_TOOL_PRICES` | *(empty)* | Optional BRC-105 HTTP 402 prices per tool (`recall=5,remember=10`) | `cmd/nektar/cli_serve.go`, `internal/server/security_helpers.go` |
 | `NEKTAR_MCP_NO_AUTOSTART` | `0` | Set `1` to prevent `nektar mcp` from auto-spawning a shared background daemon | `cmd/nektar/cli_mcp.go` |
 | `NEKTAR_OPENAI_UPSTREAM` | `https://api.openai.com` | Upstream URL for L0 OpenAI memory proxy (`/v1/proxy/openai/v1`) | `cmd/nektar/cli_serve.go` |

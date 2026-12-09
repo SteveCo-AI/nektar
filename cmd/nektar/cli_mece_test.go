@@ -40,15 +40,15 @@ func captureOutput(t *testing.T, fn func()) string {
 }
 
 func TestCLIHelpCoversAllCommandsAndSubcommands(t *testing.T) {
-	// 1. Default `nektar --help` surface MUST be the 10 core Provable Agent Memory commands,
-	// and MUST NOT expose experimental market/box/hub commands unless `nektar help --all` is requested.
+	// 1. Default `nektar --help` surface MUST be the 10 core commands,
+	// while `nektar help --all` exposes the full extended command catalog.
 	wantDefault := []string{
 		"serve", "up", "down", "dock",
 		"remember", "recall", "prove", "verify",
 		"status", "wallet",
 	}
 	wantExtended := []string{
-		"mem", "doctor", "market", "box", "hub", "handle", "ops",
+		"ask", "mem", "doctor", "market", "box", "hub", "handle", "ops",
 	}
 	if len(defaultCLICommands) != len(wantDefault) {
 		t.Fatalf("expected %d default CLI commands, got %d", len(wantDefault), len(defaultCLICommands))

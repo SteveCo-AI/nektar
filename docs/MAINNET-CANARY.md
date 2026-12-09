@@ -27,13 +27,12 @@ Never keep treasury funds on an unattended hot agent node.
 
 ---
 
-## 2. Mainnet Safety Gate (`nektar check-mainnet`)
+## 2. Mainnet Pre-Flight Checks (`nektar check-mainnet`)
 
-Mainnet nodes **fail closed** at startup unless all four safety gates are explicitly configured:
+Verify your PoW header witness quorum, settlement broadcaster, and conservative `SpendGuard` caps before funding a canary node:
 
 ```bash
 export NEKTAR_NETWORK="main"
-export NEKTAR_MAINNET_CONFIRM="I_UNDERSTAND"
 
 # >= 2 distinct-origin, non-circular PoW header witnesses (zero-PoW Native header endpoints are forbidden!)
 # Default 2-of-3 live Mainnet quorum: WhatsOnChain + official US & EU BSV Association Arcade Chaintracks v2
@@ -53,14 +52,14 @@ Verify the gate (including live PoW witness quorum) before starting any daemon:
 nektar check-mainnet -live
 # Expected exit 0:
 # live PoW header quorum OK: tip=<height> (...)
-# mainnet gates OK: confirmation, >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (...) configured
+# mainnet gates OK: >=2 independent PoW header witnesses (non-circular), settlement spec, SpendGuard, and ZK (...) configured
 ```
 
 ---
 
 ## 3. Embedded Pure-Go Durable Execution (Zero Sidecars)
 
-Live-network trades (`testnet` and `main`) run durably inside the single Go binary via embedded `cschleiden/go-workflows` backed by `<NEKTAR_DATA_DIR>/workflows.sqlite` (SQLite WAL). Zero external sidecar processes or ports are needed — `nektar doctor` verifies `workflows` health automatically.
+Live-network trades (`main` and `testnet`) run durably inside the single Go binary via embedded `cschleiden/go-workflows` backed by `<NEKTAR_DATA_DIR>/workflows.sqlite` (SQLite WAL). Zero external sidecar processes or ports are needed — `nektar doctor` verifies `workflows` health automatically.
 
 ---
 
@@ -72,7 +71,6 @@ To deploy a Mainnet Leaf or Spine Hub with BRC-105 fee enforcement (zero-Docker 
 nektar hub up \
   --domain hub.example.com \
   --mainnet \
-  --confirm I_UNDERSTAND \
   --hub-role leaf \
   --fee-preset hybrid
 ```
@@ -97,7 +95,6 @@ curl -i https://hub.example.com/hub/sync?cursor=0
 nektar serve \
   --listen 127.0.0.1:18420 \
   --network main \
-  --confirm I_UNDERSTAND \
   --hosts https://hub.example.com/hub
 
 nektar wallet address        # send 5,000–10,000 real BSV sats to this address
@@ -125,14 +122,14 @@ nektar recall -shard canary -spv
 On **Node B (Seller)** with a mined fragment in `canary`:
 
 ```bash
-nektar policy approve --preset seller --domains canary --confirm I_UNDERSTAND
+nektar policy approve --preset seller --domains canary
 nektar sell -shard canary -domains canary -price 50 -desc "Mainnet canary knowledge fragment"
 ```
 
 On **Node A (Buyer)** funded with 5,000 sats:
 
 ```bash
-nektar policy approve --preset buyer --domains canary --confirm I_UNDERSTAND
+nektar policy approve --preset buyer --domains canary
 nektar buy -domains canary -question "Mainnet canary fragment verified BSV anchor" -max 100 -shard bought/canary
 ```
 
@@ -159,7 +156,7 @@ nektar vault pause
 nektar vault sweep --to <cold-bsv-address>
 
 # 3. Or sweep hot embedded wallet back to cold address
-nektar wallet sweep -to <cold-bsv-address> -confirm I_UNDERSTAND
+nektar wallet sweep -to <cold-bsv-address>
 ```
 
 ### Step E — Backup Verification & Optional Phase 2/3 ZK Activation

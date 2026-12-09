@@ -169,7 +169,7 @@ func cmdDoctor(args []string) error {
 	}
 	effectiveNet := strings.TrimSpace(*netName)
 	if effectiveNet == "" {
-		effectiveNet = envOr("NEKTAR_NETWORK", "testnet")
+		effectiveNet = envOr("NEKTAR_NETWORK", "main")
 	}
 	dir := strings.TrimSpace(*dataDir)
 	if dir == "" {
@@ -192,7 +192,7 @@ func cmdDoctor(args []string) error {
 				"network":      effectiveNet,
 				"dataDir":      dir,
 				"checks":       []map[string]string{{"name": "daemon", "status": v, "detail": fmt.Sprintf("no running daemon and no database yet at %s", dir)}},
-				"nextSteps":    []string{"Start your node with `nektar up` (or `nektar up --mainnet --confirm I_UNDERSTAND`)"},
+				"nextSteps":    []string{"Start your node with `nektar up`"},
 			}
 			if *asJSON {
 				_ = printJSON(uninit)
@@ -933,7 +933,7 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 	fs := flag.NewFlagSet("policy approve", flag.ExitOnError)
 	preset := fs.String("preset", "both", "Policy preset: buyer | seller | both")
 	domains := fs.String("domains", "", "Optional comma-separated allowed domains")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND on mainnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	aiMode := fs.String("ai-mode", "", "Optional Jev AI matching mode: off | advisory | gated | strict")
 	aiPrivacy := fs.String("ai-privacy", "", "Optional seller privacy scope: metadata_only | disclosable_preview")
 	aiHosts := fs.String("ai-hosts", "", "Optional comma-separated allowed AI egress hostnames")
@@ -977,7 +977,6 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 		payload := map[string]any{
 			"preset":  *preset,
 			"domains": doms,
-			"confirm": *confirm,
 		}
 		if aiPol != nil {
 			payload["aiMatching"] = aiPol
@@ -994,9 +993,6 @@ func cmdPolicyApprove(ctx context.Context, rest []string) error {
 		return err
 	}
 	defer rt.closeFn()
-	if rt.mem.Chain().Mainnet() && *confirm != "I_UNDERSTAND" {
-		return errors.New("mainnet policy approval requires --confirm I_UNDERSTAND")
-	}
 	rec, err := market.ApprovePolicyPresetWithAI(rt.mem.DB(), rt.mkt.Policy(), *preset, doms, "cli", aiPol) //nolint:contextcheck // market.ApprovePolicyPresetWithAI has no context parameter
 	if err != nil {
 		return err
@@ -1066,9 +1062,10 @@ func cmdOpen(args []string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		started, err := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
-			Network: *netName,
-			Confirm: os.Getenv("NEKTAR_MAINNET_CONFIRM"),
-			DataDir: *dataDir,
+			Network:      *netName,
+			Confirm:      os.Getenv("NEKTAR_MAINNET_CONFIRM"),
+			DataDir:      *dataDir,
+			EnableMarket: envMarketEnabled(),
 		})
 		if err != nil {
 			return err

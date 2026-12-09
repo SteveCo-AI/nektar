@@ -757,7 +757,7 @@ func verifyResultOK(raw any) bool {
 func verifyCapsuleFileCLI(filePath, netFlag string, offlineStructural bool) error {
 	netName := strings.TrimSpace(netFlag)
 	if netName == "" {
-		netName = envOr("NEKTAR_NETWORK", "testnet")
+		netName = envOr("NEKTAR_NETWORK", "main")
 	}
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
@@ -870,7 +870,7 @@ func verifyAuditBundleFileCLI(filePath, netFlag string, offlineStructural bool, 
 		netName = strings.TrimSpace(bundle.Network)
 	}
 	if netName == "" {
-		netName = "testnet"
+		netName = "main"
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1067,7 +1067,7 @@ func cmdStatus(args []string) error {
 				"running": false,
 				"network": effectiveNet,
 				"dataDir": dir,
-				"next":    "Start your node with `nektar up` (or `nektar up --network main --confirm I_UNDERSTAND`)",
+				"next":    "Start your node with `nektar up`",
 			}
 			if *asJSON {
 				return printJSON(stopped)
@@ -1121,10 +1121,6 @@ func cmdCheckMainnet(args []string) error {
 		return err
 	}
 
-	var missing []string
-	if os.Getenv("NEKTAR_MAINNET_CONFIRM") != "I_UNDERSTAND" {
-		missing = append(missing, "NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
-	}
 	headerSpec := strings.TrimSpace(os.Getenv("NEKTAR_HEADERS_SOURCE"))
 	if headerSpec == "" {
 		headerSpec = chain.DefaultHeaderSources("main")
@@ -1132,9 +1128,6 @@ func cmdCheckMainnet(args []string) error {
 	settleSpec := strings.TrimSpace(os.Getenv("NEKTAR_SETTLE_SPEC"))
 	if settleSpec == "" {
 		settleSpec = chain.DefaultSettleSpec("main")
-	}
-	if len(missing) > 0 {
-		return fmt.Errorf("mainnet gate incomplete — set: %s", strings.Join(missing, ", "))
 	}
 	chainSpec := strings.TrimSpace(os.Getenv("NEKTAR_CHAIN_SPEC"))
 	if chainSpec == "" {

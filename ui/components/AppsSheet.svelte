@@ -6,23 +6,39 @@
   interface Props {
     marketEnabled: boolean
     onDockChanged: () => void
+    onOpenPlaygroundDocks?: () => void
     onToast: (msg: string, isErr?: boolean) => void
   }
 
   type DetectResp = {
     clients: DockClient[]
+    needsRepairCount?: number
     containerMode: boolean
     mcpUrl: string
     openaiProxy: string
     anthropicProxy: string
   }
 
-  let { marketEnabled, onDockChanged, onToast }: Props = $props()
+  type ProbeResp = {
+    ok?: boolean
+    ttfcMs?: number
+    stdio?: {
+      ok?: boolean
+      skipped?: boolean
+      handshakeMs?: number
+      toolCount?: number
+      groundedAppUri?: string
+      error?: string
+    }
+  }
+
+  let { marketEnabled, onDockChanged, onOpenPlaygroundDocks, onToast }: Props = $props()
 
   let info = $state<DetectResp | null>(null)
   let loading = $state(false)
   let busyId = $state('')
-  let probeMs = $state<number | null>(null)
+  let probeLabel = $state('')
+  let probeOk = $state<boolean | null>(null)
   let showManual = $state(false)
   let showOther = $state(false)
 
@@ -47,10 +63,13 @@
     void refresh()
   })
 
-  async function toggleClient(id: string, uninstall: boolean) {
+  async function toggleClient(id: string, uninstall: boolean, opts?: { disableHooks?: boolean; label?: string }) {
     busyId = id
     try {
-      const r = await operatorFetch('POST', '/v1/dock/apply', { client: id, uninstall }, uninstall ? `Disconnect ${id}` : `Connect ${id}`)
+      const actionLabel = opts?.label ?? (uninstall ? `Disconnect ${id}` : `Connect ${id}`)
+      const payload: Record<string, unknown> = { client: id, uninstall }
+      if (opts?.disableHooks !== undefined) payload.disableHooks = opts.disableHooks
+      const r = await operatorFetch('POST', '/v1/dock/apply', payload, actionLabel)
       if (!r) return
       const j = (await r.json().catch(() => ({}))) as { error?: string; clients?: DockClient[] }
       if (!r.ok || j.error) {
@@ -60,7 +79,7 @@
       if (j.clients && info) info = { ...info, clients: j.clients }
       else await refresh()
       onDockChanged()
-      onToast(uninstall ? `Disconnected ${id}` : `Connected ${id}`)
+      onToast(opts?.label ?? (uninstall ? `Disconnected ${id}` : `Connected ${id}`))
     } finally {
       busyId = ''
     }
@@ -70,13 +89,23 @@
     busyId = 'probe'
     try {
       const r = await fetch('/v1/dock/probe', { method: 'POST' })
-      if (r.ok) {
-        const j = (await r.json()) as { ok?: boolean; ttfcMs?: number }
-        if (j.ok) {
-          probeMs = j.ttfcMs ?? 1
-          onToast(`Healthy (${probeMs}ms)`)
-        }
+      const j = (await r.json().catch(() => ({}))) as ProbeResp
+      if (!r.ok || !j.ok) {
+        probeOk = false
+        probeLabel = 'Probe failed'
+        onToast(j.stdio?.error ? `MCP probe failed: ${j.stdio.error}` : 'MCP probe failed', true)
+        return
       }
+      probeOk = true
+      if (j.stdio && !j.stdio.skipped && (j.stdio.toolCount ?? 0) > 0) {
+        const ms = j.stdio.handshakeMs ?? j.ttfcMs ?? 1
+        probeLabel = `MCP verified · ${j.stdio.toolCount} tools · ${ms}ms`
+      } else {
+        const ms = j.ttfcMs ?? 1
+        probeLabel = `Healthy (${ms}ms)`
+      }
+      onToast(probeLabel)
+      await refresh()
     } finally {
       busyId = ''
     }
@@ -87,8 +116,40 @@
     onToast(`${label} copied`)
   }
 
-  const detected = $derived((info?.clients ?? []).filter((c) => c.detected || c.docked))
-  const others = $derived((info?.clients ?? []).filter((c) => !c.detected && !c.docked))
+  function formatSeenAgo(ms?: number): string {
+    if (!ms || ms <= 0) return ''
+    const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+    if (sec < 45) return 'just now'
+    const min = Math.floor(sec / 60)
+    if (min < 60) return `${min}m ago`
+    const hr = Math.floor(min / 60)
+    if (hr < 24) return `${hr}h ago`
+    return `${Math.floor(hr / 24)}d ago`
+  }
+
+  function isWarningHealth(health?: string): boolean {
+    return health === 'needs_repair' || health === 'disabled'
+  }
+
+  const nativeInstallSnippet = [
+    '# Repo-scoped team setup (.mcp.json + .agents/skills + .cursor/rules):',
+    'nektar dock --project',
+    '',
+    '# Universal skill across 35+ agents (agentskills.io / vercel-labs/skills):',
+    'npx skills add kryptokrates/nektar',
+    '',
+    '# Native Claude Code plugin (zero settings.json edits):',
+    '/plugin marketplace add kryptokrates/nektar && /plugin install nektar',
+    '',
+    '# Native Gemini CLI extension:',
+    'gemini extensions install https://github.com/kryptokrates/nektar',
+  ].join('\n')
+
+  const detected = $derived((info?.clients ?? []).filter((c) => c.detected || c.docked || c.health === 'skill_only'))
+  const others = $derived((info?.clients ?? []).filter((c) => !c.detected && !c.docked && c.health !== 'skill_only'))
+  const repairCount = $derived(
+    info?.needsRepairCount ?? detected.filter((c) => isWarningHealth(c.health)).length
+  )
 </script>
 
 <div class="sheet-body">
@@ -99,12 +160,34 @@
         : 'Connected AI tools share your private, verifiable memory automatically.'}
     </p>
     <div class="acts">
-      <button type="button" class="btn-ghost" disabled={busyId === 'probe'} onclick={() => void testProbe()}>
-        {busyId === 'probe' ? 'Testing…' : probeMs !== null ? `Healthy (${probeMs}ms)` : 'Test'}
+      {#if onOpenPlaygroundDocks}
+        <button
+          type="button"
+          class="btn-ghost"
+          data-testid="apps-verify-in-playground"
+          onclick={() => onOpenPlaygroundDocks?.()}
+        >
+          Verify in Playground →
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="btn-ghost"
+        class:probe-ok={probeOk === true}
+        class:probe-err={probeOk === false}
+        disabled={busyId === 'probe'}
+        onclick={() => void testProbe()}
+      >
+        {busyId === 'probe' ? 'Probing MCP…' : probeLabel || 'Test MCP'}
       </button>
       {#if detected.length > 0 && !info?.containerMode}
-        <button type="button" class="btn-pri" disabled={busyId !== ''} onclick={() => void toggleClient('auto', false)}>
-          Connect all
+        <button
+          type="button"
+          class="btn-pri"
+          disabled={busyId !== ''}
+          onclick={() => void toggleClient('auto', false, { label: repairCount > 0 ? 'Repaired & connected AI apps' : 'Connected all AI apps' })}
+        >
+          {repairCount > 0 ? `Repair & connect (${repairCount})` : 'Connect all'}
         </button>
       {/if}
     </div>
@@ -117,23 +200,92 @@
   {:else}
     <div class="rows">
       {#each detected as c (c.id)}
+        {@const warn = isWarningHealth(c.health)}
         <div class="row">
           <div class="rm">
-            <strong>{c.label}</strong>
-            <span class="mut sm">{c.docked ? 'Connected' : 'Ready to connect'}</span>
+            <div class="rm-head">
+              <strong>{c.label}</strong>
+              {#if c.health === 'verified'}
+                <span class="pill pill-ok">Live</span>
+              {:else if c.health === 'disabled'}
+                <span class="pill pill-warn">Disabled in Cursor</span>
+              {:else if c.health === 'needs_repair'}
+                <span class="pill pill-warn">Needs repair</span>
+              {:else if c.health === 'skill_only'}
+                <span class="pill pill-mut">Skill only</span>
+              {:else if c.docked && c.requiresRestart}
+                <span class="pill pill-mut">Restart app</span>
+              {:else if c.docked}
+                <span class="pill pill-mut">Configured</span>
+              {/if}
+              {#if c.pluginManaged}
+                <span class="pill pill-mut">Plugin</span>
+              {/if}
+            </div>
+            {#if c.health === 'verified'}
+              <span class="mut sm">
+                Verified via MCP{c.lastSeenAt ? ` · ${formatSeenAgo(c.lastSeenAt)}` : ''}{c.lastTool ? ` · ${c.lastTool}` : ''}
+              </span>
+            {:else if warn && c.issues && c.issues.length > 0}
+              <span class="warn-txt sm">{c.issues[0]}</span>
+            {:else if c.health === 'skill_only'}
+              <span class="mut sm">{c.note ?? 'Skill installed in ~/.agents/skills · import MCP snippet in app'}</span>
+            {:else if c.docked && c.requiresRestart}
+              <span class="mut sm">Config written · restart {c.label} to load MCP tools</span>
+            {:else if c.docked}
+              <span class="mut sm">Configured · ready on next CLI session</span>
+            {:else}
+              <span class="mut sm">{c.binaryFound ? 'Installed on PATH · ready to connect' : 'Ready to connect'}</span>
+            {/if}
           </div>
-          {#if c.oneClick}
-            <button
-              type="button"
-              class={c.docked ? 'btn-ghost' : 'btn-pri'}
-              disabled={busyId !== ''}
-              onclick={() => void toggleClient(c.id, c.docked)}
-            >
-              {c.docked ? 'Disconnect' : 'Connect'}
-            </button>
-          {:else if c.note}
-            <button type="button" class="btn-ghost" onclick={() => void copy(c.note!, 'CLI command')}>Copy CLI</button>
-          {/if}
+          <div class="row-acts">
+            {#if c.id === 'claude' && c.docked && c.oneClick && !c.pluginManaged}
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                title={c.hooksEnabled ? 'Disable Claude Code lifecycle hooks (MCP-only mode)' : 'Enable Claude Code auto-recall & session-save hooks'}
+                disabled={busyId !== ''}
+                onclick={() =>
+                  void toggleClient('claude', false, {
+                    disableHooks: Boolean(c.hooksEnabled),
+                    label: c.hooksEnabled ? 'Claude Code: MCP-only mode' : 'Claude Code: hooks enabled',
+                  })}
+              >
+                {c.hooksEnabled ? 'Hooks: On' : 'MCP only'}
+              </button>
+            {/if}
+            {#if c.oneClick}
+              {#if warn}
+                <button
+                  type="button"
+                  class="btn-pri"
+                  disabled={busyId !== ''}
+                  onclick={() => void toggleClient(c.id, false, { label: `Repaired ${c.label}` })}
+                >
+                  Repair
+                </button>
+                <button
+                  type="button"
+                  class="btn-ghost"
+                  disabled={busyId !== ''}
+                  onclick={() => void toggleClient(c.id, true)}
+                >
+                  Disconnect
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class={c.docked ? 'btn-ghost' : 'btn-pri'}
+                  disabled={busyId !== ''}
+                  onclick={() => void toggleClient(c.id, c.docked)}
+                >
+                  {c.docked ? 'Disconnect' : 'Connect'}
+                </button>
+              {/if}
+            {:else if c.note}
+              <button type="button" class="btn-ghost" onclick={() => void copy(c.note!, 'CLI command')}>Copy CLI</button>
+            {/if}
+          </div>
         </div>
       {/each}
     </div>
@@ -169,13 +321,19 @@
   {#if showManual}
     <div class="code-stack">
       <div class="cb-head">
+        <span class="mut sm">Native &amp; team install (zero global patching)</span>
+        <button type="button" class="link-btn" onclick={() => void copy(nativeInstallSnippet, 'Native install commands')}>Copy</button>
+      </div>
+      <pre class="code mono">{nativeInstallSnippet}</pre>
+
+      <div class="cb-head">
         <span class="mut sm">MCP HTTP config</span>
         <button type="button" class="link-btn" onclick={() => void copy(mcpSnippet, 'MCP config')}>Copy</button>
       </div>
       <pre class="code mono">{mcpSnippet}</pre>
 
       <div class="cb-head">
-        <span class="mut sm">OpenAI / Anthropic proxy</span>
+        <span class="mut sm">OpenAI / Anthropic proxy (API-key SDKs only — not for OAuth CLIs)</span>
         <button type="button" class="link-btn" onclick={() => void copy(proxySnippet, 'Proxy env')}>Copy</button>
       </div>
       <pre class="code mono">{proxySnippet}</pre>
@@ -201,6 +359,7 @@
   }
   .acts {
     display: flex;
+    flex-wrap: wrap;
     gap: 0.5rem;
   }
   .rows {
@@ -219,12 +378,66 @@
   .rm {
     display: flex;
     flex-direction: column;
-    gap: 0.1rem;
+    gap: 0.18rem;
     min-width: 0;
+  }
+  .rm-head {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.45rem;
   }
   .rm strong {
     font-size: var(--text-body);
     font-weight: 600;
+  }
+  .row-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-shrink: 0;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    padding: 0.08rem 0.5rem;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
+  }
+  .pill-ok {
+    background: var(--ok-soft);
+    border: 1px solid var(--ok-line);
+    color: var(--ok-ink);
+  }
+  .pill-warn {
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-line);
+    color: var(--amber-ink);
+  }
+  .pill-mut {
+    background: var(--surf2);
+    border: 1px solid var(--line2);
+    color: var(--mut);
+  }
+  .warn-txt {
+    color: var(--amber-ink);
+  }
+  .btn-sm {
+    padding: 0.3rem 0.6rem;
+    font-size: 12px;
+  }
+  .probe-ok {
+    border-color: var(--ok-line);
+    color: var(--ok-ink);
+    background: var(--ok-soft);
+  }
+  .probe-err {
+    border-color: var(--bad-line);
+    color: var(--bad-ink);
+    background: var(--bad-soft);
   }
   .fold-btn {
     width: fit-content;

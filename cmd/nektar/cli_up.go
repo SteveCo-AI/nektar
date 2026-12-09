@@ -1,9 +1,7 @@
 package main
 
 import (
-	"bufio"
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -18,6 +16,42 @@ import (
 	"github.com/kryptokrates/nektar/internal/server"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
 )
+
+// resolveNetworkWithWallet determines the effective BSV network following:
+//  1. explicit --network / --mainnet / --testnet flag or NEKTAR_NETWORK env var
+//  2. explicit --data-dir / NEKTAR_DATA_DIR sentinel (or "main" if fresh)
+//  3. running BSV Desktop wallet (BRC-100 loopback probe -> matches wallet's Mainnet/Testnet)
+//  4. persisted ~/.nektar/active-profile.json
+//  5. default "main" (BSV Mainnet, :18420, ~/.nektar/main)
+func resolveNetworkWithWallet(ctx context.Context, flagNet, dataDirOverride, wireURL string) (string, nwallet.DesktopProbeStatus, bool) {
+	if raw := strings.TrimSpace(flagNet); raw != "" {
+		return core.NormalizeNetwork(raw), nwallet.DesktopProbeStatus{}, false
+	}
+	if envNet := strings.TrimSpace(os.Getenv("NEKTAR_NETWORK")); envNet != "" {
+		return core.NormalizeNetwork(envNet), nwallet.DesktopProbeStatus{}, false
+	}
+	dir := strings.TrimSpace(dataDirOverride)
+	if dir == "" {
+		dir = strings.TrimSpace(os.Getenv("NEKTAR_DATA_DIR"))
+	}
+	if dir != "" {
+		return resolveEffectiveNetworkForDir("", dir), nwallet.DesktopProbeStatus{}, false
+	}
+	// Skip probing the host's BSV Desktop wallet inside CI or isolated test sandboxes.
+	if os.Getenv("CI") == "" && os.Getenv("NEKTAR_ISOLATED_DAEMON") != "1" && strings.TrimSpace(os.Getenv("NEKTAR_HOME")) == "" {
+		dCtx, dCancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		probe := nwallet.ProbeDesktopWallet(dCtx, wireURL)
+		dCancel()
+		if probe.Available {
+			wNet := core.NormalizeNetwork(probe.Network)
+			if wNet == "main" || wNet == "testnet" {
+				return wNet, probe, true
+			}
+		}
+		return core.ResolveEffectiveNetwork("", ""), probe, true
+	}
+	return core.ResolveEffectiveNetwork("", ""), nwallet.DesktopProbeStatus{}, false
+}
 
 type backgroundDaemonOpts struct {
 	Network       string
@@ -83,21 +117,6 @@ func ensureBackgroundDaemon(ctx context.Context, opts backgroundDaemonOpts) (*se
 		if info != nil {
 			return info, nil
 		}
-	}
-	if effectiveNet == "main" {
-		confirm := strings.TrimSpace(opts.Confirm)
-		if confirm == "" {
-			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-		}
-		if confirm == "" {
-			if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
-				confirm = "I_UNDERSTAND"
-			}
-		}
-		if confirm != "I_UNDERSTAND" {
-			return nil, errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
-		}
-		opts.Confirm = confirm
 	}
 	opts.Network = effectiveNet
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -216,15 +235,16 @@ func stripBoolFlag(args []string, names ...string) ([]string, bool) {
 
 func parseUpFlags(args []string) (upFlags, error) {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
-	netName := fs.String("network", "", "Network: testnet (default) | main | memory")
-	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
-	confirmFlag := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND when using --network main / --mainnet")
+	netName := fs.String("network", "", "Network: main (default, or follows running BSV Wallet) | testnet | memory")
+	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main")
+	testnetShort := fs.Bool("testnet", false, "Shorthand for --network testnet")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	walletMode := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode: embedded (default) | auto | client")
 	walletWireURL := fs.String("wallet-wire-url", os.Getenv("NEKTAR_WALLET_WIRE_URL"), "BSV Desktop / BRC-100 wire URL (default http://127.0.0.1:3321)")
-	listenAddr := fs.String("listen", "", "HTTP listen address override (default 127.0.0.1:18420)")
+	listenAddr := fs.String("listen", "", "HTTP listen address override (default 127.0.0.1:18420 main | 127.0.0.1:18430 testnet)")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	withHub := fs.Bool("hub", false, "Also start bare-origin LightBSV Overlay Hub on :18421")
-	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable Capsule market, WASM Boxes, Hub discovery, and 10-tool MCP profile (enabled by default)")
 	handleFlag := fs.String("handle", "", "Optional LightBSV handle to claim (e.g. alice -> alice@nektar.run)")
 	dockTarget := fs.String("dock", "auto", "Clients to dock (auto or comma-separated IDs: claude,codex,hermes,openclaw,antigravity,openai,cursor,vscode)")
 	noDock := fs.Bool("no-dock", false, "Skip auto-docking AI clients")
@@ -239,6 +259,8 @@ func parseUpFlags(args []string) (upFlags, error) {
 	}
 	if *mainnetShort && strings.TrimSpace(*netName) == "" {
 		*netName = "main"
+	} else if *testnetShort && strings.TrimSpace(*netName) == "" {
+		*netName = "testnet"
 	}
 	return upFlags{
 		opts: backgroundDaemonOpts{
@@ -270,20 +292,6 @@ func validateUpTargetDir(opts backgroundDaemonOpts) (string, error) {
 	if targetDir == "" {
 		targetDir = defaultDataDirForNetwork(effectiveNet)
 	}
-	if effectiveNet == "main" {
-		confirm := strings.TrimSpace(opts.Confirm)
-		if confirm == "" {
-			confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-		}
-		if confirm == "" {
-			if prof, ok := core.ReadActiveProfile(""); ok && prof.Network == "main" && prof.MainnetConfirm {
-				confirm = "I_UNDERSTAND"
-			}
-		}
-		if confirm != "I_UNDERSTAND" {
-			return "", errors.New("mainnet requires --confirm I_UNDERSTAND (e.g. `nektar up --network main --confirm I_UNDERSTAND`)")
-		}
-	}
 	return targetDir, nil
 }
 
@@ -310,45 +318,6 @@ func restartLiveDaemonGracefully(info *server.DaemonInfo) {
 	_ = os.Remove(server.DaemonInfoPath(info.DataDir))
 }
 
-func isInteractiveTerminal() bool {
-	if os.Getenv("CI") != "" || os.Getenv("NEKTAR_NONINTERACTIVE") == "1" {
-		return false
-	}
-	fi, err := os.Stdin.Stat()
-	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
-}
-
-func maybePromptMainnetForDesktop(ctx context.Context, cfg *upFlags) (nwallet.DesktopProbeStatus, bool) {
-	if cfg == nil || cfg.opts.Network != "" || cfg.opts.DataDir != "" || strings.TrimSpace(os.Getenv("NEKTAR_NETWORK")) != "" {
-		return nwallet.DesktopProbeStatus{}, false
-	}
-	if _, hasProfile := core.ReadActiveProfile(""); hasProfile {
-		return nwallet.DesktopProbeStatus{}, false
-	}
-	dCtx, dCancel := context.WithTimeout(ctx, 800*time.Millisecond)
-	probe := nwallet.ProbeDesktopWallet(dCtx, cfg.opts.WalletWireURL)
-	dCancel()
-	if !probe.Available || core.NormalizeNetwork(probe.Network) != "main" {
-		return probe, true
-	}
-	if cfg.asJSON || !isInteractiveTerminal() {
-		return probe, true
-	}
-	fmt.Printf("\n• BSV Desktop detected on Mainnet (%s).\n", probe.WireURL)
-	fmt.Print("  [M] Start on BSV Mainnet with BSV Desktop (recommended · seller-only until funded) / [T] Start on Testnet [M/t]: ")
-	reader := bufio.NewReader(os.Stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && len(strings.TrimSpace(line)) == 0 {
-		return probe, true
-	}
-	ans := strings.ToLower(strings.TrimSpace(line))
-	if ans == "" || ans == "m" || ans == "main" || ans == "mainnet" || ans == "y" || ans == "yes" {
-		cfg.opts.Network = "main"
-		cfg.opts.Confirm = "I_UNDERSTAND"
-	}
-	return probe, true
-}
-
 func cmdUp(args []string) error {
 	if cleanArgs, isOffline := stripBoolFlag(args, "offline"); isOffline {
 		return cmdInit(cleanArgs)
@@ -370,7 +339,13 @@ func cmdUp(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 
-	desktopProbe, probedDesktop := maybePromptMainnetForDesktop(ctx, &cfg)
+	resolvedNet, desktopProbe, probedDesktop := resolveNetworkWithWallet(ctx, cfg.opts.Network, cfg.opts.DataDir, cfg.opts.WalletWireURL)
+	if cfg.opts.Network == "" {
+		cfg.opts.Network = resolvedNet
+		if probedDesktop && desktopProbe.Available && !cfg.asJSON {
+			fmt.Fprintf(os.Stderr, "• BSV Wallet detected on %s (%s) — matching wallet network\n", resolvedNet, desktopProbe.WireURL)
+		}
+	}
 
 	runtimeDesc := "pure-Go single binary (SQLite WAL · zero sidecars)"
 	exePath, _ := os.Executable()
@@ -408,7 +383,7 @@ func cmdUp(args []string) error {
 	fundAddr, activeWalletMode, balanceSats := fetchLiveWalletSummary(info)
 	tradingPosture := "memory_only"
 	if cfg.opts.EnableMarket {
-		tradingPosture = ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats, cfg.opts.Confirm)
+		tradingPosture = ensureZeroConfigTradingPolicy(info, activeWalletMode, balanceSats)
 	}
 	if cfg.handle != "" {
 		maybeClaimHandleOnUp(cfg.handle, cfg.opts.DataDir, info.Network)
@@ -637,9 +612,9 @@ func printUpSummaryCard(v upSummaryView) {
 		case v.desktopProbe.Available:
 			fmt.Printf("  Option 2 — BSV Desktop detected on %s (%s — different from this %s node):\n", v.desktopProbe.WireURL, v.desktopProbe.Network, v.info.Network)
 			if core.NormalizeNetwork(v.desktopProbe.Network) == "main" {
-				fmt.Println(formatConsoleText("             Switch Nektar to Mainnet to use it: `nektar up --mainnet --confirm I_UNDERSTAND` (or switch BSV Desktop to Testnet)."))
+				fmt.Println(formatConsoleText("             Switch Nektar to Mainnet to use it: `nektar up --mainnet` (or switch BSV Desktop to Testnet)."))
 			} else {
-				fmt.Println(formatConsoleText("             Switch BSV Desktop to Mainnet (or start Nektar on Testnet with `nektar up`)."))
+				fmt.Println(formatConsoleText("             Switch BSV Desktop to Mainnet (or start Nektar on Testnet with `nektar up --testnet`)."))
 			}
 		default:
 			fmt.Println(formatConsoleText("  Option 2 — Connect BSV Desktop wallet (:3321):"))
@@ -648,9 +623,9 @@ func printUpSummaryCard(v upSummaryView) {
 	}
 
 	fmt.Println("\nNext:")
-	fmt.Println("  1. Restart your docked AI app (Claude Code / Cursor / Codex / Antigravity / VS Code / Hermes / OpenClaw).")
+	fmt.Println("  1. Restart any GUI/IDE app marked `restart app` above, then check live connections with `nektar dock status`.")
 	fmt.Println(`  2. Ask it: "Remember that our API listens on port 8080, then recall it with a verifiable receipt." (works free at 0 sats)`)
-	fmt.Println(formatConsoleText("  3. Open the Dashboard anytime with `nektar up --open` · Discover Hubs with `nektar hub list` · Stop with `nektar down`"))
+	fmt.Println(formatConsoleText("  3. Team repo setup: `nektar dock --project` · Dashboard: `nektar up --open` · Stop: `nektar down`"))
 }
 
 func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSeller bool) {
@@ -696,23 +671,13 @@ func inspectActivePolicies(info *server.DaemonInfo) (hasActive, hasBuyer, hasSel
 	return hasActive, hasBuyer, hasSeller
 }
 
-func resolveMainnetConfirm(confirmFlag string) string {
-	if c := strings.TrimSpace(confirmFlag); c != "" {
-		return c
-	}
-	return strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-}
-
-func describeActivePolicy(info *server.DaemonInfo, hasBuyer, hasSeller bool, walletMode string, balanceSats uint64, confirmFlag string) string {
+func describeActivePolicy(info *server.DaemonInfo, hasBuyer, hasSeller bool, walletMode string, balanceSats uint64) string {
 	if info.Network == "main" && hasSeller && !hasBuyer && (walletMode == "client" || balanceSats > 0) {
-		if confirm := resolveMainnetConfirm(confirmFlag); confirm == "I_UNDERSTAND" {
-			if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
-				"profile": "standard",
-				"preset":  "both",
-				"confirm": confirm,
-			}); err == nil {
-				return "ready (Mainnet bounded buyer + seller policy armed)"
-			}
+		if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
+			"profile": "standard",
+			"preset":  "both",
+		}); err == nil {
+			return "ready (Mainnet bounded buyer + seller policy armed)"
 		}
 	}
 	if hasBuyer && hasSeller {
@@ -724,12 +689,12 @@ func describeActivePolicy(info *server.DaemonInfo, hasBuyer, hasSeller bool, wal
 	return "buyer policy active"
 }
 
-func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, balanceSats uint64, confirmFlag string) string {
+func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, balanceSats uint64) string {
 	if info == nil {
 		return "uninitialized"
 	}
 	if hasActive, hasBuyer, hasSeller := inspectActivePolicies(info); hasActive {
-		return describeActivePolicy(info, hasBuyer, hasSeller, walletMode, balanceSats, confirmFlag)
+		return describeActivePolicy(info, hasBuyer, hasSeller, walletMode, balanceSats)
 	}
 
 	if info.Network != "main" {
@@ -741,10 +706,6 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 		}
 		return "manual approval (`nektar market policy approve --preset both`)"
 	}
-	confirm := resolveMainnetConfirm(confirmFlag)
-	if confirm != "I_UNDERSTAND" {
-		return "unarmed (pass --confirm I_UNDERSTAND on Mainnet)"
-	}
 	preset := "seller"
 	if walletMode == "client" || balanceSats > 0 {
 		preset = "both"
@@ -752,14 +713,13 @@ func ensureZeroConfigTradingPolicy(info *server.DaemonInfo, walletMode string, b
 	if _, err := callLiveAPI(info, http.MethodPost, "/v1/policies", map[string]any{
 		"profile": "standard",
 		"preset":  preset,
-		"confirm": confirm,
 	}); err == nil {
 		if preset == "both" {
 			return "ready (Mainnet bounded buyer + seller policy auto-armed)"
 		}
 		return "seller ready (Mainnet seller auto-armed · fund QR below to unlock buying)"
 	}
-	return "manual approval (`nektar market policy approve --preset seller --confirm I_UNDERSTAND`)"
+	return "manual approval (`nektar market policy approve --preset seller`)"
 }
 
 // cmdStop gracefully terminates the running background Nektar daemon and optionally removes login autostart.

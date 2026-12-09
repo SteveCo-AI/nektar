@@ -475,3 +475,36 @@ func TestNMUMarketContractToolAndDashboardState(t *testing.T) {
 		t.Fatalf("expected 3 enabled modes on Dashboard market row (spot, per_query, subscription), got %+v (ont=%s)", modes, ontID)
 	}
 }
+
+func TestCanonicalizeSellNMUEnums(t *testing.T) {
+	freshCases := map[string]string{
+		"static":    "evergreen",
+		"evergreen": "evergreen",
+		"daily":     "versioned",
+		"weekly":    "versioned",
+		"versioned": "versioned",
+		"live":      "ephemeral",
+		"realtime":  "ephemeral",
+		"ephemeral": "ephemeral",
+		"bogus":     "bogus",
+	}
+	for in, want := range freshCases {
+		if got := canonicalizeSellFreshness(in); got != want {
+			t.Fatalf("canonicalizeSellFreshness(%q) = %q, want %q", in, got, want)
+		}
+	}
+	rightsCases := map[string]string{
+		"commercial":         "distill_resellable",
+		"distill_resellable": "distill_resellable",
+		"internal":           "inference_only",
+		"citation_only":      "inference_only",
+		"private_use":        "inference_only",
+		"inference_only":     "inference_only",
+		"bogus":              "bogus",
+	}
+	for in, want := range rightsCases {
+		if got := canonicalizeSellUsageRights(in); got != want {
+			t.Fatalf("canonicalizeSellUsageRights(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

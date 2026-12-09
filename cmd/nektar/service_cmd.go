@@ -85,17 +85,10 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 	}
 	netName := strings.ToLower(strings.TrimSpace(opts.Network))
 	if netName == "" {
-		netName = strings.ToLower(strings.TrimSpace(envOr("NEKTAR_NETWORK", "testnet")))
+		netName = strings.ToLower(strings.TrimSpace(envOr("NEKTAR_NETWORK", "main")))
 	}
 	if netName == "mainnet" {
 		netName = "main"
-	}
-	confirm := strings.TrimSpace(opts.Confirm)
-	if confirm == "" {
-		confirm = strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM"))
-	}
-	if netName == "main" && confirm != "I_UNDERSTAND" {
-		return nil, errors.New("service install on mainnet requires --confirm I_UNDERSTAND (or NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND)")
 	}
 
 	execPath := strings.TrimSpace(opts.Executable)
@@ -146,9 +139,6 @@ func buildServiceConfig(opts serviceInstallOpts) (*service.Config, error) {
 	envVars := map[string]string{
 		"NEKTAR_NETWORK":  netName,
 		"NEKTAR_DATA_DIR": dataDir,
-	}
-	if netName == "main" {
-		envVars["NEKTAR_MAINNET_CONFIRM"] = "I_UNDERSTAND"
 	}
 	for _, passthrough := range []string{
 		"NEKTAR_WALLET",
@@ -313,8 +303,8 @@ func cmdServiceRun(subArgs []string) error {
 func parseServiceFlags(action string, subArgs []string) (serviceInstallOpts, error) {
 	fs := flag.NewFlagSet("service "+action, flag.ContinueOnError)
 	nameFlag := fs.String("name", "nektar", "OS service name")
-	netFlag := fs.String("network", "", "Network (testnet|main)")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	netFlag := fs.String("network", "", "Network (main|testnet)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
 	listenFlag := fs.String("listen", "", "HTTP listen address (default 127.0.0.1:18420)")
 	walletFlag := fs.String("wallet", os.Getenv("NEKTAR_WALLET"), "Wallet custody mode (auto|embedded|client)")
@@ -399,7 +389,7 @@ func printServiceUsage() {
 	fmt.Println(`nektar service — Cross-platform OS daemon supervision (systemd / launchd / Windows Service)
 
 Usage:
-  nektar service install   [--name nektar] [--network testnet|main] [--confirm I_UNDERSTAND] [--data-dir <dir>] [--listen 127.0.0.1:18420] [--wallet embedded|client] [--hub] [--system]
+  nektar service install   [--name nektar] [--network main|testnet] [--data-dir <dir>] [--listen 127.0.0.1:18420] [--wallet embedded|client] [--hub] [--system]
   nektar service start     [--name nektar] [--system]
   nektar service stop      [--name nektar] [--system]
   nektar service restart   [--name nektar] [--system]

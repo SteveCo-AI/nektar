@@ -260,10 +260,6 @@ func (a *App) handlePolicyPreset(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if a.mem.Chain().Mainnet() && in.Confirm != "I_UNDERSTAND" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet policy approval requires confirm=\"I_UNDERSTAND\""})
-		return
-	}
 	a.applyCedarPolicyPrefsPatch(in.SortPreference, in.PIIScrubMode, in.RequireAnchored)
 	if in.KillSwitch != nil && a.mkt != nil && a.mkt.Policy() != nil {
 		if err := a.mkt.Policy().SetKillSwitchChecked(*in.KillSwitch); err != nil { //nolint:contextcheck // spendpolicy has no ctx

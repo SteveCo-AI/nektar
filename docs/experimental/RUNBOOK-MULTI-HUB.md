@@ -95,11 +95,11 @@ nektar moderate block \
 - **100% Wallet + Postage-Tree Cash-Out (always preview with `--dry-run` first):**
   ```bash
   nektar wallet sweep --to <bsv-address-or-handle@domain> --include-carriers --dry-run
-  nektar wallet sweep --to <bsv-address-or-handle@domain> --include-carriers --confirm I_UNDERSTAND
+  nektar wallet sweep --to <bsv-address-or-handle@domain> --include-carriers
   ```
 - **Emergency Handle Rotation / Revocation (using offline `0600` `handle-recovery.json`):**
   ```bash
-  nektar handle rotate --kit ./handle-recovery.json --confirm I_UNDERSTAND
+  nektar handle rotate --kit ./handle-recovery.json
   # Or permanently retire handle + spend remaining bf\x02 carrier slots:
-  nektar handle kill --kit ./handle-recovery.json --confirm I_UNDERSTAND
+  nektar handle kill --kit ./handle-recovery.json
   ```

@@ -79,7 +79,7 @@ func cmdPayee(args []string) error {
 	fs := flag.NewFlagSet("payee", flag.ContinueOnError)
 	fs.StringVar(&appName, "app", "nektar", "application prefix for <APP>_PAYEE_KEY (nektar|bbox|borg|bsecret|bstore)")
 	fs.StringVar(&dataDir, "data-dir", "", "Nektar data directory override")
-	fs.StringVar(&netName, "network", envOr("NEKTAR_NETWORK", "testnet"), "network (testnet|main|regtest)")
+	fs.StringVar(&netName, "network", envOr("NEKTAR_NETWORK", "main"), "network (main|testnet|regtest)")
 
 	cmd := &payeecmd.Command{
 		App:    "nektar",

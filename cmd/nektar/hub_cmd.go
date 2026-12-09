@@ -51,9 +51,9 @@ Options for 'up':
   --port <port>            Bare-origin HTTP listen port (default: 18421)
   --docker                 Use Docker Compose stack instead of zero-Docker native binary mode
   --native                 Explicit alias for default zero-Docker native binary mode
-  --network <testnet|main> Network (default: testnet; main requires --confirm I_UNDERSTAND)
-  --mainnet                Shorthand for --network main (requires --confirm I_UNDERSTAND)
-  --confirm I_UNDERSTAND   Required acknowledgement for mainnet
+  --network <main|testnet> Network (default: main)
+  --mainnet                Shorthand for --network main
+  --testnet                Shorthand for --network testnet
   --dir <path>             Host directory (default: ~/.nektar-hub)
   --dry                    Write .env + systemd unit without starting the process
   --no-join                Skip auto-joining local running agent to this bare origin
@@ -189,7 +189,7 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 	listenHost := strings.TrimSpace(getenv("OVERLAY_LISTEN"))
 	listenPort := firstNonEmpty(getenv("NEKTAR_HUB_PORT"), getenv("OVERLAY_PORT"), getenv("PORT"), "18421")
 	defaultAddr := net.JoinHostPort(listenHost, listenPort)
-	defaultNet := normalizeOverlayNetwork(firstNonEmpty(getenv("NEKTAR_NETWORK"), getenv("OVERLAY_CHAIN_NETWORK"), "testnet"))
+	defaultNet := normalizeOverlayNetwork(firstNonEmpty(getenv("NEKTAR_NETWORK"), getenv("OVERLAY_CHAIN_NETWORK"), "main"))
 
 	fs := flag.NewFlagSet("hub run", flag.ExitOnError)
 	addr := fs.String("listen", defaultAddr, "Bare-origin overlay host HTTP listen address")

@@ -143,7 +143,6 @@ input[type=range]{width:100%;accent-color:var(--amber)}
       + '<button id="btn-to-test" ' + (!isMain ? 'disabled' : '') + '>Switch to Testnet (:18430)</button>'
       + '<button id="btn-to-main" class="em" ' + (isMain ? 'disabled' : '') + '>Switch to Mainnet (:18420)</button>'
       + '</div></div>'
-      + (!isMain ? '<label class="sub" style="display:flex;align-items:center;gap:6px;margin-top:6px"><input type="checkbox" id="chk-main" ' + (state.confirmMain ? 'checked' : '') + '> Confirm I_UNDERSTAND (real Mainnet BSV satoshis)</label>' : '')
       + '</div>'
       + '<div class="card"><div class="row"><strong>SpendGuard Daily Cap</strong><span class="mono" id="lbl-day">' + esc(maxDay) + '</span></div>'
       + '<input type="range" id="rng-day" min="500" max="500000" step="500" value="' + esc(maxDay) + '">'
@@ -152,8 +151,6 @@ input[type=range]{width:100%;accent-color:var(--amber)}
       + (!isMain ? '<button id="btn-faucet" class="pri">⚡ Claim Testnet Faucet</button>' : '<span class="sub">Faucet disabled on Mainnet</span>')
       + '</div><div class="toast" id="toast"></div></div>';
 
-    var chk = document.getElementById('chk-main');
-    if (chk) chk.addEventListener('change', function(){ state.confirmMain = chk.checked; });
     var rng = document.getElementById('rng-day');
     if (rng) rng.addEventListener('input', function(){ document.getElementById('lbl-day').textContent = rng.value; });
 
@@ -190,9 +187,8 @@ input[type=range]{width:100%;accent-color:var(--amber)}
 
     var bMain = document.getElementById('btn-to-main');
     if (bMain) bMain.addEventListener('click', function(){
-      if (!state.confirmMain) { document.getElementById('toast').textContent = 'Tick I_UNDERSTAND before switching to Mainnet.'; return; }
       bMain.disabled = true;
-      callTool('node', {action: 'switchNetwork', network:'main', confirm:'I_UNDERSTAND', uiCapToken: UI_CAP_TOKEN}).then(function(r){
+      callTool('node', {action: 'switchNetwork', network:'main', uiCapToken: UI_CAP_TOKEN}).then(function(r){
         state.prof = Object.assign({}, state.prof || {}, r);
         render();
         document.getElementById('toast').textContent = 'Switched active profile to MAINNET (:' + (r.port || 18420) + ')';

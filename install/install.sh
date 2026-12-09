@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # nektar v0.1 zero-Docker native installer (macOS & Linux):
 #   curl -fsSL https://nektar.run/install.sh | sh
-#   curl -fsSL https://nektar.run/install.sh | sh -s -- --mainnet --confirm I_UNDERSTAND
+#   curl -fsSL https://nektar.run/install.sh | sh -s -- --testnet
 #   curl -fsSL https://nektar.run/install.sh | sh -s -- --no-up
 set -eu
 
@@ -10,8 +10,7 @@ DO_UP=1
 EXPLICIT_UP=0
 DO_DOCK=0
 DO_EMBED=0
-USE_MAINNET=0
-MAINNET_CONFIRM="${NEKTAR_MAINNET_CONFIRM:-}"
+TARGET_NET=""
 WALLET_MODE="${NEKTAR_WALLET:-}"
 INSTALL_SERVICE=0
 
@@ -22,7 +21,8 @@ while [ "$#" -gt 0 ]; do
     --dock) DO_DOCK=1 ;;
     --embed) DO_EMBED=1 ;;
     --native) ;;
-    --mainnet|--main) USE_MAINNET=1 ;;
+    --mainnet|--main) TARGET_NET="main" ;;
+    --testnet|--test) TARGET_NET="testnet" ;;
     --wallet)
       shift
       WALLET_MODE="${1:-}"
@@ -32,18 +32,17 @@ while [ "$#" -gt 0 ]; do
       ;;
     --confirm)
       shift
-      MAINNET_CONFIRM="${1:-}"
       ;;
     --confirm=*)
-      MAINNET_CONFIRM="${1#--confirm=}"
       ;;
     --install-service) INSTALL_SERVICE=1 ;;
     -h|--help)
-      printf 'Usage: install.sh [--no-up] [--embed] [--mainnet --confirm I_UNDERSTAND] [--install-service] [--dock]\n'
-      printf '  default:           downloads the single static Go binary (~27 MB), starts nektar up, auto-docks AI apps & verifies a Receipt\n'
+      printf 'Usage: install.sh [--no-up] [--embed] [--testnet] [--install-service] [--dock]\n'
+      printf '  default:           downloads the single static Go binary (~27 MB), starts nektar up (Mainnet / BSV Wallet), auto-docks AI apps & verifies a Receipt\n'
       printf '  --no-up:           install the binary only without starting the daemon\n'
       printf '  --embed:           also pull & activate local private-safe multilingual bge-m3 embeddings (via Ollama)\n'
-      printf '  --mainnet:         boot on BSV Mainnet (isolated ~/.nektar/main; requires --confirm I_UNDERSTAND)\n'
+      printf '  --testnet:         boot on BSV Testnet (:18430, isolated ~/.nektar/test)\n'
+      printf '  --mainnet:         explicitly boot on BSV Mainnet (:18420, isolated ~/.nektar/main)\n'
       printf '  --install-service: also install login autostart service (launchd / systemd --user)\n'
       printf '  --dock:            auto-detect & wire AI apps without starting the daemon\n'
       exit 0
@@ -54,11 +53,6 @@ done
 
 if [ "$DO_DOCK" = "1" ] && [ "$EXPLICIT_UP" = "0" ]; then
   DO_UP=0
-fi
-
-if [ "$USE_MAINNET" = "1" ] && [ "$MAINNET_CONFIRM" != "I_UNDERSTAND" ]; then
-  printf 'ERROR: --mainnet spends REAL BSV and requires explicit --confirm I_UNDERSTAND (or NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND).\n' >&2
-  exit 2
 fi
 
 # Detect Windows POSIX shells (Git Bash / MSYS2 / MINGW / Cygwin) and delegate cleanly to the native Windows installer.
@@ -81,8 +75,10 @@ case "$(uname -s)" in
     fi
     [ "$DO_DOCK" = "1" ] && set -- "$@" -Dock
     [ "$DO_EMBED" = "1" ] && set -- "$@" -Embed
-    if [ "$USE_MAINNET" = "1" ]; then
-      set -- "$@" -Mainnet -Confirm "$MAINNET_CONFIRM"
+    if [ "$TARGET_NET" = "main" ]; then
+      set -- "$@" -Mainnet
+    elif [ "$TARGET_NET" = "testnet" ]; then
+      set -- "$@" -Testnet
     fi
     [ -n "$WALLET_MODE" ] && set -- "$@" -Wallet "$WALLET_MODE"
     [ "$INSTALL_SERVICE" = "1" ] && set -- "$@" -InstallService
@@ -214,12 +210,8 @@ esac
 
 if [ "$DO_UP" = "1" ]; then
   set -- up
-  if [ "$USE_MAINNET" = "1" ]; then
-    if [ "$MAINNET_CONFIRM" != "I_UNDERSTAND" ]; then
-      printf 'ERROR: --mainnet spends REAL BSV and requires explicit --confirm I_UNDERSTAND (or NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND).\n' >&2
-      exit 2
-    fi
-    set -- "$@" --network main --confirm "$MAINNET_CONFIRM"
+  if [ -n "$TARGET_NET" ]; then
+    set -- "$@" --network "$TARGET_NET"
   fi
   if [ -n "$WALLET_MODE" ]; then
     set -- "$@" --wallet "$WALLET_MODE"
@@ -237,8 +229,8 @@ elif [ "$DO_DOCK" = "1" ]; then
   "$BIN_DIR/nektar" dock auto
 else
   printf '\nNext:\n'
-  printf '  nektar up                                  # start Testnet daemon (:18430), auto-dock AI apps & open Dashboard\n'
-  printf '  nektar up --mainnet --confirm I_UNDERSTAND # start BSV Mainnet daemon (:18420, isolated ~/.nektar/main)\n\n'
+  printf '  nektar up            # start daemon (follows BSV Wallet or Mainnet :18420), auto-dock AI apps & open Dashboard\n'
+  printf '  nektar up --testnet  # start BSV Testnet daemon (:18430, isolated ~/.nektar/test)\n\n'
 fi
 
 if [ "$PATH_UPDATED" = "1" ]; then

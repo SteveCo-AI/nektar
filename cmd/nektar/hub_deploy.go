@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -72,9 +71,10 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 	portFlag := fs.String("port", envOr("NEKTAR_HUB_PORT", "18421"), "Bare-origin HTTP port")
 	dockerMode := fs.Bool("docker", false, "Deploy via Docker Compose instead of default zero-Docker native binary mode")
 	nativeMode := fs.Bool("native", true, "Zero-Docker native binary mode (default)")
-	netFlag := fs.String("network", envOr("NEKTAR_NETWORK", "testnet"), "Network (testnet|main)")
-	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main (requires --confirm I_UNDERSTAND)")
-	confirm := fs.String("confirm", os.Getenv("NEKTAR_MAINNET_CONFIRM"), "Required I_UNDERSTAND for mainnet")
+	netFlag := fs.String("network", envOr("NEKTAR_NETWORK", "main"), "Network (main|testnet)")
+	mainnetShort := fs.Bool("mainnet", false, "Shorthand for --network main")
+	testnetShort := fs.Bool("testnet", false, "Shorthand for --network testnet")
+	_ = fs.String("confirm", "", "Deprecated no-op flag")
 	hubDir := fs.String("dir", defaultHubDir(), "Host directory")
 	dry := fs.Bool("dry", false, "Write .env + systemd unit / compose.yaml without starting process")
 	noJoin := fs.Bool("no-join", false, "Skip auto-joining local agent to this bare origin")
@@ -82,6 +82,8 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 
 	if *mainnetShort {
 		*netFlag = "main"
+	} else if *testnetShort {
+		*netFlag = "testnet"
 	}
 	useDocker := *dockerMode
 	fs.Visit(func(f *flag.Flag) {
@@ -95,10 +97,7 @@ func parseHubUpConfig(args []string) (hubUpConfig, error) {
 		net = "main"
 	}
 	if net != "testnet" && net != "main" {
-		return hubUpConfig{}, fmt.Errorf("--network must be testnet|main, got %q", net)
-	}
-	if net == "main" && *confirm != "I_UNDERSTAND" {
-		return hubUpConfig{}, errors.New("refusing mainnet overlay host without --confirm I_UNDERSTAND")
+		return hubUpConfig{}, fmt.Errorf("--network must be main|testnet, got %q", net)
 	}
 
 	hubPort := strings.TrimSpace(*portFlag)
@@ -173,7 +172,6 @@ func prepareHubEnvFile(cfg hubUpConfig) (envPath, envText string, profiles []str
 	seedPeer := "https://testnet.nektar.run"
 	if cfg.net == "main" {
 		seedPeer = "https://overlay.nektar.run"
-		envText = upsertEnvKV(envText, "NEKTAR_MAINNET_CONFIRM", "I_UNDERSTAND")
 		envText = upsertEnvKV(envText, "NEKTAR_HEADERS_SOURCE", chain.DefaultHubHeaderSources("main"))
 		envText = upsertEnvKV(envText, "NEKTAR_SETTLE_SPEC", chain.DefaultSettleSpec("main"))
 	} else {

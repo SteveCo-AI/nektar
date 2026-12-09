@@ -32,6 +32,7 @@
   import { onMount } from 'svelte'
   import type { PlaygroundToolTrace, PlaygroundTurn } from '../lib/types'
   import type { ResolvedTheme } from '../lib/theme'
+  import { validateSep1865GuestMessage } from '../lib/playground'
 
   interface Props {
     resourceUri?: string
@@ -136,18 +137,13 @@
 
     const onMessage = (event: MessageEvent) => {
       if (!iframeEl || event.source !== iframeEl.contentWindow) return
-      const msg = event.data as {
-        jsonrpc?: string
-        id?: string | number
-        method?: string
-        params?: Record<string, unknown>
-      }
-      if (!msg || msg.jsonrpc !== '2.0' || !msg.method) return
+      const parsed = validateSep1865GuestMessage(event.data)
+      if (!parsed) return
 
-      if (msg.method === 'ui/initialize') {
+      if (parsed.kind === 'initialize') {
         postToGuest({
           jsonrpc: '2.0',
-          id: msg.id,
+          id: parsed.id,
           result: {
             hostInfo: { name: 'nektar-playground', version: '0.1.0' },
             hostCapabilities: { toolsCall: true, message: true },
@@ -159,7 +155,7 @@
         return
       }
 
-      if (msg.method === 'ui/notifications/initialized') {
+      if (parsed.kind === 'initialized') {
         guestReady = true
         const ms = Math.max(1, Math.round(performance.now() - initializedAt))
         onProtocolEvent?.(turn.id, {
@@ -171,57 +167,50 @@
         return
       }
 
-      if (msg.method === 'ui/notifications/size-changed') {
-        const nextH = Number(msg.params?.height)
-        if (Number.isFinite(nextH) && nextH > 40) {
-          frameHeight = Math.max(96, Math.min(760, Math.ceil(nextH)))
-        }
+      if (parsed.kind === 'size-changed') {
+        frameHeight = parsed.height
         return
       }
 
-      if (msg.method === 'tools/call') {
-        const name = String(msg.params?.name || '')
-        const args = (msg.params?.arguments && typeof msg.params.arguments === 'object'
-          ? msg.params.arguments
-          : {}) as Record<string, unknown>
+      if (parsed.kind === 'tools-call') {
+        const name = parsed.name
+        const args = parsed.arguments
 
         if (name === 'memory' && typeof args.shard === 'string') {
           onOpenMemory(args.shard, typeof args.seq === 'number' ? args.seq : undefined)
-          postToGuest({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+          postToGuest({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } })
           return
         }
 
         if (name === 'verify' && typeof args.token === 'string') {
           onInspectReceipt(args.token)
-          postToGuest({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+          postToGuest({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } })
           return
         }
 
         if (name === 'remember' && typeof args.text === 'string') {
           void onRememberFact(args.text, String(args.retestQuestion || turn.question)).then(() => {
-            postToGuest({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+            postToGuest({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } })
           })
           return
         }
 
         postToGuest({
           jsonrpc: '2.0',
-          id: msg.id,
+          id: parsed.id,
           error: { code: -32601, message: `Unsupported host tool call: ${name}` }
         })
         return
       }
 
-      if (msg.method === 'ui/message') {
-        const meta = (msg.params?._meta && typeof msg.params._meta === 'object'
-          ? msg.params._meta
-          : {}) as Record<string, unknown>
+      if (parsed.kind === 'ui-message') {
+        const meta = parsed.meta
         if (meta.action === 'copy_receipt' && typeof meta.token === 'string') {
           onCopyReceipt(meta.token)
         } else if (meta.action === 'ask_market') {
           void onAskMarket(String(meta.question || turn.question))
         }
-        postToGuest({ jsonrpc: '2.0', id: msg.id, result: { ok: true } })
+        postToGuest({ jsonrpc: '2.0', id: parsed.id, result: { ok: true } })
       }
     }
 
@@ -253,6 +242,8 @@
     <iframe
       bind:this={iframeEl}
       class="mcp-app-frame"
+      data-testid="mcp-app-frame"
+      data-ready={guestReady ? 'true' : 'false'}
       data-mcp-uri={resourceUri}
       title={`Nektar SEP-1865 MCP App for ${turn.question}`}
       sandbox="allow-scripts"

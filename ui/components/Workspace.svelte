@@ -4,6 +4,7 @@
     BoxCatalogItem,
     DockClient,
     FeedFragment,
+    PlaygroundTab,
     PulseSignal,
     StageLens,
     State,
@@ -32,6 +33,8 @@
     dockedApps: DockClient[]
     pulse: PulseSignal | null
     lens: StageLens
+    playgroundTab?: PlaygroundTab
+    playgroundTabSeq?: number
     marketEnabled: boolean
     theme: ResolvedTheme
     notebookFilter: string
@@ -59,6 +62,8 @@
     dockedApps,
     pulse,
     lens,
+    playgroundTab = 'chat',
+    playgroundTabSeq = 0,
     marketEnabled,
     theme,
     notebookFilter,
@@ -737,6 +742,9 @@
   <PlaygroundView
     {s}
     {dockedApps}
+    {pulse}
+    initialTab={playgroundTab}
+    initialTabSeq={playgroundTabSeq}
     {marketEnabled}
     {theme}
     onOpenMemory={openMemoryInWorkspace}

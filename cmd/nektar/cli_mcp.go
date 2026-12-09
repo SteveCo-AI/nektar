@@ -20,7 +20,7 @@ func cmdMCP(args []string) error {
 	netName := fs.String("network", "", "Network override")
 	dataDir := fs.String("data-dir", "", "Data directory override")
 	direct := fs.Bool("direct", false, "Force in-process stdio MCP instead of bridging to a running daemon")
-	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable experimental market/box/network MCP tools (10-tool agent profile)")
+	enableMarket := fs.Bool("enable-market", envMarketEnabled(), "Enable market/box/network MCP tools (10-tool agent profile, enabled by default)")
 	_ = fs.Parse(args)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -28,13 +28,9 @@ func cmdMCP(args []string) error {
 
 	effNet := *netName
 	effDir := *dataDir
-	effConfirm := os.Getenv("NEKTAR_MAINNET_CONFIRM")
 	if effNet == "" && os.Getenv("NEKTAR_NETWORK") == "" {
 		if prof, ok := core.ReadActiveProfile(""); ok && prof.Network != "" {
 			effNet = prof.Network
-			if prof.Network == "main" && prof.MainnetConfirm && effConfirm == "" {
-				effConfirm = "I_UNDERSTAND"
-			}
 		}
 	}
 
@@ -58,7 +54,6 @@ func cmdMCP(args []string) error {
 		if effNet != "memory" && os.Getenv("NEKTAR_MCP_NO_AUTOSTART") != "1" && os.Getenv("NEKTAR_EPHEMERAL") != "1" {
 			if info, err := ensureBackgroundDaemon(ctx, backgroundDaemonOpts{
 				Network:      effNet,
-				Confirm:      effConfirm,
 				DataDir:      effDir,
 				EnableMarket: *enableMarket,
 				Quiet:        true,

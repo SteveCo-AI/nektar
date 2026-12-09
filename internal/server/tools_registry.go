@@ -37,6 +37,7 @@ type Toolbox struct {
 	watchdog        *autonomy.Watchdog
 	backupMgr       *backup.Manager
 	xray            *XRayTracker
+	activity        *dockActivityTracker
 	profile         string // "memory" (5 core tools default) | "agent" (10 MECE tools) | "operator" (all 11/12 MECE tools)
 	httpClient      *http.Client
 	dataDir         string
@@ -63,6 +64,7 @@ func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, 
 		disc:       disc,
 		hubNode:    hubNode,
 		xray:       newXRayTracker(),
+		activity:   newDockActivityTracker(),
 		profile:    strings.ToLower(strings.TrimSpace(profile)),
 		httpClient: core.SafeHTTPClientForNetwork(netName, 15*time.Second),
 	}
@@ -139,7 +141,7 @@ func (tb *Toolbox) ListTools() []ToolSpec {
 		{Name: "groundedAnswer", Profile: "memory", Description: "Verify claims against recalled fragments (quote + Google Mangle Datalog), strip hallucinations, and emit a nektarr1.* receipt."},
 		{Name: "verify", Profile: "memory", Description: "Verify any Memory Receipt (nektarr1.*) or Box Receipt (nektarx1.*), or generate SPV / MMR / selective-disclosure / ZK proofs."},
 		{Name: "memory", Profile: "memory", Description: "Manage Git-versioned Memories, bulk ingest, workspace watching, anchoring, shredding, and .nkt Capsule export/import."},
-		// Extended 5-tool Market / Box / Network / Node agent profile (--enable-market):
+		// Market / Box / Network / Node tools (included in default 10-tool "agent" profile):
 		{Name: "ontology", Profile: "agent", Description: "Manage domain TBox ontologies (ont-*), Bridge Shards, JevGraph extraction, edge review, and axioms."},
 		{Name: "market", Profile: "agent", Description: "Search Hubs, buy/sell scrubbed Capsules, manage Standing Orders, inspect deals, and read the NMU-1 ticker."},
 		{Name: "box", Profile: "agent", Description: "List, call (auto local/remote), publish, or pipeline deterministic WASM Boxes returning signed nektarx1.* Box Receipts."},

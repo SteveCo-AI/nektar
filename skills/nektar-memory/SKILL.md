@@ -4,28 +4,28 @@ description: >
   Use nektar provable, encrypted, Git-versioned agent memory anchored on BSV.
   Recall saved knowledge, route factual answers through groundedAnswer with
   checkable nektarr1.* receipt footers, export standalone offline-verifiable
-  .receipt.json bundles, and (when --enable-market is active) trade .nkt
-  capsules or call pay-per-call WASM Boxes.
+  .receipt.json bundles, trade .nkt capsules, or call pay-per-call WASM Boxes.
 ---
 
 # nektar — Provable Agent Memory (`remember → anchor → prove → verify`)
 
-Single zero-CGO Go binary (`nektar`, isolated dual-ports: **Testnet `:18430`** in `~/.nektar/test` by default, **Mainnet `:18420`** in `~/.nektar/main` with `--confirm I_UNDERSTAND`).
-Shared lock-free across Claude Code, Claude Desktop, Codex CLI, Hermes Agent, Cursor, Windsurf, VS Code, Zed, Cline, Roo Code, Continue, OpenCode, Gemini CLI, Antigravity, OpenClaw, Goose, OpenAI/Anthropic SDKs, Open WebUI, and Postman.
+Single zero-CGO Go binary (`nektar`, follows your running BSV Desktop wallet or defaults to **Mainnet `:18420`** in `~/.nektar/main`; pass `--testnet` for isolated **Testnet `:18430`** in `~/.nektar/test`).
+Shared lock-free across Claude Code, Claude Desktop, Codex CLI, Hermes Agent, Cursor, Windsurf, VS Code, Zed, Cline, Roo Code, Continue, OpenCode, Gemini CLI, Antigravity, GitHub Copilot CLI, OpenBot, OpenClaw, Goose, OpenAI/Anthropic SDKs, Open WebUI, and Postman.
 
 ## 1. MCP Tool Profiles
 
-- **Default `"memory"` profile (5 tools — zero market noise):**
-  - `remember`, `recall`, `groundedAnswer`, `verify`, `memory`
-- **Opt-in `"agent"` profile (10 tools — enabled via `--enable-market` or `NEKTAR_TOOL_PROFILE=agent`):**
-  - Adds `ontology`, `market`, `box`, `network`, `node`
+- **Default `"agent"` profile (10 tools — enabled by default):**
+  - Core memory tools: `remember`, `recall`, `groundedAnswer`, `verify`, `memory`
+  - Market, ontology & network tools: `ontology`, `market`, `box`, `network`, `node`
+- **Memory-only subset (`NEKTAR_TOOL_PROFILE=memory`):** exposes only the 5 core memory tools.
 - **Operator profile (`NEKTAR_TOOL_PROFILE=operator`):** adds `security` (and `publishSite` when configured).
 
 ## 2. Factual Memory & Grounding Loop
 
 1. **Recall first:** Call `recall {query, memory?, branch?, atCommit?, lineageSeq?, proveZk?}` before answering factual questions that may live in memory. Omit `memory` to search all readable memories; pass `atCommit: "anchor/0"` for time-travel recall.
 2. **Ground every factual claim:** Route factual answers through `groundedAnswer` citing verified fragments (`cites: [{shard, seq}]`), verbatim `quotes`, or Mangle Datalog entailment. Unsupported claims are stripped automatically.
-   - Prefer `linkedAnswer` returned by `groundedAnswer` — it turns only deterministically verified spans into clickable links (`[exact words](verifyUrl#cite-N)`).
+   - **SEP-1865 MCP App hosts (`renderMode: "mcp-app"`):** the host renders the interactive `ui://nektar/grounded-answer` card with hover popovers.
+   - **CLI / Markdown-only AI hosts (`renderMode: "cli-markdown"`, e.g. Claude Code, Codex CLI, Gemini CLI, OpenCode, Hermes):** output `refLinkedAnswer` (reference-style `[exact words][1]` + link definitions at the bottom) or `linkedAnswer` verbatim so terminal TUIs render verified phrases as underlined clickable links without inline URL clutter. Never emit raw ANSI escapes or link unverified phrasing.
 3. **Include the receipt footer (never inside a fenced code block):**
 
    `receipt: nektarr1.<token>` · [Verify receipt & history ↗](<verifyUrl>)
@@ -35,9 +35,9 @@ Shared lock-free across Claude Code, Claude Desktop, Codex CLI, Hermes Agent, Cu
 5. **Manage Git-versioned Memories & ingest:** Call `memory {action: "list"|"log"|"show"|"diff"|"branch"|"merge"|"tag"|"revert"|"anchor"|"forget"|"export"|"import"|"ingest"|"watch"|"unwatch"}`.
 6. **Honest boundary:** Proofs establish **recorded + unaltered + derivable** with unbroken `NektarAnchor` UTXO lineage — never that a memory's content is objectively _true_, and model identity is _declared_, not zkML-proven.
 
-## 3. Opt-In Market, WASM Boxes & Network (`--enable-market`)
+## 3. Market, WASM Boxes & Network
 
-Only call `market`, `box`, `network`, or `node` when they are present in `tools/list` (`--enable-market`):
+Included by default in the 10-tool `"agent"` profile:
 
 - **Capsule trading (`market`):** `search` (0-sat preview), `buy` (atomic BRC-29 + BRC-369 settlement + 3-way merge, or `StandingOrder` bounty), `sell` (fail-closed PII/secret scrub + anchor + OfferAd), `watch`, `deals`.
 - **Pay-per-call WASM Boxes (`box`):** `list`, `publish`, `call` (`nektarx1.*` receipts), `pipeline`.

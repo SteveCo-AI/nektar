@@ -178,7 +178,6 @@
       if (s.network === 'main') {
         const ok = await onConfirm('Update spending limits', `Allow up to ${body.maxPerDeal} sats/deal and ${body.maxPerDay} sats/day?`)
         if (!ok) return
-        body.confirm = 'I_UNDERSTAND'
       }
       const r = await operatorFetch('POST', '/v1/policies', body, 'Save safety limits')
       if (r && r.ok) {

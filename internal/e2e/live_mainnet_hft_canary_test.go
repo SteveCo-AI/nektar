@@ -103,9 +103,8 @@ func openMainnetCanaryTreasury(t *testing.T, ctx context.Context, mainDir string
 
 	// Fallback: open ~/.nektar/main directly when no Mainnet daemon is running.
 	port, err := chain.Open(ctx, chain.Config{
-		Network:        "main",
-		DataDir:        mainDir,
-		MainnetConfirm: "I_UNDERSTAND",
+		Network: "main",
+		DataDir: mainDir,
 		SpendGuard: core.SpendGuardOpts{
 			MaxFeeSatsPerTx: 1_000,
 			MaxSpendSatsDay: maxCanaryGrossSats + 1_000,
@@ -180,7 +179,6 @@ func (tr *mainnetCanaryTreasury) sendSingleChunkLocked(ctx context.Context, dstP
 		"toIdentityKey": dstPort.IdentityPubHex(),
 		"sats":          sats,
 		"description":   desc,
-		"confirm":       "I_UNDERSTAND",
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tr.daemonURL+"/v1/wallet/send", bytes.NewReader(body))
 	if err != nil {
@@ -314,9 +312,6 @@ func fetchHubBboxOffice(ctx context.Context, hubURL string) string {
 //   - Pre-persists recovery WIFs before funding; sweeps 100% of remaining funds back to master wallet on cleanup
 //   - Runs 10 sequential + 5 parallel Mainnet Capsule & WASM Box trades + Memory->Box pipeline
 func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
-	if strings.TrimSpace(os.Getenv("NEKTAR_MAINNET_CONFIRM")) != "I_UNDERSTAND" {
-		t.Fatal("Mainnet canary requires NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND")
-	}
 	if sellerCanaryFund+buyerCanaryFund > maxCanaryGrossSats {
 		t.Fatalf("canary gross funding %d exceeds hard cap %d", sellerCanaryFund+buyerCanaryFund, maxCanaryGrossSats)
 	}
@@ -389,7 +384,6 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 		port, pErr := chain.Open(ctx, chain.Config{
 			Network:                  "main",
 			DataDir:                  dir,
-			MainnetConfirm:           "I_UNDERSTAND",
 			WalletProfile:            "throughput",
 			ZeroConfMaxSats:          200,
 			ZeroConfMaxAggregateSats: 5_000,
@@ -419,9 +413,8 @@ func TestLiveMainnetTwoNodeHFTCanary(t *testing.T) {
 			prevNodeDir := filepath.Join(prevDir, "node-"+name)
 			if _, stErr := os.Stat(filepath.Join(prevNodeDir, "wallet", "wallet.sqlite")); stErr == nil {
 				prevPort, oErr := chain.Open(ctx, chain.Config{
-					Network:        "main",
-					DataDir:        prevNodeDir,
-					MainnetConfirm: "I_UNDERSTAND",
+					Network: "main",
+					DataDir: prevNodeDir,
 					SpendGuard: core.SpendGuardOpts{
 						MaxFeeSatsPerTx: 1_000,
 						MaxSpendSatsDay: 10_000,

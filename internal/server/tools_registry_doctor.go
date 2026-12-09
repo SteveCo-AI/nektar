@@ -451,7 +451,7 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 			Status: "red",
 			Detail: fmt.Sprintf("--mainnet pre-flight requested, active network is %q (expected \"main\")", netName),
 		})
-		steps = append(steps, "Run against mainnet profile (`--network main` with `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND`).")
+		steps = append(steps, "Run against mainnet profile (`--network main`).")
 	}
 
 	// 1. Secret file ACLs (0600 on Unix / protected NTFS DACL on Windows).
@@ -513,7 +513,7 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 		}
 	}
 
-	// 3. SpendGuard limits & mainnet confirmation gate.
+	// 3. SpendGuard limits.
 	if tb.mem != nil && tb.mem.Chain() != nil {
 		if sg := tb.mem.Chain().SpendGuard(); sg != nil {
 			spentToday, dailyCap, maxFeeTx, txCnt := sg.Stats()
@@ -522,10 +522,6 @@ func (tb *Toolbox) doctorMainnetAndHubChecks(ctx context.Context, in DoctorToolI
 			if !isHub && (dailyCap == 0 || maxFeeTx == 0) {
 				st = "amber"
 				detail += " (zero spend cap — outgoing broadcasts blocked)"
-			}
-			if netName == "main" && os.Getenv("NEKTAR_MAINNET_CONFIRM") != "I_UNDERSTAND" && in.Mainnet {
-				// Note: daemon may already have passed confirm via CLI flag; warn only if env unset offline.
-				detail += " (tip: set NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND for unattended service restarts)"
 			}
 			checks = append(checks, DoctorCheck{Name: "spend_guard", Status: st, Detail: detail})
 		}

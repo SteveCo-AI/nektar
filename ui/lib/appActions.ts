@@ -24,7 +24,7 @@ export function createAppEventSource(handlers: {
       if (msg.event && msg.event !== 'connected') {
         handlers.onPulse(msg.event, msg.tape)
         handlers.onScheduleLoad()
-        if (msg.event === 'dock_updated') {
+        if (msg.event === 'dock_updated' || msg.event === 'dock_activity') {
           handlers.onDockEvent?.()
         }
       }

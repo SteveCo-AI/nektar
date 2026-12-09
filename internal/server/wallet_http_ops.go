@@ -151,10 +151,6 @@ func (a *App) handleWalletSend(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if a.mem.Chain().Mainnet() && in.Confirm != "I_UNDERSTAND" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet send requires confirm=\"I_UNDERSTAND\""})
-		return
-	}
 	toAddr, toID := resolveSendTarget(in.To, in.ToAddress, in.ToIdentityKey)
 	if toID == "" && strings.Contains(toAddr, "@") && a.disc != nil {
 		peer, rErr := a.disc.ResolveAgentCtx(r.Context(), toAddr)
@@ -195,10 +191,6 @@ func (a *App) handleWalletSweep(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&in); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if a.mem.Chain().Mainnet() && !in.DryRun && in.Confirm != "I_UNDERSTAND" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mainnet sweep requires confirm=\"I_UNDERSTAND\" (or pass dryRun=true)"})
 		return
 	}
 	if in.ToDesktop {

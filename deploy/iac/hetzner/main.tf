@@ -153,7 +153,7 @@ locals {
       exec_start       = "/usr/local/bin/nektar serve -listen 127.0.0.1:18430 -hub -hub-listen 127.0.0.1:18432"
       data_subdir      = "mainnet"
       env_file         = "/etc/nektar/mainnet.env"
-      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/mainnet.env (0600) with NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND
+      require_env_file = true # Fail-closed: starts once operator writes /etc/nektar/mainnet.env (0600) with NEKTAR_HTTP_TOKEN + NEKTAR_OPERATOR_TOKEN
       memory_max       = "2G"
       env = {
         NEKTAR_NETWORK                    = "main"

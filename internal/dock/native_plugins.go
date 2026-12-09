@@ -8,55 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 var (
 	reHermesManagedBlock = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MEMORY\r?\n(.*?)^[ \t]*# END NEKTAR MEMORY[ \t]*\r?\n?`)
-	reHermesMcpBlock     = regexp.MustCompile(`(?ms)^([ \t]*)# BEGIN NEKTAR MCP\r?\n(.*?)^[ \t]*# END NEKTAR MCP[ \t]*\r?\n?`)
 	reHermesPrevProvider = regexp.MustCompile(`(?m)^[ \t]*# nektar-prev-provider:\s*(.+?)\s*$`)
-	reHermesMcpKey       = regexp.MustCompile(`(?m)^mcp_servers:\s*(?:#.*)?$`)
-	reHermesNektarMcpKey = regexp.MustCompile(`(?m)^[ \t]+nektar:\s*(?:#.*)?$`)
 )
 
-func isHermesProviderNektar(trimmed string) bool {
-	if !strings.HasPrefix(trimmed, "provider:") {
-		return false
-	}
-	val := strings.TrimSpace(strings.TrimPrefix(trimmed, "provider:"))
-	val = strings.Trim(val, `"'`)
-	return val == "nektar"
-}
-
-func stripInlineHermesNektarProvider(content string) string {
-	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines))
-	inMemory := false
-	for _, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		if inMemory && len(ln) > 0 && ln[0] != ' ' && ln[0] != '\t' && !strings.HasPrefix(trimmed, "#") {
-			inMemory = false
-		}
-		if !inMemory && (trimmed == "memory:" || strings.HasPrefix(trimmed, "memory: #")) {
-			inMemory = true
-			out = append(out, ln)
-			continue
-		}
-		if inMemory && isHermesProviderNektar(trimmed) {
-			continue
-		}
-		out = append(out, ln)
-	}
-	return strings.Join(out, "\n")
-}
-
-func isHermesMCPDocked(content string) bool {
-	return reHermesMcpBlock.MatchString(content) || reHermesNektarMcpKey.MatchString(content)
-}
-
 func stripLegacyHermesMemoryBlock(content string) string {
-	next := reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
+	return reHermesManagedBlock.ReplaceAllStringFunc(content, func(match string) string {
 		sub := reHermesManagedBlock.FindStringSubmatch(match)
 		if len(sub) < 3 {
 			return ""
@@ -66,7 +29,17 @@ func stripLegacyHermesMemoryBlock(content string) string {
 		}
 		return ""
 	})
-	return stripInlineHermesNektarProvider(next)
+}
+
+func stripLegacyHermesMemoryProviderAST(root *yaml.Node) {
+	idx := yamlMapFind(root, "memory")
+	if idx < 0 || root.Content[idx].Kind != yaml.MappingNode {
+		return
+	}
+	mem := root.Content[idx]
+	if pIdx := yamlMapFind(mem, "provider"); pIdx >= 0 && strings.TrimSpace(mem.Content[pIdx].Value) == "nektar" {
+		yamlMapDelete(mem, "provider")
+	}
 }
 
 type hermesWireSpec struct {
@@ -78,129 +51,81 @@ type hermesWireSpec struct {
 	uninstall    bool
 }
 
+// wireHermesConfigYaml merges or removes mcp_servers.nektar in Hermes config.yaml via comment-preserving yaml.v3 AST.
 func wireHermesConfigYaml(cfgPath string, spec hermesWireSpec) (bool, error) {
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // user config file path
 	if err != nil && !os.IsNotExist(err) {
 		return false, err
 	}
-	content := strings.TrimPrefix(string(raw), "\uFEFF")
+	if spec.uninstall && len(bytes.TrimSpace(raw)) == 0 {
+		return false, nil
+	}
+	// First restore any legacy `# BEGIN NEKTAR MEMORY` block so `# nektar-prev-provider:` is preserved before AST parse.
+	pre := stripLegacyHermesMemoryBlock(strings.TrimPrefix(string(raw), "\uFEFF"))
+	doc, err := parseYAMLDoc([]byte(pre))
+	if err != nil {
+		return false, fmt.Errorf("parse hermes config.yaml: %w", err)
+	}
+	root := doc.Content[0]
+	stripLegacyHermesMemoryProviderAST(root)
+
 	if spec.uninstall {
-		return uninstallHermesConfigYaml(cfgPath, content, spec.dry)
+		if idx := yamlMapFind(root, "mcp_servers"); idx >= 0 {
+			ms := root.Content[idx]
+			yamlMapDelete(ms, "nektar")
+			if len(ms.Content) == 0 {
+				yamlMapDelete(root, "mcp_servers")
+			}
+		}
+	} else {
+		ms := yamlEnsureSubMap(root, "mcp_servers")
+		yamlMapSet(ms, "nektar", buildHermesNektarNode(spec))
 	}
-	// Pure MCP + Skill: automatically strip any legacy Python memory.provider=nektar block
-	// and replace any prior managed or unmanaged mcp_servers.nektar entry so Hermes stays
-	// aligned across restarts, token rotations, and Testnet <-> Mainnet switches.
-	next := stripLegacyHermesMemoryBlock(content)
-	next = reHermesMcpBlock.ReplaceAllString(next, "")
-	next = stripYAMLSectionChild(next, "mcp_servers", "nektar")
-	if strings.TrimSpace(next) == "" {
-		next = ""
+
+	out, err := encodeYAMLDoc(doc)
+	if err != nil {
+		return false, err
 	}
-	next = buildHermesMcpContent(next, spec)
-	if next == content {
+	if bytes.Equal(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), out) {
 		return false, nil
 	}
 	if spec.dry {
 		return true, nil
 	}
-	// Save one-time backup of existing config before mutating.
-	if len(raw) > 0 && !fileExists(cfgPath+".nektar.bak") {
-		if err := os.WriteFile(cfgPath+".nektar.bak", raw, 0o600); err != nil {
-			return false, fmt.Errorf("dock: write backup %s.nektar.bak: %w", cfgPath, err)
+	if !spec.uninstall && len(raw) > 0 && !fileExists(cfgPath+".nektar.bak") {
+		if bErr := writeFileAtomic(cfgPath+".nektar.bak", raw, 0o600); bErr != nil {
+			return false, fmt.Errorf("dock: write backup %s.nektar.bak: %w", cfgPath, bErr)
 		}
 	}
-	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
+	return true, writeFileAtomic(cfgPath, out, 0o600)
 }
 
-func uninstallHermesConfigYaml(cfgPath, content string, dry bool) (bool, error) {
-	if strings.TrimSpace(content) == "" {
-		return false, nil
-	}
-	next := stripLegacyHermesMemoryBlock(content)
-	next = reHermesMcpBlock.ReplaceAllString(next, "")
-	next = stripYAMLSectionChild(next, "mcp_servers", "nektar")
-	if next == content {
-		return false, nil
-	}
-	if dry {
-		return true, nil
-	}
-	return true, writeFileAtomic(cfgPath, []byte(next), 0o600)
-}
-
-func hermesNektarEntryLines(spec hermesWireSpec) []string {
-	// Use Hermes native stdio transport for local daemons so `nektar mcp` dynamically discovers
-	// active-daemon.json + rotating authToken across restarts and Testnet <-> Mainnet switches.
-	// Only emit static Streamable HTTP `url:` when explicitly targeting a remote non-loopback host.
+func buildHermesNektarNode(spec hermesWireSpec) *yaml.Node {
 	if isLoopbackURL(spec.liveURL) && strings.TrimSpace(spec.exePath) != "" {
-		return []string{
-			"  # BEGIN NEKTAR MCP",
-			"  nektar:",
-			"    command: " + strconv.Quote(spec.exePath),
-			"    args: " + formatStringArrayLiteral(mcpCommandArgs(spec.enableMarket)),
-			"    enabled: true",
-			"  # END NEKTAR MCP",
-		}
+		return yamlKVNode(
+			"command", yamlQuotedStrNode(spec.exePath),
+			"args", yamlStrSeqNode(mcpCommandArgs(spec.enableMarket), true),
+			"enabled", yamlBoolNode(true),
+		)
 	}
 	mcpURL := strings.TrimRight(strings.TrimSpace(spec.liveURL), "/")
 	if mcpURL == "" {
-		mcpURL = "http://127.0.0.1:18430"
+		mcpURL = "http://127.0.0.1:18420"
 	}
 	if !strings.HasSuffix(mcpURL, "/mcp") {
 		mcpURL += "/mcp"
 	}
-	lines := []string{
-		"  # BEGIN NEKTAR MCP",
-		"  nektar:",
-		"    url: " + mcpURL,
-		"    enabled: true",
-	}
+	node := yamlKVNode(
+		"url", yamlStrNode(mcpURL),
+		"enabled", yamlBoolNode(true),
+	)
 	if tok := strings.TrimSpace(spec.tok); tok != "" {
-		lines = append(lines,
-			"    headers:",
-			"      Authorization: \"Bearer "+tok+"\"",
-		)
+		yamlMapSet(node, "headers", yamlKVNode("Authorization", yamlQuotedStrNode("Bearer "+tok)))
 	}
-	lines = append(lines, "  # END NEKTAR MCP")
-	return lines
-}
-
-func buildHermesMcpContent(content string, spec hermesWireSpec) string {
-	entryLines := hermesNektarEntryLines(spec)
-	if !reHermesMcpKey.MatchString(content) {
-		var sb strings.Builder
-		sb.WriteString("# BEGIN NEKTAR MCP\nmcp_servers:\n")
-		for _, ln := range entryLines {
-			if strings.Contains(ln, "# BEGIN NEKTAR MCP") || strings.Contains(ln, "# END NEKTAR MCP") {
-				continue
-			}
-			sb.WriteString(ln)
-			sb.WriteByte('\n')
-		}
-		sb.WriteString("# END NEKTAR MCP\n")
-		block := sb.String()
-		if strings.TrimSpace(content) == "" {
-			return block
-		}
-		return strings.TrimRight(content, "\r\n") + "\n\n" + block
-	}
-	lines := strings.Split(content, "\n")
-	out := make([]string, 0, len(lines)+len(entryLines))
-	inserted := false
-	for _, ln := range lines {
-		out = append(out, ln)
-		trimmed := strings.TrimSpace(ln)
-		if !inserted && (trimmed == "mcp_servers:" || strings.HasPrefix(trimmed, "mcp_servers: #")) {
-			out = append(out, entryLines...)
-			inserted = true
-		}
-	}
-	return strings.Join(out, "\n")
+	return node
 }
 
 func dockHermes(hermesDir, exePath, liveURL string, opts Options) ApplyResult {
-	// Pure MCP + Skill integration (zero Python plugin API coupling across Hermes upgrades).
-	// Also cleans up any legacy Python plugin directories left by earlier Nektar builds.
 	skillDst := filepath.Join(hermesDir, "skills", "nektar-memory", "SKILL.md")
 	cfgPath := filepath.Join(hermesDir, "config.yaml")
 	res := ApplyResult{
@@ -250,29 +175,58 @@ func dockHermes(hermesDir, exePath, liveURL string, opts Options) ApplyResult {
 	return res
 }
 
-func isOpenClawDocked(cfgPath string) bool {
-	raw, err := os.ReadFile(cfgPath)
+// inspectOpenClawDockedMode reports whether OpenClaw is docked via "mcp" (conflict-free mcp.servers.nektar)
+// or "native_slot" (exclusive plugins.slots.memory = "nektar-memory").
+func inspectOpenClawDockedMode(ocDir, cfgPath string) (string, bool) {
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // user config file path
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return false
+		return "", false
 	}
 	var root map[string]any
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return false
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), &root); err != nil {
+		return "", false
 	}
-	plugins, _ := root["plugins"].(map[string]any)
-	if plugins == nil {
-		return false
+	if plugins, _ := root["plugins"].(map[string]any); plugins != nil {
+		plugExists := fileExists(filepath.Join(ocDir, "plugins", "nektar", "index.mjs"))
+		if slots, _ := plugins["slots"].(map[string]any); slots != nil && slots["memory"] == "nektar-memory" && plugExists {
+			return "native_slot", true
+		}
+		if entries, _ := plugins["entries"].(map[string]any); entries != nil {
+			if _, ok := entries["nektar-memory"]; ok && plugExists {
+				return "native_slot", true
+			}
+		}
 	}
-	slots, _ := plugins["slots"].(map[string]any)
-	if slots != nil && slots["memory"] == "nektar-memory" {
-		return true
+	if mcpObj, _ := root["mcp"].(map[string]any); mcpObj != nil {
+		if servers, _ := mcpObj["servers"].(map[string]any); servers != nil {
+			if _, ok := servers["nektar"]; ok {
+				return "mcp", true
+			}
+		}
 	}
-	entries, _ := plugins["entries"].(map[string]any)
-	if entries != nil {
-		_, ok := entries["nektar-memory"]
-		return ok
+	return "", false
+}
+
+func inspectOpenClawMCPHealth(cfgPath, expectedExe string, checkMarket, expectMarket bool) (string, []string) {
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // user config file path
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return "", nil
 	}
-	return false
+	var root map[string]any
+	if err := json.Unmarshal(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), &root); err != nil {
+		return "", []string{"invalid openclaw.json: " + err.Error()}
+	}
+	mcpObj, _ := root["mcp"].(map[string]any)
+	servers, _ := mcpObj["servers"].(map[string]any)
+	entry, _ := servers["nektar"].(map[string]any)
+	if entry == nil {
+		return "", nil
+	}
+	cmd, args, isHTTP := extractJSONEntryCommand(entry, "stdio")
+	if isHTTP {
+		return "", nil
+	}
+	return cmd, checkCommandHealth(cmd, args, expectedExe, checkMarket, expectMarket)
 }
 
 func isLoopbackURL(raw string) bool {
@@ -288,9 +242,10 @@ func isLoopbackURL(raw string) bool {
 	return h == "" || h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
-func wireOpenClawConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool) (bool, error) {
+func wireOpenClawMCP(cfgPath, exePath string, enableMarket, dry, uninstall bool) (bool, error) {
 	root := make(map[string]any)
-	raw, err := os.ReadFile(cfgPath)
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // user config file path
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
 		if jErr := json.Unmarshal(raw, &root); jErr != nil {
 			return false, fmt.Errorf("parse openclaw.json: %w", jErr)
@@ -298,7 +253,50 @@ func wireOpenClawConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool)
 	} else if uninstall {
 		return false, nil
 	}
+	mcpObj, _ := root["mcp"].(map[string]any)
+	if uninstall {
+		if mcpObj == nil {
+			return false, nil
+		}
+		servers, _ := mcpObj["servers"].(map[string]any)
+		if servers == nil {
+			return false, nil
+		}
+		if _, ok := servers["nektar"]; !ok {
+			return false, nil
+		}
+		delete(servers, "nektar")
+		setOrDeleteMapKey(mcpObj, "servers", servers)
+		setOrDeleteMapKey(root, "mcp", mcpObj)
+		return writeJSONIfChanged(cfgPath, raw, root, dry)
+	}
+	if mcpObj == nil {
+		mcpObj = make(map[string]any)
+	}
+	servers, _ := mcpObj["servers"].(map[string]any)
+	if servers == nil {
+		servers = make(map[string]any)
+	}
+	servers["nektar"] = map[string]any{
+		"command": exePath,
+		"args":    mcpCommandArgs(enableMarket),
+	}
+	mcpObj["servers"] = servers
+	root["mcp"] = mcpObj
+	return writeJSONIfChanged(cfgPath, raw, root, dry)
+}
 
+func wireOpenClawSlotConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool) (bool, error) {
+	root := make(map[string]any)
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // user config file path
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+	if err == nil && len(bytes.TrimSpace(raw)) > 0 {
+		if jErr := json.Unmarshal(raw, &root); jErr != nil {
+			return false, fmt.Errorf("parse openclaw.json: %w", jErr)
+		}
+	} else if uninstall {
+		return false, nil
+	}
 	plugins, _ := root["plugins"].(map[string]any)
 	if plugins == nil {
 		if uninstall {
@@ -306,26 +304,14 @@ func wireOpenClawConfig(cfgPath, pluginDir, liveURL string, dry, uninstall bool)
 		}
 		plugins = make(map[string]any)
 	}
-
 	if uninstall {
 		uninstallOpenClawPlugins(plugins, pluginDir)
+		setOrDeleteMapKey(root, "plugins", plugins)
 	} else {
 		installOpenClawPlugins(plugins, pluginDir, liveURL)
+		root["plugins"] = plugins
 	}
-	root["plugins"] = plugins
-
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	out = append(out, '\n')
-	if bytes.Equal(raw, out) {
-		return false, nil
-	}
-	if dry {
-		return true, nil
-	}
-	return true, writeFileAtomic(cfgPath, out, 0o600)
+	return writeJSONIfChanged(cfgPath, raw, root, dry)
 }
 
 func uninstallOpenClawPlugins(plugins map[string]any, pluginDir string) {
@@ -381,8 +367,6 @@ func installOpenClawPlugins(plugins map[string]any, pluginDir, liveURL string) {
 		"autoRecall":     true,
 		"verifyReceipts": true,
 	}
-	// Omit static loopback URL so OpenClaw dynamically discovers active-daemon.json + authToken
-	// across daemon restarts, port changes, and token rotations. Only pin remote non-loopback URLs.
 	if !isLoopbackURL(liveURL) {
 		pluginCfg["url"] = liveURL
 	}
@@ -432,16 +416,41 @@ func appendUniqueString(items []any, target string, eq func(string, string) bool
 	return append(items, target)
 }
 
-func dockOpenClaw(ocDir, liveURL string, dry, uninstall bool) ApplyResult {
+// dockOpenClaw defaults to conflict-free `mcp.servers.nektar` + SKILL.md (never clobbering sibling
+// memory-slot plugins). Pass opts.NativeSlot=true (`--native-slot`) for the exclusive `plugins.slots.memory` plugin.
+func dockOpenClaw(ocDir, exePath, liveURL string, opts Options) ApplyResult {
 	plugDir := filepath.Join(ocDir, "plugins", "nektar")
 	cfgPath := filepath.Join(ocDir, "openclaw.json")
-	res := ApplyResult{
-		Client: "openclaw",
-		Label:  "OpenClaw",
-		Level:  "L3",
-		Files:  []string{plugDir, cfgPath},
+	skillDst := filepath.Join(ocDir, "skills", "nektar-memory", "SKILL.md")
+
+	if opts.Uninstall {
+		return uninstallOpenClaw(plugDir, cfgPath, skillDst, opts.Dry)
 	}
-	changed, count, err := installEmbeddedBundle("openclaw", plugDir, dry, uninstall)
+	if opts.NativeSlot {
+		return dockOpenClawNativeSlot(plugDir, cfgPath, liveURL, opts.Dry)
+	}
+
+	res := ApplyResult{Client: "openclaw", Label: "OpenClaw", Level: "L2", Files: []string{cfgPath, skillDst}}
+	if mChanged, mErr := wireOpenClawMCP(cfgPath, exePath, opts.EnableMarket, opts.Dry, false); mErr != nil {
+		res.Error = mErr.Error()
+		res.Notes = append(res.Notes, "openclaw.json error: "+mErr.Error())
+		return res
+	} else if mChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "mcp.servers.nektar (conflict-free) -> "+cfgPath)
+	} else {
+		res.Notes = append(res.Notes, cfgPath)
+	}
+	if sChanged, sErr := installEmbeddedSkill(skillDst, opts.Dry, false); sErr == nil && sChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "skill -> "+skillDst)
+	}
+	return res
+}
+
+func dockOpenClawNativeSlot(plugDir, cfgPath, liveURL string, dry bool) ApplyResult {
+	res := ApplyResult{Client: "openclaw", Label: "OpenClaw", Level: "L3", Files: []string{plugDir, cfgPath}}
+	changed, count, err := installEmbeddedBundle("openclaw", plugDir, dry, false)
 	if err != nil {
 		res.Error = err.Error()
 		res.Notes = append(res.Notes, "plugin error: "+err.Error())
@@ -449,20 +458,43 @@ func dockOpenClaw(ocDir, liveURL string, dry, uninstall bool) ApplyResult {
 	}
 	if changed {
 		res.Changed = true
-		if uninstall {
-			res.Notes = append(res.Notes, "removed "+plugDir)
-		} else {
-			res.Notes = append(res.Notes, fmt.Sprintf("plugin (%d files) -> %s", count, plugDir))
-		}
-	} else if !uninstall {
+		res.Notes = append(res.Notes, fmt.Sprintf("plugin (%d files) -> %s", count, plugDir))
+	} else {
 		res.Notes = append(res.Notes, plugDir)
 	}
-	if cChanged, cErr := wireOpenClawConfig(cfgPath, plugDir, liveURL, dry, uninstall); cErr != nil {
+	if cChanged, cErr := wireOpenClawSlotConfig(cfgPath, plugDir, liveURL, dry, false); cErr != nil {
 		res.Error = cErr.Error()
 		res.Notes = append(res.Notes, "openclaw.json error: "+cErr.Error())
 	} else if cChanged {
 		res.Changed = true
-		res.Notes = append(res.Notes, "memory slot -> "+cfgPath)
+		res.Notes = append(res.Notes, "native memory slot -> "+cfgPath)
+	}
+	return res
+}
+
+func uninstallOpenClaw(plugDir, cfgPath, skillDst string, dry bool) ApplyResult {
+	res := ApplyResult{Client: "openclaw", Label: "OpenClaw", Level: "L2", Files: []string{cfgPath, plugDir, skillDst}}
+	if mChanged, mErr := wireOpenClawMCP(cfgPath, "", false, dry, true); mErr != nil {
+		res.Error = mErr.Error()
+	} else if mChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "removed mcp.servers.nektar from "+cfgPath)
+	}
+	if pChanged, _, pErr := installEmbeddedBundle("openclaw", plugDir, dry, true); pErr == nil && pChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "removed "+plugDir)
+	}
+	if cChanged, cErr := wireOpenClawSlotConfig(cfgPath, plugDir, "", dry, true); cErr != nil {
+		if res.Error == "" {
+			res.Error = cErr.Error()
+		}
+	} else if cChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "removed native memory slot from "+cfgPath)
+	}
+	if sChanged, sErr := installEmbeddedSkill(skillDst, dry, true); sErr == nil && sChanged {
+		res.Changed = true
+		res.Notes = append(res.Notes, "removed "+skillDst)
 	}
 	return res
 }
@@ -477,12 +509,12 @@ func dockOpenAI(home, exePath, liveURL string, opts Options) ApplyResult {
 		Files:  []string{envPath, mcpCfgPath},
 	}
 	if opts.Uninstall {
-		return uninstallOpenAI(&res, []string{envPath, mcpCfgPath}, envPath, opts.Dry)
+		return uninstallFiles(&res, []string{envPath, mcpCfgPath}, envPath, opts.Dry)
 	}
 
 	envBytes, mcpBytes := buildOpenAIDockFiles(exePath, liveURL, opts.Token, opts.EnableMarket)
-	oldEnv, errEnv := os.ReadFile(envPath)
-	oldMCP, errMCP := os.ReadFile(mcpCfgPath)
+	oldEnv, errEnv := os.ReadFile(envPath)    //nolint:gosec // user config file path
+	oldMCP, errMCP := os.ReadFile(mcpCfgPath) //nolint:gosec // user config file path
 	envChanged := errEnv != nil || !bytes.Equal(oldEnv, envBytes)
 	mcpChanged := errMCP != nil || !bytes.Equal(oldMCP, mcpBytes)
 	res.Changed = envChanged || mcpChanged
@@ -494,11 +526,11 @@ func dockOpenAI(home, exePath, liveURL string, opts Options) ApplyResult {
 		res.Error = err.Error()
 		return res
 	}
-	res.Notes = append(res.Notes, "proxy env -> "+envPath, "MCP/SDK config -> "+mcpCfgPath)
+	res.Notes = append(res.Notes, "proxy env (API-key SDKs only) -> "+envPath, "MCP/SDK config -> "+mcpCfgPath)
 	return res
 }
 
-func uninstallOpenAI(res *ApplyResult, paths []string, envPath string, dry bool) ApplyResult {
+func uninstallFiles(res *ApplyResult, paths []string, primary string, dry bool) ApplyResult {
 	removedAny := false
 	for _, p := range paths {
 		if !fileExists(p) {
@@ -514,7 +546,7 @@ func uninstallOpenAI(res *ApplyResult, paths []string, envPath string, dry bool)
 	}
 	res.Changed = removedAny
 	if removedAny {
-		res.Notes = append(res.Notes, "removed "+envPath)
+		res.Notes = append(res.Notes, "removed "+primary)
 	}
 	return *res
 }
@@ -523,7 +555,12 @@ func buildOpenAIDockFiles(exePath, liveURL, tok string, enableMarket bool) ([]by
 	proxyURL := strings.TrimRight(liveURL, "/") + "/v1/proxy/openai/v1"
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
 	mcpArgs := mcpCommandArgs(enableMarket)
-	envBody := fmt.Sprintf("# Source in bash/zsh (`source ~/.nektar/openai.env`) or load via dotenv in Python/TS OpenAI SDKs\nOPENAI_BASE_URL=%q\nNEKTAR_MCP_URL=%q\n", proxyURL, mcpURL)
+	envBody := fmt.Sprintf(
+		"# For raw API-key SDKs & headless agents ONLY — do NOT export for OAuth CLIs (Claude Code, Codex, Cursor).\n"+
+			"# Source in bash/zsh (`source ~/.nektar/openai.env`) or load via dotenv in Python/TS OpenAI SDKs.\n"+
+			"OPENAI_BASE_URL=%q\nNEKTAR_MCP_URL=%q\n",
+		proxyURL, mcpURL,
+	)
 	mcpDoc := map[string]any{
 		"mcpServers": map[string]any{
 			"nektar": map[string]any{
@@ -557,12 +594,12 @@ func dockOpenWebUISnippet(home, liveURL, tok string, dry, uninstall bool) ApplyR
 	dst := filepath.Join(home, ".nektar", "open-webui-mcp.json")
 	res := ApplyResult{Client: "open-webui", Label: "Open WebUI", Level: "L2", Files: []string{dst}}
 	if uninstall {
-		return uninstallOpenAI(&res, []string{dst}, dst, dry)
+		return uninstallFiles(&res, []string{dst}, dst, dry)
 	}
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
 	doc := map[string]any{
-		"type": "mcp-streamable-http",
-		"url":  mcpURL,
+		"type":         "mcp-streamable-http",
+		"url":          mcpURL,
 		"instructions": "Open WebUI stores MCP servers in Admin Settings -> External Tools -> + -> MCP (Streamable HTTP). Paste the url (and Bearer token if configured).",
 	}
 	if tok != "" {
@@ -570,7 +607,7 @@ func dockOpenWebUISnippet(home, liveURL, tok string, dry, uninstall bool) ApplyR
 	}
 	out, _ := json.MarshalIndent(doc, "", "  ")
 	out = append(out, '\n')
-	old, err := os.ReadFile(dst)
+	old, err := os.ReadFile(dst) //nolint:gosec // user config file path
 	changed := err != nil || !bytes.Equal(old, out)
 	res.Changed = changed
 	if err := writeChangedFile(dst, out, changed && !dry); err != nil {
@@ -585,7 +622,7 @@ func dockPostmanSnippet(home, exePath, liveURL string, opts Options) ApplyResult
 	dst := filepath.Join(home, ".nektar", "postman-mcp.json")
 	res := ApplyResult{Client: "postman", Label: "Postman", Level: "L1", Files: []string{dst}}
 	if opts.Uninstall {
-		return uninstallOpenAI(&res, []string{dst}, dst, opts.Dry)
+		return uninstallFiles(&res, []string{dst}, dst, opts.Dry)
 	}
 	mcpURL := strings.TrimRight(liveURL, "/") + "/mcp"
 	httpEntry := map[string]any{"type": "http", "url": mcpURL}
@@ -603,7 +640,7 @@ func dockPostmanSnippet(home, exePath, liveURL string, opts Options) ApplyResult
 	}
 	out, _ := json.MarshalIndent(doc, "", "  ")
 	out = append(out, '\n')
-	old, err := os.ReadFile(dst)
+	old, err := os.ReadFile(dst) //nolint:gosec // user config file path
 	changed := err != nil || !bytes.Equal(old, out)
 	res.Changed = changed
 	if err := writeChangedFile(dst, out, changed && !opts.Dry); err != nil {

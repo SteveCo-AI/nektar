@@ -1,6 +1,6 @@
 # nektar v0.1 zero-Docker native Windows installer (pure 7-bit ASCII for Windows PowerShell 5.1 & PowerShell 7):
 #   irm https://nektar.run/install.ps1 | iex
-#   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Mainnet -Confirm I_UNDERSTAND
+#   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -Testnet
 #   & ([scriptblock]::Create((irm https://nektar.run/install.ps1))) -NoUp
 param(
   [switch]$Up,
@@ -8,6 +8,7 @@ param(
   [switch]$BinaryOnly,
   [switch]$Embed,
   [switch]$Mainnet,
+  [switch]$Testnet,
   [Alias('MainnetConfirm')]
   [string]$Confirm = '',
   [string]$Wallet = '',
@@ -18,14 +19,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $InstallDir = if ($env:NEKTAR_BIN_DIR) { $env:NEKTAR_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'nektar' }
-
-if ($Mainnet) {
-  $conf = if ($Confirm) { $Confirm } else { $env:NEKTAR_MAINNET_CONFIRM }
-  if ($conf -ne 'I_UNDERSTAND') {
-    [Console]::Error.WriteLine('ERROR: -Mainnet spends REAL BSV and requires explicit -Confirm I_UNDERSTAND (or $env:NEKTAR_MAINNET_CONFIRM="I_UNDERSTAND").')
-    exit 2
-  }
-}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
@@ -122,12 +115,9 @@ $shouldUp = (-not $NoUp) -and (-not $BinaryOnly) -and ((-not $Dock) -or $Up)
 if ($shouldUp) {
   $upArgs = @('up')
   if ($Mainnet) {
-    $conf = if ($Confirm) { $Confirm } else { $env:NEKTAR_MAINNET_CONFIRM }
-    if ($conf -ne 'I_UNDERSTAND') {
-      [Console]::Error.WriteLine('ERROR: -Mainnet spends REAL BSV and requires explicit -Confirm I_UNDERSTAND (or $env:NEKTAR_MAINNET_CONFIRM="I_UNDERSTAND").')
-      exit 2
-    }
-    $upArgs += @('--network', 'main', '--confirm', $conf)
+    $upArgs += @('--network', 'main')
+  } elseif ($Testnet) {
+    $upArgs += @('--network', 'testnet')
   }
   if ($Wallet) {
     $upArgs += @('--wallet', $Wallet)
@@ -145,8 +135,8 @@ if ($shouldUp) {
   & $exe dock auto
 } else {
   Write-Output "`nNext:"
-  Write-Output "  nektar up                                  # start Testnet daemon (:18430), auto-dock AI apps & open Dashboard"
-  Write-Output "  nektar up --mainnet --confirm I_UNDERSTAND # start BSV Mainnet daemon (:18420, isolated ~/.nektar/main)`n"
+  Write-Output "  nektar up            # start daemon (follows BSV Wallet or Mainnet :18420), auto-dock AI apps & open Dashboard"
+  Write-Output "  nektar up --testnet  # start BSV Testnet daemon (:18430, isolated ~/.nektar/test)`n"
 }
 
 Write-Output "`nInstallation complete."

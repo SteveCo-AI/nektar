@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte'
-  import type { DockClient, MarketTapeEvent, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
+  import type { DockClient, MarketTapeEvent, PlaygroundTab, PulseSignal, StageLens, State, UtilitySheet } from './lib/types'
   import { fmtSats } from './lib/format'
   import { fetchAuthMode, operatorFetch, operatorJSON, registerOperatorPrompter, unlockLoopbackBrc100, type AuthModeInfo } from './lib/api'
   import {
@@ -43,6 +43,8 @@
   let autoBrcTried = false
   let live = $state(false)
   let lens = $state<StageLens>('memories')
+  let playgroundTab = $state<PlaygroundTab>('chat')
+  let playgroundTabSeq = $state(0)
   let sheet = $state<UtilitySheet>('none')
   let notebookFilter = $state('')
   let hashVerifyToken = $state('')
@@ -449,6 +451,8 @@
         {dockedApps}
         {pulse}
         {lens}
+        {playgroundTab}
+        {playgroundTabSeq}
         {marketEnabled}
         theme={resolvedTheme}
         {notebookFilter}
@@ -488,7 +492,17 @@
       </header>
       <div class="sheet-content">
         {#if sheet === 'apps'}
-          <AppsSheet {marketEnabled} onDockChanged={() => void loadDock()} onToast={showToast} />
+          <AppsSheet
+            {marketEnabled}
+            onDockChanged={() => void loadDock()}
+            onOpenPlaygroundDocks={() => {
+              sheet = 'none'
+              playgroundTab = 'docks'
+              playgroundTabSeq += 1
+              lens = 'playground'
+            }}
+            onToast={showToast}
+          />
         {:else if sheet === 'wallet'}
           <WalletSheet
             {s}

@@ -1,0 +1,34 @@
+{
+  "name": "nektar",
+  "version": "0.2.2",
+  "description": "Provable, encrypted, Git-versioned agent memory anchored on BSV with checkable nektarr1.* answer receipts and standalone .receipt.json bundles.",
+  "contextFileName": "skills/nektar-memory/SKILL.md",
+  "mcpServers": {
+    "nektar": {
+      "command": "nektar",
+      "args": ["mcp"]
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nektar hook session-start --client gemini"
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "nektar hook verify-receipt --client gemini"
+          }
+        ]
+      }
+    ]
+  }
+}

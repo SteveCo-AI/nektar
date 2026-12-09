@@ -118,15 +118,15 @@ func TestFormatHookMemoryBulletsCompactFormat(t *testing.T) {
 func TestOnboardingInstallAndDocsFrictionRatchets(t *testing.T) {
 	root := filepath.Join("..", "..")
 
-	// F-01: installers must NEVER auto-default I_UNDERSTAND when --mainnet is passed without --confirm.
+	// F-01: installers must remain free of obsolete I_UNDERSTAND prompts/gates.
 	for _, rel := range []string{"install/install.sh", "install/install.ps1"} {
 		raw, err := os.ReadFile(filepath.Join(root, rel))
 		if err != nil {
 			t.Fatalf("read %s: %v", rel, err)
 		}
 		text := string(raw)
-		if strings.Contains(text, "${MAINNET_CONFIRM:-I_UNDERSTAND}") || strings.Contains(text, "else { 'I_UNDERSTAND' }") {
-			t.Fatalf("%s bypasses NEKTAR_MAINNET_CONFIRM by auto-defaulting I_UNDERSTAND", rel)
+		if strings.Contains(text, "I_UNDERSTAND") {
+			t.Fatalf("%s must not require or emit obsolete I_UNDERSTAND gates", rel)
 		}
 	}
 

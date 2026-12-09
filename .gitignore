@@ -48,3 +48,5 @@ __pycache__/
 .lint-*.json
 ui/dist/
 ui/node_modules/
+ui/test-results/
+ui/playwright-report/

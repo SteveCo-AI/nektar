@@ -4,13 +4,13 @@
     "name": "kryptokrates",
     "url": "https://github.com/kryptokrates/nektar"
   },
-  "description": "Official nektar plugin marketplace — verifiable, encrypted AI agent memory and knowledge market anchored on BSV.",
+  "description": "Official nektar plugin marketplace — verifiable, encrypted AI agent memory anchored on BSV with checkable receipts.",
   "plugins": [
     {
       "name": "nektar",
       "source": ".",
-      "description": "Verifiable BSV-anchored agent memory, checkable receipts, and policy-gated knowledge trading (zero-config testnet boot).",
-      "version": "0.1.0",
+      "description": "Provable, encrypted, Git-versioned agent memory anchored on BSV with checkable nektarr1.* receipts and offline .receipt.json bundles.",
+      "version": "0.2.2",
       "category": "memory"
     }
   ]

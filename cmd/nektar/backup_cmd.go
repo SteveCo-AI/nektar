@@ -66,7 +66,7 @@ func cmdBackupNow(args []string) error {
 	keep := fs.Int("keep", backup.ParseKeepEnv(os.Getenv("NEKTAR_BACKUP_KEEP")), "Number of archives to retain")
 	getNet := registerNetworkFlags(fs, "")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -165,7 +165,7 @@ func cmdBackupVerify(args []string) error {
 	fileFlag := fs.String("file", "", "Path to .nktbak encrypted archive")
 	netFlag := fs.String("network", "", "Network override")
 	dataDirFlag := fs.String("data-dir", "", "Data directory holding wallet/identity.json (or BSV Desktop mode)")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -183,7 +183,7 @@ func cmdBackupVerify(args []string) error {
 	ctx := context.Background()
 	netName := *netFlag
 	if netName == "" {
-		netName = envOr("NEKTAR_NETWORK", "testnet")
+		netName = envOr("NEKTAR_NETWORK", "main")
 	}
 	dir := *dataDirFlag
 	if dir == "" {
@@ -222,7 +222,7 @@ func cmdBackupRestore(args []string) error {
 	getNet := registerNetworkFlags(fs, "")
 	dataDirFlag := fs.String("data-dir", "", "Target data directory to restore into (must not be running)")
 	walletDirFlag := fs.String("wallet-dir", "", "Optional directory holding wallet/identity.json if different from --data-dir")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -378,7 +378,7 @@ func cmdBackupStatus(args []string) error {
 	fs := flag.NewFlagSet("backup status", flag.ContinueOnError)
 	netFlag := fs.String("network", "", "Network override")
 	dataDirFlag := fs.String("data-dir", "", "Data directory override")
-	confirmFlag := fs.String("confirm", "", "Mainnet confirmation (I_UNDERSTAND)")
+	confirmFlag := fs.String("confirm", "", "Deprecated no-op flag")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

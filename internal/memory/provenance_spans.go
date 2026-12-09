@@ -459,8 +459,28 @@ func attachMatchedTextToSources(sources []CitedSource, spans []VerifiedSpan) {
 	}
 }
 
+// FormatCiteURL builds a single-hash citation deep link for sourceIndex.
+// Path-based verify URLs (`.../v1/verify/<tok>`) receive `#cite-<N>`, while fragment-preserving
+// verify URLs (`.../verify#<tok>` or `https://verify.nektar.run/#<tok>`) place `cite=<N>` in
+// the query string (`...?cite=<N>#<tok>`) so the receipt token remains in the zero-referrer
+// fragment without producing an invalid double-hash URL.
+func FormatCiteURL(verifyURL string, sourceIndex int) string {
+	verifyURL = strings.TrimSpace(verifyURL)
+	if verifyURL == "" || sourceIndex <= 0 {
+		return verifyURL
+	}
+	if before, frag, hasHash := strings.Cut(verifyURL, "#"); hasHash {
+		sep := "?"
+		if strings.Contains(before, "?") {
+			sep = "&"
+		}
+		return fmt.Sprintf("%s%scite=%d#%s", before, sep, sourceIndex, frag)
+	}
+	return fmt.Sprintf("%s#cite-%d", verifyURL, sourceIndex)
+}
+
 // BuildLinkedAnswer formats answer as clean standard Markdown where ONLY strictly verified spans
-// become clickable links pointing to verifyURL#cite-<sourceIndex>. Zero [1] clutter, zero HTML tags.
+// become clickable inline links pointing to FormatCiteURL(verifyURL, sourceIndex). Zero HTML tags.
 func BuildLinkedAnswer(answer string, spans []VerifiedSpan, verifyURL string) string {
 	if verifyURL == "" || len(spans) == 0 || answer == "" {
 		return answer
@@ -474,10 +494,72 @@ func BuildLinkedAnswer(answer string, spans []VerifiedSpan, verifyURL string) st
 		}
 		sb.WriteString(answer[pos:sp.Start])
 		label := strings.ReplaceAll(strings.ReplaceAll(answer[sp.Start:sp.End], "[", `\[`), "]", `\]`)
-		fmt.Fprintf(&sb, "[%s](%s#cite-%d)", label, verifyURL, sp.SourceIndex)
+		fmt.Fprintf(&sb, "[%s](%s)", label, FormatCiteURL(verifyURL, sp.SourceIndex))
 		pos = sp.End
 	}
 	sb.WriteString(answer[pos:])
+	return sb.String()
+}
+
+// BuildReferenceLinkedAnswer formats answer as clean reference-style Markdown (`[verified phrase][1]`
+// plus `[1]: <citeURL> "<title>"` definitions at the bottom). In rich CLI TUIs (Claude Code, Codex,
+// Gemini CLI, OpenCode), reference links render as underlined clickable phrases without inline URL
+// clutter; in plain-text terminals, prose stays completely readable.
+func BuildReferenceLinkedAnswer(answer string, spans []VerifiedSpan, sources []CitedSource, verifyURL string) string {
+	if verifyURL == "" || len(spans) == 0 || answer == "" {
+		return answer
+	}
+	srcByIdx := make(map[int]CitedSource, len(sources))
+	for _, s := range sources {
+		srcByIdx[s.Index] = s
+	}
+	var sb strings.Builder
+	sb.Grow(len(answer) + len(spans)*12 + len(sources)*(len(verifyURL)+32))
+	pos := 0
+	usedOrder := make([]int, 0, len(sources))
+	usedSeen := make(map[int]bool, len(sources))
+	for _, sp := range spans {
+		if sp.Start < pos || sp.End > len(answer) || sp.SourceIndex <= 0 {
+			continue
+		}
+		sb.WriteString(answer[pos:sp.Start])
+		label := strings.ReplaceAll(strings.ReplaceAll(answer[sp.Start:sp.End], "[", `\[`), "]", `\]`)
+		fmt.Fprintf(&sb, "[%s][%d]", label, sp.SourceIndex)
+		if !usedSeen[sp.SourceIndex] {
+			usedSeen[sp.SourceIndex] = true
+			usedOrder = append(usedOrder, sp.SourceIndex)
+		}
+		pos = sp.End
+	}
+	sb.WriteString(answer[pos:])
+	if len(usedOrder) == 0 {
+		return answer
+	}
+	sb.WriteString("\n\n")
+	for i, idx := range usedOrder {
+		if i > 0 {
+			sb.WriteByte('\n')
+		}
+		citeURL := FormatCiteURL(verifyURL, idx)
+		title := ""
+		if cs, ok := srcByIdx[idx]; ok {
+			title = fmt.Sprintf("%s#%d", cs.Shard, cs.Seq)
+			switch {
+			case cs.Settled:
+				title += " · anchored"
+			case cs.AnchorTxID != "":
+				title += " · broadcast"
+			default:
+				title += " · signed"
+			}
+			title = strings.ReplaceAll(title, `"`, `'`)
+		}
+		if title != "" {
+			fmt.Fprintf(&sb, "[%d]: %s %q", idx, citeURL, title)
+		} else {
+			fmt.Fprintf(&sb, "[%d]: %s", idx, citeURL)
+		}
+	}
 	return sb.String()
 }
 
@@ -539,7 +621,7 @@ func (s *Service) buildCitedSources(
 			Label: fmt.Sprintf("%s#%d", ref.Shard, ref.Seq),
 		}
 		if verifyURL != "" {
-			cs.VerifyAnchor = fmt.Sprintf("%s#cite-%d", verifyURL, idx)
+			cs.VerifyAnchor = FormatCiteURL(verifyURL, idx)
 		}
 		if f, err := s.db.GetFragment(ref.Shard, ref.Seq); err == nil {
 			cs.Path = f.Path

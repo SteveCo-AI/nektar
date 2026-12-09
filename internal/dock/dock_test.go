@@ -146,12 +146,12 @@ func TestDockAllFlagshipClientsInstallIdempotentAndUninstall(t *testing.T) {
 		t.Fatal("expected Hermes config.yaml.nektar.bak backup")
 	}
 
-	// Verify OpenClaw L3: embedded plugin + openclaw.json slot/allow/entries/load merged without clobbering existing!
-	if !fileExists(filepath.Join(home, ".openclaw", "plugins", "nektar", "index.mjs")) {
-		t.Fatal("missing OpenClaw index.mjs")
+	// Verify OpenClaw default conflict-free MCP + Skill: preserves existing plugins while wiring mcp.servers.nektar!
+	if !fileExists(filepath.Join(home, ".openclaw", "skills", "nektar-memory", "SKILL.md")) {
+		t.Fatal("missing OpenClaw SKILL.md")
 	}
 	ocRaw, _ := os.ReadFile(filepath.Join(home, ".openclaw", "openclaw.json"))
-	if !strings.Contains(string(ocRaw), `"memory": "nektar-memory"`) || !strings.Contains(string(ocRaw), `"existing"`) {
+	if !strings.Contains(string(ocRaw), `"nektar"`) || !strings.Contains(string(ocRaw), `"existing"`) {
 		t.Fatalf("unexpected openclaw.json:\n%s", string(ocRaw))
 	}
 
@@ -339,7 +339,7 @@ func TestDockOpenClawLoopbackAutoDiscoveryAndCleanUninstallNoNulls(t *testing.T)
 	}
 	cfgPath := filepath.Join(ocDir, "openclaw.json")
 
-	opts := Options{Home: home, ExePath: "/usr/local/bin/nektar", LiveURL: "http://127.0.0.1:18420"}
+	opts := Options{Home: home, ExePath: "/usr/local/bin/nektar", LiveURL: "http://127.0.0.1:18420", NativeSlot: true}
 	res := Apply(opts, []string{"openclaw"})
 	if len(res) != 1 || res[0].Error != "" || !res[0].Changed {
 		t.Fatalf("unexpected openclaw dock result: %+v", res)

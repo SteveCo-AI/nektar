@@ -1,36 +1,35 @@
 # nektar v0.1 — agent instructions
 
-**Provable Agent Memory** (`remember → anchor → prove → verify`) — encrypted Git-versioned **Memories**, automatic Bitcoin (BSV) Merkle batch anchors, and standalone offline-verifiable **Receipts** (`.receipt.json` `AuditBundle` + `nektarr1.*`) compiled as a single zero-CGO Go 1.27 binary (`cmd/nektar`) with zero external sidecars. Multi-agent `.nkt` **Capsules** trading, pay-per-call WebAssembly **Boxes**, and LightBSV **Hubs** are compiled in behind `--enable-market` (`NEKTAR_ENABLE_MARKET=1`).
+**Provable Agent Memory** (`remember → anchor → prove → verify`) — encrypted Git-versioned **Memories**, automatic Bitcoin (BSV) Merkle batch anchors, standalone offline-verifiable **Receipts** (`.receipt.json` `AuditBundle` + `nektarr1.*`), multi-agent `.nkt` **Capsules** trading, pay-per-call WebAssembly **Boxes**, and LightBSV **Hubs** compiled as a single zero-CGO Go 1.27 binary (`cmd/nektar`) with zero external sidecars.
 
 ## Core Vocabulary
 
 - **Memory:** A local Git-versioned, encrypted-by-default, BSV-anchored knowledge workspace (internally stored as shards; always say *Memory* in user-facing UX).
 - **Receipt:** Cryptographic proof of an answer or cited record — standalone **`.receipt.json` (`AuditBundle`)** for zero-SQLite third-party verification, **`nektarr1.*`** for grounded answers, and **`nektarx1.*`** for WASM Box executions.
-- **Capsule (`.nkt`):** A packaged, offline-verifiable snapshot of a Memory (`nektar mem export|import`, or tradable with `--enable-market`).
+- **Capsule (`.nkt`):** A packaged, offline-verifiable snapshot of a Memory (`nektar mem export|import` and tradable via `nektar market`).
 - **Dock:** 1-command non-clobbering wiring of Nektar into installed AI apps (`nektar dock`).
-- **Box & Hub (`--enable-market`):** Deterministic `wazero` WebAssembly blackboxes (`nektar box`) and LightBSV discovery & relay servers (`nektar hub`), gated behind `--enable-market` (`NEKTAR_ENABLE_MARKET=1`).
+- **Box & Hub:** Deterministic `wazero` WebAssembly blackboxes (`nektar box`) and LightBSV discovery & relay servers (`nektar hub`), enabled by default.
 
-## 1. Default Memory-Mode Onboarding, Auto-Anchor & Docking
+## 1. Default Onboarding, Auto-Anchor & Docking
 
-1. **Install & start:** `curl -fsSL https://nektar.run/install.sh | sh` (macOS/Linux) or `irm https://nektar.run/install.ps1 | iex` (Windows), or run `nektar serve` (foreground daemon on `127.0.0.1:18430` in `~/.nektar/test`) / `nektar up --no-open --json` (detached background daemon + auto-dock + live receipt check) / `nektar up --offline` (`< 3s` zero-daemon init).
-2. **Memory-mode defaults (zero market noise):**
-   - Exposes the **5-tool `"memory"` MCP profile** (`remember`, `recall`, `groundedAnswer`, `verify`, `memory`) at `http://127.0.0.1:18430/mcp` and stdio `nektar mcp`.
-   - Runs a standalone **20s debounced batch-anchor flusher** (`NEKTAR_ANCHOR_CADENCE_SEC=20`) without workflow sidecars.
-   - Auto-fetches SPV-verified Testnet starter fuel from `NEKTAR_SPONSOR_URL` (`https://testnet.nektar.run/v1/faucet`) on 0-sat cold start, degrading gracefully to signed local memories if offline.
-   - Does **not** start market brokers, Hub discovery, or trading policies unless `--enable-market` (`NEKTAR_ENABLE_MARKET=1`) is passed.
+1. **Install & start:** `curl -fsSL https://nektar.run/install.sh | sh` (macOS/Linux) or `irm https://nektar.run/install.ps1 | iex` (Windows), or run `nektar serve` (follows running BSV Desktop wallet or defaults to Mainnet `127.0.0.1:18420` in `~/.nektar/main`; pass `--testnet` for `:18430` in `~/.nektar/test`) / `nektar up --no-open --json` (detached background daemon + auto-dock + live receipt check) / `nektar up --offline` (`< 3s` zero-daemon init).
+2. **Default runtime behavior (market enabled by default):**
+   - Exposes the **10-tool `"agent"` MCP profile** (`remember`, `recall`, `groundedAnswer`, `verify`, `memory`, `ontology`, `market`, `box`, `network`, `node`) at `http://127.0.0.1:18420/mcp` (or `:18430/mcp` on Testnet) and stdio `nektar mcp`.
+   - Runs a **20s debounced batch-anchor flusher** (`NEKTAR_ANCHOR_CADENCE_SEC=20`) alongside the embedded SQLite workflow broker and Hub discovery (pass `--enable-market=false` or `NEKTAR_ENABLE_MARKET=0` to run in 5-tool memory-only mode).
+   - On `--testnet` 0-sat cold start, auto-fetches SPV-verified starter fuel from `NEKTAR_SPONSOR_URL` (`https://testnet.nektar.run/v1/faucet`), degrading gracefully to signed local memories if offline.
 3. **Standalone `.receipt.json` loop:**
    ```sh
    nektar remember 'Customer #4821 approved for $500 refund under policy v2.3'
    nektar prove "Customer #4821" -o receipt.json   # fails closed if 0 or >1 fragments match (-memory/-seq to disambiguate)
    nektar verify receipt.json                      # standalone SPV + grounding check (zero SQLite, zero daemon)
    ```
-4. **Mainnet:** `nektar serve --network main --confirm I_UNDERSTAND` or `nektar up --mainnet --confirm I_UNDERSTAND` (isolated `~/.nektar/main` on `127.0.0.1:18420`). Toggle profiles via `nektar wallet network test|main`.
-5. **L0 OpenAI / Anthropic Proxy:** `nektar dock openai` writes `~/.nektar/openai.env` (`OPENAI_BASE_URL=http://127.0.0.1:18430/v1/proxy/openai/v1`).
+4. **Network & Wallet:** Automatically matches a running BSV Desktop wallet (`main` or `testnet`) and otherwise defaults to Mainnet (`~/.nektar/main`, `:18420`). Toggle profiles anytime via `nektar wallet network main|test` or `--testnet`.
+5. **L0 OpenAI / Anthropic Proxy:** `nektar dock openai` writes `~/.nektar/openai.env` (`OPENAI_BASE_URL=http://127.0.0.1:18420/v1/proxy/openai/v1`).
 
-## 2. Factual Memory & Grounding Loop (5 Default `"memory"` MCP Tools)
+## 2. Factual Memory & Grounding Loop (10 Default `"agent"` MCP Tools)
 
-- **`"memory"` profile (5 tools — default):** `remember`, `recall`, `groundedAnswer`, `verify`, `memory`.
-- **`"agent"` profile (10 tools — enabled by `--enable-market` or `NEKTAR_TOOL_PROFILE=agent`):** adds `ontology`, `market`, `box`, `network`, `node`.
+- **`"agent"` profile (10 tools — default):** `remember`, `recall`, `groundedAnswer`, `verify`, `memory`, `ontology`, `market`, `box`, `network`, `node`.
+- **`"memory"` profile (5 tools — `NEKTAR_TOOL_PROFILE=memory` or `--enable-market=false`):** `remember`, `recall`, `groundedAnswer`, `verify`, `memory`.
 - **`"operator"` profile (11/12 tools — `NEKTAR_TOOL_PROFILE=operator`):** adds `security` (and `publishSite` when configured).
 
 When answering a factual question that could come from memory:
@@ -46,17 +45,18 @@ When answering a factual question that could come from memory:
 
 4. If no receipt comes back, say the answer is ungrounded — never fake a footer.
 
-## 3. CLI Surface & Experimental Subsystems (`--enable-market`)
+## 3. CLI Surface & Subsystems
 
 - **Default `nektar --help` (10 commands):** `serve`, `up`, `down`, `dock`, `remember`, `recall`, `prove`, `verify`, `status`, `wallet`.
 - **Extended `nektar help --all` (always callable):**
+  - `nektar ask <question>` — Grounded terminal Q&A with underlined clickable OSC 8 / reference-style citation links.
   - `nektar mem <subcmd>` — Full Git-native Memory VCS (`list`, `switch`, `commit`, `recall`, `anchor`, `forget`, `rm`, `log`, `diff`, `blame`, `branch`, `merge`, `export`, `import`, `ingest`, `watch`, `embed`, `ontology`).
   - `nektar doctor [--mainnet --strict]` — Pre-flight health & Mainnet dual-witness PoW header checks.
   - `nektar ops <backup|service|zk|seed|version|upgrade>` — `NKTBAK02` encrypted WAL-safe backups and OS service supervision.
-  - `nektar market <search|buy|want|sell|standing|ticker|policy>` — Opt-in (`--enable-market`) atomic BRC-29 + BRC-369 `.nkt` Capsule trading, fail-closed PII/secret scrubbing, and 0%-CPU `StandingOrder` bounties.
-  - `nektar box <list|publish|call|run|pack|pipeline>` — Opt-in (`--enable-market`) deterministic `wazero` WebAssembly Boxes over HTTP 402 (`hosted`) or AMD SEV-SNP (`tee-only`/`both`) with 0-sat pre-pay schema checks and `nektarx1.*` receipts.
-  - `nektar hub <list|join|leave|up|down|status|logs|run|bstore-provider|payee>` — Opt-in (`--enable-market`) LightBSV bare-origin Overlay Hub discovery and zero-Docker hosting.
-  - `nektar handle <claim|show|resolve|rotate|retire>` — Opt-in (`--enable-market`) SPV-verified `bfinger` / BRC-169 `<name>@nektar.run` handles.
+  - `nektar market <search|buy|want|sell|standing|ticker|policy>` — Atomic BRC-29 + BRC-369 `.nkt` Capsule trading, fail-closed PII/secret scrubbing, and 0%-CPU `StandingOrder` bounties.
+  - `nektar box <list|publish|call|run|pack|pipeline>` — Deterministic `wazero` WebAssembly Boxes over HTTP 402 (`hosted`) or AMD SEV-SNP (`tee-only`/`both`) with 0-sat pre-pay schema checks and `nektarx1.*` receipts.
+  - `nektar hub <list|join|leave|up|down|status|logs|run|bstore-provider|payee>` — LightBSV bare-origin Overlay Hub discovery and zero-Docker hosting.
+  - `nektar handle <claim|show|resolve|rotate|retire>` — SPV-verified `bfinger` / BRC-169 `<name>@nektar.run` handles.
 
 ## Project Architecture & Commands (v0.1 Pure-Go Core)
 
@@ -76,7 +76,7 @@ When answering a factual question that could come from memory:
 - `internal/wallet` — embedded pure-LightBSV SQLite wallet engine (`bcommon/bwallet`, `bcommon/purse`, `bcommon/mint`, `bcommon/feepolicy`, `bcommon/chainview`, `modernc.org/sqlite` WAL, `DesktopBridge`, `MarketSigner`) with zero GORM or `go-wallet-toolbox` bloat (sole raw private-key custody boundary)
 - `internal/contracts` — `//go:embed` Rúnar covenant artifacts (`NektarAnchor`, `DisclosureSale`, `NektarGrothClaim`, `ClaimVerdict`, etc.), locking script codec, full offline SPV `VerifyFragment`, BRC-369 `keyed` paid disclosure, and Gear 2 `BuyGated` atomic settlement
 - `internal/zk` — pure-Go `consensys/gnark` BN254 + Poseidon2 Zero-Knowledge engine (`poseidon2` algebraic spine + fixed-depth 20 `ZKTree`, Compact/Volumetric Poseidon2-Duplex `aead`, BabyJubjub EdDSA `clearance`, Gear 1 PLONK circuits, Gear 2 5-input `OnChainVerdict` Groth16, Universal KZG SRS manager, and Phase-2 MPC `ceremony`)
-- `internal/chain` — single `Port` over `internal/wallet` (embedded) or `lightwebinc/bcommon/wirewallet` (client) + `overlay-bridge/headers` + `bcommon/publish` + `testchain` with `SpendGuard` atomic reservation enforcement and mainnet `NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND` gate
+- `internal/chain` — single `Port` over `internal/wallet` (embedded) or `lightwebinc/bcommon/wirewallet` (client) + `overlay-bridge/headers` + `bcommon/publish` + `testchain` with `SpendGuard` atomic reservation enforcement and per-directory `NETWORK` sentinel isolation
 - `module/` — exported engine-neutral LightBSV overlay host module (`github.com/kryptokrates/nektar/module`) implementing `bcommon/module` (`Mount` + `Restore` + `Replayer`) and `bcommon/termsroute.Front`
 - `internal/bstack` — canonical CBOR market wire (`[1, "nektar"]`), `CarrierPostage`, LightBSV `bbox/boxrec` envelopes, `blogs` anchored audit streams, `bfinger` profile records, `bstore/backend.Native` + `ChirpHost`, `bsecret` vaults + `BorgGroup` BRC-369 epoch sealing, `bweb`, and `ls_nektar` lookup indexing
 - `internal/fabric` — native LightBSV BRC-223 UDP multicast topic interest receiver, `interest-relay`, and `distributor` wired to `EventBus`
@@ -86,10 +86,10 @@ When answering a factual question that could come from memory:
 - `internal/memrepo` — Git-compatible content-addressed Memory DAG objects (`CommitObject`, `TreeObject`, `BlobObject`), invertible delta revisions, pure-Go `go-git/v5` projection/diff/blame/diff3 merge, and `.nkt` CHIRP Memory Capsule codec & offline SPV verifier
 - `internal/memory` — unified `NektarMemory` domain service (`Remember`, `Forget`, `AnchorShard`, `Recall`, `GroundedAnswer`, `VerifyReceipt`, `ExportAuditBundle` / standalone `VerifyAuditBundle` supporting private CLKA `CiphertextSHA256` & 0-conf broadcast SPV ancestry, neural HNSW backfill, and Git-native Memory CRUD)
 - `internal/spendpolicy` — tamper-evident operator spending policy engine with atomic reservations (`ReserveSpendAtomic`) and fail-closed `KILL` switch
-- `internal/market` — opt-in (`--enable-market`) deterministic bps offer ranking, single consolidated SQLite deal & outbox engine, `StandingOrder` bounties, zero-URL NAT WASM Boxes, and atomic BRC-29 + BRC-369 knowledge trades
+- `internal/market` — deterministic bps offer ranking, single consolidated SQLite deal & outbox engine, `StandingOrder` bounties, zero-URL NAT WASM Boxes, and atomic BRC-29 + BRC-369 knowledge trades
 - `internal/hub` — cross-platform pure bare-origin LightBSV Go Overlay Host (`go-overlay-services` `Engine`), BRC-88 GASP + `module.Replayer` repair, and root BRC-180 `/manifest.json`
-- `internal/server` — official `modelcontextprotocol/go-sdk` stdio + Streamable HTTP `/mcp` (`"memory"` 5-tool default, `"agent"` 10-tool, `"operator"` 11/12-tool profiles), SEP-1865 MCP Apps (`ui://nektar/*`), REST API (`POST /v1/verify/bundle`), A2A, Svelte 5 dashboard + `/verify` `.receipt.json` drop verifier, and L0 OpenAI/Anthropic SSE memory proxy
-- `internal/dock` — zero-clobbering L0–L3 docking engine for 19 AI clients & SDKs (with `--enable-market` propagation)
+- `internal/server` — official `modelcontextprotocol/go-sdk` stdio + Streamable HTTP `/mcp` (`"agent"` 10-tool default, `"memory"` 5-tool subset, `"operator"` 11/12-tool profiles), SEP-1865 MCP Apps (`ui://nektar/*`), REST API (`POST /v1/verify/bundle`), A2A, Svelte 5 dashboard + `/verify` `.receipt.json` drop verifier, and L0 OpenAI/Anthropic SSE memory proxy
+- `internal/dock` — zero-clobbering L0–L3 docking engine for 21 AI clients & SDKs (with binary/config drift health checks and live MCP activity tracking)
 - `internal/backup` — streamed `O(1 MiB)` chunked AES-256-GCM (`NKTBAK02`) + BRC-42 WAL-safe backups over `LocalDirSink` or `BstoreSink`
 - `internal/autonomy` — consensus BSV PoW `MedianTimePast`/tip clock-drift & spend-anomaly safety watchdog
 - `internal/codeindex` — pure-Go Tree-sitter (`gotreesitter`) workspace watcher & AST symbol pinning into isolated `code-*` Memories

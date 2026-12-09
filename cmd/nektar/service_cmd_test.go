@@ -9,23 +9,26 @@ import (
 	"time"
 )
 
-func TestBuildServiceConfigMainnetGateAndArgs(t *testing.T) {
-	t.Setenv("NEKTAR_MAINNET_CONFIRM", "")
+func TestBuildServiceConfigMainnetDefaultAndArgs(t *testing.T) {
+	t.Setenv("NEKTAR_NETWORK", "")
 	t.Setenv("NEKTAR_BACKUP_DIR", "/var/backups/nektar")
 
-	// 1. Mainnet without --confirm I_UNDERSTAND MUST fail closed!
-	if _, err := buildServiceConfig(serviceInstallOpts{
-		Network:    "main",
+	// 1. Default service install targets Mainnet cleanly without any extra confirm flag!
+	defCfg, err := buildServiceConfig(serviceInstallOpts{
+		DataDir:    t.TempDir(),
 		Executable: "/usr/local/bin/nektar",
-	}); err == nil {
-		t.Fatal("expected mainnet service install without --confirm I_UNDERSTAND to fail closed")
+	})
+	if err != nil {
+		t.Fatalf("buildServiceConfig default mainnet: %v", err)
+	}
+	if defCfg.EnvVars["NEKTAR_NETWORK"] != "main" {
+		t.Fatalf("expected default service NEKTAR_NETWORK=main, got %+v", defCfg.EnvVars)
 	}
 
-	// 2. Mainnet with --confirm I_UNDERSTAND produces valid arguments and env vars!
+	// 2. Explicit Mainnet config produces valid arguments and env vars!
 	cfg, err := buildServiceConfig(serviceInstallOpts{
 		Name:       "nektar-main",
 		Network:    "main",
-		Confirm:    "I_UNDERSTAND",
 		DataDir:    t.TempDir(),
 		ListenAddr: "127.0.0.1:18420",
 		WalletMode: "embedded",
@@ -33,13 +36,10 @@ func TestBuildServiceConfigMainnetGateAndArgs(t *testing.T) {
 		Executable: "/usr/local/bin/nektar",
 	})
 	if err != nil {
-		t.Fatalf("buildServiceConfig mainnet confirmed: %v", err)
+		t.Fatalf("buildServiceConfig mainnet: %v", err)
 	}
 	if cfg.Name != "nektar-main" || cfg.Executable != "/usr/local/bin/nektar" {
 		t.Fatalf("unexpected service name/executable: %+v", cfg)
-	}
-	if cfg.EnvVars["NEKTAR_MAINNET_CONFIRM"] != "I_UNDERSTAND" {
-		t.Fatalf("expected NEKTAR_MAINNET_CONFIRM=I_UNDERSTAND in service EnvVars, got %+v", cfg.EnvVars)
 	}
 	if cfg.EnvVars["NEKTAR_BACKUP_DIR"] != "/var/backups/nektar" {
 		t.Fatalf("expected NEKTAR_BACKUP_DIR passthrough, got %+v", cfg.EnvVars)

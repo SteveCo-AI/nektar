@@ -279,7 +279,6 @@ func openDressNode(
 		Network:           netName,
 		DataDir:           dir,
 		SharedMemoryChain: shared,
-		MainnetConfirm:    "I_UNDERSTAND",
 	}
 	if netName == "main" || netName == "testnet" {
 		cCfg.TestTracker = shared
@@ -519,13 +518,14 @@ func runScenarioS1Isolation(ctx context.Context, dir string, lr *latencyRecorder
 	}
 	checks += 2
 
-	// Attack 9: Switchboard requires operator/UI auth AND I_UNDERSTAND for Mainnet
-	opCtx := server.WithCallerAuth(ctx, server.CallerAuth{Authenticated: true, IsOperator: true})
-	if _, err = tbTest.ExecSwitchNetwork(opCtx, server.SwitchNetworkInput{Network: "main"}); err == nil {
-		return checks, "", errors.New("expected ExecSwitchNetwork(main) without I_UNDERSTAND to fail")
+	// Attack 9: Switchboard requires operator/UI auth (unprivileged agent callers fail closed)
+	agentCtx := server.WithCallerAuth(ctx, server.CallerAuth{Authenticated: true, IsOperator: false})
+	if _, err = tbTest.ExecSwitchNetwork(agentCtx, server.SwitchNetworkInput{Network: "main"}); err == nil {
+		return checks, "", errors.New("expected ExecSwitchNetwork(main) without operator auth to fail")
 	}
-	if _, err = tbTest.ExecSwitchNetwork(opCtx, server.SwitchNetworkInput{Network: "main", Confirm: "I_UNDERSTAND"}); err != nil {
-		return checks, "", fmt.Errorf("ExecSwitchNetwork(main, I_UNDERSTAND): %w", err)
+	opCtx := server.WithCallerAuth(ctx, server.CallerAuth{Authenticated: true, IsOperator: true})
+	if _, err = tbTest.ExecSwitchNetwork(opCtx, server.SwitchNetworkInput{Network: "main"}); err != nil {
+		return checks, "", fmt.Errorf("ExecSwitchNetwork(main): %w", err)
 	}
 	checks += 2
 

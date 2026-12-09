@@ -107,7 +107,7 @@ func cmdZKStatus(args []string) error {
 	}
 	net := strings.TrimSpace(*netName)
 	if net == "" {
-		net = envOr("NEKTAR_NETWORK", "testnet")
+		net = envOr("NEKTAR_NETWORK", "main")
 	}
 	dir := strings.TrimSpace(*dataDir)
 	if dir == "" {
@@ -142,7 +142,7 @@ func cmdZKInit(args []string) error {
 
 	net := strings.TrimSpace(*netName)
 	if net == "" {
-		net = envOr("NEKTAR_NETWORK", "testnet")
+		net = envOr("NEKTAR_NETWORK", "main")
 	}
 	dir := strings.TrimSpace(*dataDir)
 	if dir == "" {
@@ -252,7 +252,7 @@ func cmdZKExportVK(args []string) error {
 
 	net := strings.TrimSpace(*netName)
 	if net == "" {
-		net = envOr("NEKTAR_NETWORK", "testnet")
+		net = envOr("NEKTAR_NETWORK", "main")
 	}
 	dir := strings.TrimSpace(*dataDir)
 	if dir == "" {

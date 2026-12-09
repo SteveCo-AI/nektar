@@ -29,7 +29,6 @@
 
   let { s, live, pulse, marketEnabled, themePref, resolvedTheme, onChangeTheme, onRefresh, onToast, onConfirm, onOpenMetrics, onOpenWallet }: Props = $props()
 
-  let confirmMain = $state(false)
   let switchBusy = $state(false)
   let switchMsg = $state('')
   let backingUp = $state(false)
@@ -141,7 +140,6 @@
         `Update Mainnet limits to ${draftCedarConfig.maxPerDeal} sats/deal and ${draftCedarConfig.maxPerDay} sats/day?`
       )
       if (!ok) return
-      body.confirm = 'I_UNDERSTAND'
     }
     policyBusy = true
     try {
@@ -223,14 +221,10 @@
   })
 
   async function switchNet(target: 'main' | 'test') {
-    if (target === 'main' && !confirmMain) {
-      switchMsg = 'Check confirmation first'
-      return
-    }
     switchBusy = true
     switchMsg = ''
     try {
-      const res = await switchNetworkProfile(target, target === 'main' ? 'I_UNDERSTAND' : undefined)
+      const res = await switchNetworkProfile(target)
       if (!res || !res.ok) {
         switchMsg = res?.data?.error ?? 'Could not switch'
         return
@@ -553,10 +547,6 @@
           Switch to sandbox (:18430)
         </button>
       {:else}
-        <label class="chk">
-          <input type="checkbox" bind:checked={confirmMain} />
-          <span class="sm">Confirm real funds</span>
-        </label>
         <button type="button" class="btn-pri" disabled={switchBusy} onclick={() => void switchNet('main')}>
           Switch to live (:18420)
         </button>

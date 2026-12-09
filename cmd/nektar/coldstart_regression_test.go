@@ -35,25 +35,22 @@ func TestVerifyMissingJSONFailsClosed(t *testing.T) {
 
 func TestResolveEffectiveNetworkForDirIsolatesCustomDataDir(t *testing.T) {
 	t.Setenv("NEKTAR_NETWORK", "")
-	t.Setenv("NEKTAR_MAINNET_CONFIRM", "")
 	customDir := t.TempDir()
 	t.Setenv("NEKTAR_DATA_DIR", customDir)
 
-	if got := resolveEffectiveNetworkForDir("", customDir); got != "testnet" {
-		t.Fatalf("expected fresh isolated NEKTAR_DATA_DIR to default to testnet, got %q", got)
+	if got := resolveEffectiveNetworkForDir("", customDir); got != "main" {
+		t.Fatalf("expected fresh isolated NEKTAR_DATA_DIR to default to main, got %q", got)
 	}
 
-	// If the isolated data dir has its own NETWORK=main sentinel, respect it —
-	// but NEVER inherit MainnetConfirm from global ~/.nektar/active-profile.json!
-	if err := os.WriteFile(filepath.Join(customDir, "NETWORK"), []byte("main\n"), 0o600); err != nil {
+	// If the isolated data dir has its own NETWORK=testnet sentinel, respect it!
+	if err := os.WriteFile(filepath.Join(customDir, "NETWORK"), []byte("testnet\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolveEffectiveNetworkForDir("", customDir); got != "main" {
-		t.Fatalf("expected isolated data dir sentinel 'main' to be respected, got %q", got)
+	if got := resolveEffectiveNetworkForDir("", customDir); got != "testnet" {
+		t.Fatalf("expected isolated data dir sentinel 'testnet' to be respected, got %q", got)
 	}
-	cfg := buildChainConfigForRuntime("main", customDir)
-	if cfg.MainnetConfirm != "" {
-		t.Fatalf("expected isolated data dir to require explicit MainnetConfirm, got %q", cfg.MainnetConfirm)
+	if got := resolveEffectiveNetworkForDir("main", customDir); got != "main" {
+		t.Fatalf("expected explicit flag override 'main', got %q", got)
 	}
 }
 

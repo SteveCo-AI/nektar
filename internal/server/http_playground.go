@@ -79,6 +79,9 @@ type PlaygroundResult struct {
 	Grounded          bool                         `json:"grounded"`
 	Verdict           string                       `json:"verdict"`
 	Answer            string                       `json:"answer"`
+	LinkedAnswer      string                       `json:"linkedAnswer,omitempty"`
+	RefLinkedAnswer   string                       `json:"refLinkedAnswer,omitempty"`
+	Footer            string                       `json:"footer,omitempty"`
 	ReceiptToken      string                       `json:"receiptToken,omitempty"`
 	VerifyURL         string                       `json:"verifyUrl,omitempty"`
 	VerifiedSpans     []memory.VerifiedSpan        `json:"verifiedSpans,omitempty"`
@@ -182,9 +185,13 @@ func (tb *Toolbox) recallForPlayground(ctx context.Context, question, scope, not
 		return nil, nil, max(int64(1), time.Since(t0).Milliseconds()), err
 	}
 	boughtMap := buildBoughtProvenanceMap(tb.mem.DB())
+	queryTerms := extractPlaygroundQueryTerms(question)
 	filtered := make([]memory.RecalledFragment, 0, len(rawItems))
 	for _, item := range rawItems {
 		if isInternalSkillShard(item.Shard, item.Text) || strings.TrimSpace(item.Text) == "" {
+			continue
+		}
+		if len(queryTerms) > 0 && !playgroundFragmentMatchesTerms(queryTerms, item) {
 			continue
 		}
 		origin, _ := fragmentOriginAndPurchase(item.Shard, item.OriginTier, boughtMap)
@@ -197,6 +204,61 @@ func (tb *Toolbox) recallForPlayground(ctx context.Context, question, scope, not
 		filtered = append(filtered, item)
 	}
 	return filtered, boughtMap, max(int64(1), time.Since(t0).Milliseconds()), nil
+}
+
+var playgroundStopwords = map[string]bool{
+	"about": true, "after": true, "also": true, "and": true, "any": true, "are": true,
+	"before": true, "been": true, "being": true, "both": true, "but": true, "can": true,
+	"could": true, "did": true, "does": true, "done": true, "for": true, "from": true,
+	"get": true, "give": true, "had": true, "has": true, "have": true, "her": true,
+	"here": true, "him": true, "his": true, "how": true, "into": true, "its": true,
+	"just": true, "know": true, "let": true, "like": true, "may": true, "memories": true,
+	"memory": true, "more": true, "most": true, "not": true, "now": true, "off": true,
+	"one": true, "only": true, "our": true, "out": true, "over": true, "please": true,
+	"saved": true, "say": true, "see": true, "she": true, "should": true, "show": true,
+	"some": true, "tell": true, "than": true, "that": true, "the": true, "their": true,
+	"them": true, "then": true, "there": true, "these": true, "they": true, "this": true,
+	"those": true, "through": true, "too": true, "under": true, "use": true, "very": true,
+	"was": true, "were": true, "what": true, "when": true, "where": true, "which": true,
+	"while": true, "who": true, "why": true, "will": true, "with": true, "would": true,
+	"you": true, "your": true,
+}
+
+func extractPlaygroundQueryTerms(question string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() == 0 {
+			return
+		}
+		tok := cur.String()
+		cur.Reset()
+		if len(tok) < 3 || playgroundStopwords[tok] || seen[tok] {
+			return
+		}
+		seen[tok] = true
+		out = append(out, tok)
+	}
+	for _, r := range strings.ToLower(question) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			cur.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return out
+}
+
+func playgroundFragmentMatchesTerms(terms []string, item memory.RecalledFragment) bool {
+	haystack := strings.ToLower(item.Shard + " " + item.Path + " " + item.Text)
+	for _, tok := range terms {
+		if strings.Contains(haystack, tok) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildPlaygroundClaimsFromFragments(top []memory.RecalledFragment, overrideAnswer string) []reasoning.Claim {
@@ -403,6 +465,24 @@ func (tb *Toolbox) groundAndVerifyPlayground(ctx context.Context, opts playgroun
 		Detail: fmt.Sprintf("Signed %s… (%d cited)", shortStr(gaRes.ReceiptToken, 22), checked),
 	})
 
+	verifyURL := strings.TrimSpace(gaRes.VerifyURL)
+	if verifyURL == "" {
+		verifyURL = "/verify#" + url.PathEscape(gaRes.ReceiptToken)
+	}
+	rawSources := gaRes.Sources
+	if ver != nil && len(ver.Sources) > 0 {
+		rawSources = ver.Sources
+	}
+	if len(spans) == 0 && len(gaRes.VerifiedSpans) > 0 {
+		spans = gaRes.VerifiedSpans
+	}
+	linkedAnswer := memory.BuildLinkedAnswer(answer, spans, verifyURL)
+	refLinkedAnswer := memory.BuildReferenceLinkedAnswer(answer, spans, rawSources, verifyURL)
+	footer := gaRes.Footer
+	if footer == "" {
+		footer = fmt.Sprintf("receipt: %s\nverify: %s", gaRes.ReceiptToken, verifyURL)
+	}
+
 	return &PlaygroundResult{
 		OK:                true,
 		Mode:              opts.mode,
@@ -413,8 +493,11 @@ func (tb *Toolbox) groundAndVerifyPlayground(ctx context.Context, opts playgroun
 		Grounded:          true,
 		Verdict:           verdict,
 		Answer:            answer,
+		LinkedAnswer:      linkedAnswer,
+		RefLinkedAnswer:   refLinkedAnswer,
+		Footer:            footer,
 		ReceiptToken:      gaRes.ReceiptToken,
-		VerifyURL:         "/verify#" + url.PathEscape(gaRes.ReceiptToken),
+		VerifyURL:         verifyURL,
 		VerifiedSpans:     spans,
 		Sources:           cited,
 		CitationsChecked:  checked,

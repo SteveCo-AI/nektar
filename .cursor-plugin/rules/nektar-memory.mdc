@@ -1,0 +1,15 @@
+---
+description: Use Nektar provable encrypted memory (recall -> groundedAnswer -> receipt footer) for factual project and team knowledge.
+alwaysApply: true
+---
+
+# Nektar Provable Memory Protocol
+
+When the user asks a factual question that may be stored in local or shared memory, or asks you to remember/verify facts:
+
+1. **Recall first:** Call the `nektar` MCP tool `recall` before answering factual questions that could come from saved memory (omit `memory` to search across all readable memories).
+2. **Ground factual answers:** Route factual answers backed by recalled fragments through `groundedAnswer` citing verified fragments (`cites: [{shard, seq}]`).
+3. **Preserve the receipt footer verbatim (outside code blocks):**
+   `receipt: nektarr1.<token>` · [Verify receipt & history ↗](<verifyUrl>)
+4. **Honesty rule:** Never invent or alter a `nektarr1.*` receipt token. If nothing grounded is found, state honestly that the answer is ungrounded. Proofs establish **recorded + unaltered + derivable**, never objective truth.
+5. **Save durable facts:** When the user asks to remember decisions, policies, incidents, or preferences, call `remember` (private encrypted by default unless `public: true`).

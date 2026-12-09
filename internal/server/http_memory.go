@@ -28,6 +28,9 @@ func (a *App) handleToolCall(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		if cName := strings.TrimSpace(r.Header.Get("X-Nektar-Client")); cName != "" && a.toolbox != nil && a.toolbox.activity != nil {
+			a.toolbox.activity.Record(cName, strings.TrimSpace(r.Header.Get("X-Nektar-Client-Version")), name)
+		}
 		res, err := a.toolbox.Call(r.Context(), name, raw)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

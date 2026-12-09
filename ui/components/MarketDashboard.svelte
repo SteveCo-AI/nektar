@@ -251,17 +251,17 @@
   const shelfRows = $derived.by(() => {
     return notebooks
       .filter((nb) => {
-        const latest = latestByShard.get(nb.name)
+        const latest = latestByShard.get(nb.id)
         if (latest) return !isInternalToolRecord(latest)
-        const low = nb.name.toLowerCase()
+        const low = nb.id.toLowerCase()
         return low !== 'skills' && !low.startsWith('skills/')
       })
       .map((nb) => {
-        const listed = listedByShard.get(nb.name)
-        const latest = latestByShard.get(nb.name)
+        const listed = listedByShard.get(nb.id)
+        const latest = latestByShard.get(nb.id)
         const latestLevel = latest?.level ?? listed?.clearanceLevel ?? 0
         return {
-          shard: nb.name,
+          shard: nb.id,
           records: nb.count,
           sealed: nb.anchored,
           latestText: latest?.text ?? '',

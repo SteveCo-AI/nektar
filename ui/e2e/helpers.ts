@@ -42,8 +42,8 @@ export function attachPageGuard(page: Page): PageGuard {
       allowed.push({ match: urlSubstring, status })
     },
     assertClean() {
-      expect(errors, `Unexpected browser errors:\n${errors.join('\n')}`).toEqual([])
       expect(httpFailures, `Unexpected HTTP >= 400 responses:\n${httpFailures.join('\n')}`).toEqual([])
+      expect(errors, `Unexpected browser errors:\n${errors.join('\n')}`).toEqual([])
     }
   }
 }

@@ -56,10 +56,10 @@ test.describe('05 · Market Browse, My Packs, Hub Validation & Requests', () => 
     await expect(row).toBeVisible()
     await row.getByRole('button', { name: /Share/i }).click()
 
-    const editor = page.locator('.shelf-editor').first()
+    const editor = page.getByTestId('shelf-editor-deploy-checklist')
     await expect(editor).toBeVisible()
     await expect(editor.getByLabel('Visibility')).toHaveValue('0')
-    await editor.getByRole('button', { name: /Auto-generate safe teaser/i }).click()
+    await editor.locator('button', { hasText: /Auto-generate safe teaser/i }).click()
     await editor.getByLabel('Unlock price (sats)').fill('250')
     await editor.getByRole('button', { name: /Save & publish/i }).click()
     await expect(page.locator('.toast')).toContainText(/Published/i)
@@ -67,7 +67,7 @@ test.describe('05 · Market Browse, My Packs, Hub Validation & Requests', () => 
     // Edit listing -> must say "Updated" (not "Published")
     const listedRow = page.locator('.plain-row', { hasText: /deploy checklist/i }).first()
     await listedRow.getByRole('button', { name: /Edit listing/i }).click()
-    await page.locator('.shelf-editor').first().getByRole('button', { name: /Save & publish|Save changes/i }).click()
+    await page.getByTestId('shelf-editor-deploy-checklist').getByRole('button', { name: /Save & publish|Save changes/i }).click()
     await expect(page.locator('.toast')).toContainText(/Updated/i)
 
     // Unlist cleanly

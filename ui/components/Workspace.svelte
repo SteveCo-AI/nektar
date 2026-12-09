@@ -33,6 +33,7 @@
   import MarketDashboard from './MarketDashboard.svelte'
   import PlaygroundView from './PlaygroundView.svelte'
   import TelemetryDashboard from './TelemetryDashboard.svelte'
+  import AgentStatusStrip from './AgentStatusStrip.svelte'
 
   interface Props {
     s: State
@@ -44,6 +45,7 @@
     playgroundMemory?: string
     memoryDeepLink?: MemoryDeepLink | null
     marketEnabled: boolean
+    complianceMode?: boolean
     theme: ResolvedTheme
     notebookFilter: string
     queuedCount: number
@@ -79,6 +81,7 @@
     playgroundMemory = '',
     memoryDeepLink = null,
     marketEnabled,
+    complianceMode = false,
     theme,
     notebookFilter,
     queuedCount,
@@ -209,9 +212,9 @@
     const g1 = list.find((r) => r.token && r.zkTier === 'gear1_plonk')
     const g2 = list.find((r) => r.token && r.zkTier === 'gear2_groth16')
     return [
-      spv?.token ? { id: 'spv', label: 'Standard SPV', token: spv.token } : null,
-      s.zk?.enabled && g1?.token ? { id: 'g1', label: 'Gear 1 · PLONK (Exp)', token: g1.token } : null,
-      s.zk?.enabled && g2?.token ? { id: 'g2', label: 'Gear 2 · Groth16 (Exp)', token: g2.token } : null
+      spv?.token ? { id: 'spv', label: 'Latest receipt', token: spv.token } : null,
+      s.zk?.enabled && g1?.token ? { id: 'g1', label: 'Private ZK (PLONK · Exp)', token: g1.token } : null,
+      s.zk?.enabled && g2?.token ? { id: 'g2', label: 'Private ZK (Groth16 · Exp)', token: g2.token } : null
     ].filter((x): x is { id: string; label: string; token: string } => Boolean(x))
   })
 
@@ -1073,7 +1076,7 @@
           <circle cx="102" cy="18" r="7" fill="none" stroke="currentColor" stroke-width="1.6" />
         </svg>
         <strong>Drop a .receipt.json proof file here</strong>
-        <span>Verifies content integrity, Merkle inclusion, ZK attestations, and time-stamp offline.</span>
+        <span>Checks offline that the answer matches your saved memories and nothing was edited.</span>
       </button>
     {/if}
   </section>
@@ -1083,6 +1086,7 @@
       {s}
       {boxes}
       {anchoring}
+      {complianceMode}
       highlightShard={marketHighlightShard}
       onAnchorShard={(sh) => anchorShard(sh)}
       onOpenMemory={openMemoryInWorkspace}
@@ -1094,6 +1098,18 @@
     />
   </section>
 {:else}
+  {#if lens === 'memories'}
+    <AgentStatusStrip
+      clients={dockedApps}
+      {onOpenAppsSheet}
+      onOpenPlaygroundDocks={() => {
+        onPlaygroundTabChange?.('docks')
+        onSelectLens('playground')
+      }}
+      {onRefreshDock}
+      {onToast}
+    />
+  {/if}
   <div class="split">
     <section class="list-col" aria-label="Memories list">
       {#if lens === 'memories'}
@@ -1105,7 +1121,7 @@
             type="text"
             class="omni-in"
             bind:value={rememberText}
-            placeholder="Remember something…"
+            placeholder="Save a note, project rule, or fix for your agents…"
             disabled={rememberBusy}
           />
           <button
@@ -1113,7 +1129,7 @@
             class="omni-ico"
             class:on={rememberOptsOpen || rememberModality !== 'fact' || rememberLevel !== 0}
             onclick={() => (rememberOptsOpen = !rememberOptsOpen)}
-            title="Capture options (type, clearance, SLA)"
+            title="Capture options (type, visibility, deadline)"
             aria-label="Capture options"
             aria-expanded={rememberOptsOpen}
             data-testid="remember-options-toggle"
@@ -1169,10 +1185,10 @@
           {/if}
         </form>
 
-        {#if rememberOptsOpen || rememberText.trim().length > 0}
+        {#if rememberOptsOpen}
           <div class="sub-bar cap-opts" data-testid="remember-options-drawer">
             <label class="cap-lbl xs mut">
-              <span>Type</span>
+              <span>Kind</span>
               <select
                 id="remember-modality"
                 class="omni-lvl"
@@ -1181,12 +1197,12 @@
                 data-testid="remember-modality-select"
               >
                 <option value="fact">Fact</option>
-                <option value="hypothesis">Hypothesis</option>
-                <option value="obligation">Obligation</option>
+                <option value="hypothesis">Draft / Note</option>
+                <option value="obligation">Rule / Must-do</option>
               </select>
             </label>
             <label class="cap-lbl xs mut">
-              <span>Clearance</span>
+              <span>Visibility</span>
               <select
                 id="remember-clearance"
                 class="omni-lvl"
@@ -1205,8 +1221,8 @@
                 type="text"
                 class="sub-in mono"
                 bind:value={rememberSla}
-                placeholder="SLA deadline (e.g. Respond within 15m)…"
-                aria-label="SLA deadline"
+                placeholder="Optional deadline (e.g. before deploy)…"
+                aria-label="Rule deadline"
                 disabled={rememberBusy}
               />
             {/if}
@@ -1215,7 +1231,7 @@
 
         {#if !preCommitCheck.consistent && preCommitCheck.reason}
           <div class="precommit-warn" role="alert" data-testid="precommit-conflict-warn">
-            <strong class="amber xs">Ontology consistency check</strong>
+            <strong class="amber xs">Conflicts with an earlier memory</strong>
             <div class="pc-row xs">
               <span class="ink2">{preCommitCheck.reason}</span>
               {#if preCommitCheck.conflictingShard && preCommitCheck.conflictingSeq}
@@ -1428,7 +1444,7 @@
         {#if memFiltersOpen}
           <div class="sub-bar filters-drawer" data-testid="memories-filters-drawer">
             <label class="cap-lbl xs mut">
-              <span>Clearance</span>
+              <span>Visibility</span>
               <select
                 id="clearance-filter"
                 class="ob-sel"

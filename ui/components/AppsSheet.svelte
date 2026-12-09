@@ -145,11 +145,31 @@
     'gemini extensions install https://github.com/kryptokrates/nektar',
   ].join('\n')
 
-  const detected = $derived((info?.clients ?? []).filter((c) => c.detected || c.docked || c.health === 'skill_only'))
-  const others = $derived((info?.clients ?? []).filter((c) => !c.detected && !c.docked && c.health !== 'skill_only'))
+  const BUILDER_PRIORITY = ['claude', 'codex', 'openclaw', 'hermes', 'cursor', 'gemini', 'goose', 'cline', 'windsurf']
+  function sortBuilderClients(list: DockClient[]): DockClient[] {
+    return list.slice().sort((a, b) => {
+      const aLive = a.health === 'verified' ? 0 : a.docked ? 1 : 2
+      const bLive = b.health === 'verified' ? 0 : b.docked ? 1 : 2
+      if (aLive !== bLive) return aLive - bLive
+      const ar = BUILDER_PRIORITY.indexOf(a.id)
+      const br = BUILDER_PRIORITY.indexOf(b.id)
+      return (ar === -1 ? 99 : ar) - (br === -1 ? 99 : br)
+    })
+  }
+
+  const detected = $derived(
+    sortBuilderClients((info?.clients ?? []).filter((c) => c.detected || c.docked || c.health === 'skill_only'))
+  )
+  const others = $derived(
+    sortBuilderClients((info?.clients ?? []).filter((c) => !c.detected && !c.docked && c.health !== 'skill_only'))
+  )
   const repairCount = $derived(
     info?.needsRepairCount ?? detected.filter((c) => isWarningHealth(c.health)).length
   )
+
+  function quickPromptFor(label: string): string {
+    return `Use the nektar MCP tool to remember "My primary test command for this project is go test ./..." in memory "dev-notes", then call recall and groundedAnswer to verify it back to me.`
+  }
 </script>
 
 <div class="sheet-body">
@@ -239,6 +259,16 @@
             {/if}
           </div>
           <div class="row-acts">
+            {#if c.docked && !warn}
+              <button
+                type="button"
+                class="btn-ghost btn-sm"
+                title={`Copy a quick prompt to test Nektar inside ${c.label}`}
+                onclick={() => void copy(quickPromptFor(c.label), `${c.label} test prompt`)}
+              >
+                Copy prompt
+              </button>
+            {/if}
             {#if c.id === 'claude' && c.docked && c.oneClick && !c.pluginManaged}
               <button
                 type="button"

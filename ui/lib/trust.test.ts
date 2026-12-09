@@ -57,8 +57,8 @@ test('evaluateFourPointTrust produces clear 4-point verdicts for sealed, superse
   })
   assert.equal(sealed.length, 4)
   assert.ok(sealed.every((c) => c.status === 'pass'))
-  assert.match(sealed[0].summary, /checkpoint #12/)
-  assert.match(sealed[3].summary, /Internal clearance/)
+  assert.match(sealed[0].summary, /log #12/)
+  assert.match(sealed[3].summary, /Local visibility/)
 
   const staleAndRevoked = evaluateFourPointTrust({
     ok: false,

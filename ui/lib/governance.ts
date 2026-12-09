@@ -3,6 +3,93 @@ import type { CitedSource, FeedFragment, MemoryModality } from './types.ts'
 
 export type JurisdictionId = 'global' | 'eu_gdpr' | 'ch_finma' | 'us_soc2'
 
+export type BuilderPresetId = 'standard' | 'secret_safe' | 'strict_audit'
+
+export interface BuilderSafetyPreset {
+  id: BuilderPresetId
+  label: string
+  summary: string
+  piiScrubMode: 'redact' | 'block'
+  requireAnchored: boolean
+  deterministicRetrieval: boolean
+  strictGroundedProxy: boolean
+  maxPerDeal: number
+  maxPerDay: number
+  enableComplianceMode: boolean
+}
+
+export const BUILDER_PRESETS: readonly BuilderSafetyPreset[] = [
+  {
+    id: 'standard',
+    label: 'Standard',
+    summary: 'Auto-redacts secrets, keeps fast local recall, and caps pack spend at 250 sats.',
+    piiScrubMode: 'redact',
+    requireAnchored: false,
+    deterministicRetrieval: true,
+    strictGroundedProxy: false,
+    maxPerDeal: 250,
+    maxPerDay: 5000,
+    enableComplianceMode: false
+  },
+  {
+    id: 'secret_safe',
+    label: 'Secret-Safe',
+    summary: 'Hard-blocks API keys and PII from leaving your node, requires sealed packs, and pins retrieval.',
+    piiScrubMode: 'block',
+    requireAnchored: true,
+    deterministicRetrieval: true,
+    strictGroundedProxy: true,
+    maxPerDeal: 250,
+    maxPerDay: 2500,
+    enableComplianceMode: false
+  },
+  {
+    id: 'strict_audit',
+    label: 'Strict Audit',
+    summary: 'Enables compliance packs, strict grounded proxy, sealed-only rules, and full crypto inspector.',
+    piiScrubMode: 'block',
+    requireAnchored: true,
+    deterministicRetrieval: true,
+    strictGroundedProxy: true,
+    maxPerDeal: 250,
+    maxPerDay: 2500,
+    enableComplianceMode: true
+  }
+] as const
+
+export function getBuilderPreset(id: BuilderPresetId): BuilderSafetyPreset {
+  return BUILDER_PRESETS.find((p) => p.id === id) ?? BUILDER_PRESETS[0]
+}
+
+export function detectBuilderPreset(opts: {
+  piiScrubMode: 'redact' | 'block'
+  requireAnchored: boolean
+  strictGroundedProxy: boolean
+  complianceMode: boolean
+}): BuilderPresetId {
+  if (opts.complianceMode) return 'strict_audit'
+  if (opts.piiScrubMode === 'block' && opts.requireAnchored && opts.strictGroundedProxy) return 'secret_safe'
+  return 'standard'
+}
+
+const COMPLIANCE_MODE_KEY = 'nektar.complianceMode'
+
+export function readComplianceMode(): boolean {
+  if (typeof window === 'undefined') return false
+  try {
+    return window.localStorage.getItem(COMPLIANCE_MODE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function writeComplianceMode(enabled: boolean): void {
+  if (typeof window === 'undefined') return
+  try {
+    window.localStorage.setItem(COMPLIANCE_MODE_KEY, enabled ? '1' : '0')
+  } catch {}
+}
+
 export interface JurisdictionRulePack {
   id: JurisdictionId
   label: string
@@ -295,7 +382,7 @@ export function detectOntologyConflict(
         conflictingShard: frag.shard,
         conflictingSeq: frag.seq,
         conflictingText: frag.text,
-        reason: `Negation conflict with active memory ${frag.shard}#${frag.seq} (OWL 2 RL consistency check)`
+        reason: `Contradicts active memory ${frag.shard}#${frag.seq}. Update the existing note or save as Draft.`
       }
     }
 
@@ -315,7 +402,7 @@ export function detectOntologyConflict(
           conflictingShard: frag.shard,
           conflictingSeq: frag.seq,
           conflictingText: frag.text,
-          reason: `Numeric/schedule contradiction (${differing}) vs active ${frag.shard}#${frag.seq} — use Correct on the existing claim or mark as Hypothesis.`
+          reason: `Conflicts with ${frag.shard}#${frag.seq} (${differing}). Update the existing note or save as Draft.`
         }
       }
     }
@@ -432,8 +519,8 @@ export function buildDerivationSteps(
 }
 
 export function modalityLabel(modality?: MemoryModality): string {
-  if (modality === 'hypothesis') return 'Hypothesis'
-  if (modality === 'obligation') return 'Obligation · SLA'
+  if (modality === 'hypothesis') return 'Draft'
+  if (modality === 'obligation') return 'Rule'
   return 'Fact'
 }
 

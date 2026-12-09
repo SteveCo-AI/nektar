@@ -1,12 +1,16 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  BUILDER_PRESETS,
   buildAutomatonTrace,
   buildDerivationSteps,
   computeCombinedPolicyHash,
+  detectBuilderPreset,
   detectOntologyConflict,
   detectPolicyConflicts,
   evaluateGovernanceGate,
+  getBuilderPreset,
+  modalityLabel,
   projectFragmentsAtBlock,
   type GovernanceRuntimeConfig
 } from './governance.ts'
@@ -172,4 +176,24 @@ test('projectFragmentsAtBlock restores retracted memories when scrubbing before 
   const at894129 = projectFragmentsAtBlock(frags, 894129)
   assert.equal(at894129.length, 2)
   assert.equal(at894129[0].retracted, true)
+})
+
+test('builder safety presets and modality labels stay aligned for developer UX', () => {
+  assert.equal(BUILDER_PRESETS.length, 3)
+  assert.equal(getBuilderPreset('secret_safe').piiScrubMode, 'block')
+  assert.equal(
+    detectBuilderPreset({ piiScrubMode: 'redact', requireAnchored: false, strictGroundedProxy: false, complianceMode: false }),
+    'standard'
+  )
+  assert.equal(
+    detectBuilderPreset({ piiScrubMode: 'block', requireAnchored: true, strictGroundedProxy: true, complianceMode: false }),
+    'secret_safe'
+  )
+  assert.equal(
+    detectBuilderPreset({ piiScrubMode: 'redact', requireAnchored: false, strictGroundedProxy: false, complianceMode: true }),
+    'strict_audit'
+  )
+  assert.equal(modalityLabel('hypothesis'), 'Draft')
+  assert.equal(modalityLabel('obligation'), 'Rule')
+  assert.equal(modalityLabel('fact'), 'Fact')
 })

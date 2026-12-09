@@ -33,6 +33,7 @@
     s: State
     boxes: BoxCatalogItem[]
     anchoring: boolean
+    complianceMode?: boolean
     highlightShard?: string
     onAnchorShard: (shard: string) => Promise<void>
     onOpenMemory: (shard: string, seq?: number) => void
@@ -47,6 +48,7 @@
     s,
     boxes,
     anchoring,
+    complianceMode = false,
     highlightShard = '',
     onAnchorShard,
     onOpenMemory,
@@ -264,7 +266,7 @@
           listed: Boolean(listed && listed.active !== false),
           listing: listed ?? null,
           clearanceLevel: latestLevel,
-          jurisdiction: listed?.jurisdiction ?? 'eu_gdpr'
+          jurisdiction: listed?.jurisdiction ?? 'global'
         }
       })
   })
@@ -555,7 +557,7 @@
     editQueryPrice = String(listing?.queryPriceSats ?? 15)
     editRights = normalizeRightsOption(listing?.usageRights)
     editFreshness = normalizeFreshnessOption(listing?.freshnessClass)
-    editJurisdiction = listing?.jurisdiction ?? 'eu_gdpr'
+    editJurisdiction = listing?.jurisdiction ?? 'global'
     editClearance = listing?.clearanceLevel ?? latest?.level ?? 25
     editDomains = (listing?.domains ?? [shard]).join(', ')
     editDescription = listing?.description ?? firstLine(latest?.text ?? '', 120)
@@ -662,7 +664,7 @@
         class:active={mainTab === 'discover'}
         onclick={() => (mainTab = 'discover')}
       >
-        Discover <span class="tab-n mono num">{networkOffers.length + boxes.length}</span>
+        Browse <span class="tab-n mono num">{networkOffers.length + boxes.length}</span>
       </button>
       <button
         type="button"
@@ -671,7 +673,7 @@
         class:active={mainTab === 'bounties'}
         onclick={() => (mainTab = 'bounties')}
       >
-        Bounties <span class="tab-n mono num">{claimableList.length + openWants.length}</span>
+        Requests <span class="tab-n mono num">{claimableList.length + openWants.length}</span>
       </button>
       <button
         type="button"
@@ -680,7 +682,7 @@
         class:active={mainTab === 'shelf'}
         onclick={() => (mainTab = 'shelf')}
       >
-        My Shelf <span class="tab-n mono num">{shelfRows.filter((r) => r.listed).length}/{shelfRows.length}</span>
+        My Packs <span class="tab-n mono num">{shelfRows.filter((r) => r.listed).length}/{shelfRows.length}</span>
       </button>
       <button
         type="button"
@@ -689,7 +691,7 @@
         class:active={mainTab === 'settlements'}
         onclick={() => (mainTab = 'settlements')}
       >
-        Settlements <span class="tab-n mono num">{deals.length}</span>
+        History <span class="tab-n mono num">{deals.length}</span>
       </button>
     </div>
 
@@ -700,9 +702,9 @@
         class:warn={policyConflicts.length > 0}
         onclick={onOpenPolicySettings}
         data-testid="market-governance-summary"
-        title="Open Governance & PolicyDAG settings"
+        title="Open agent guardrails & spend limits"
       >
-        <span>Rules</span>
+        <span>Limits</span>
         <span class="mut2">·</span>
         {#if policyConflicts.length > 0}
           <span class="bad">{policyConflicts.length} {policyConflicts.length === 1 ? 'alert' : 'alerts'}</span>
@@ -712,7 +714,7 @@
       </button>
 
       <button type="button" class="hdr-btn" onclick={() => (postReqOpen = !postReqOpen)}>
-        + Post bounty
+        + Ask network
       </button>
       <button type="button" class="hdr-btn" onclick={() => (addHubOpen = !addHubOpen)}>
         + Add hub
@@ -769,17 +771,17 @@
             type="search"
             class="in-search"
             bind:value={search}
-            placeholder="Filter capsules, domains, jurisdictions, or WASM boxes…"
+            placeholder="Search memory packs, skills, or WASM tools…"
             aria-label="Filter market offers"
           />
           <div class="seg" role="group" aria-label="Filter asset type">
             <button type="button" class:on={discoverKind === 'all'} onclick={() => (discoverKind = 'all')}>All</button>
-            <button type="button" class:on={discoverKind === 'capsules'} onclick={() => (discoverKind = 'capsules')}>Capsules</button>
-            <button type="button" class:on={discoverKind === 'boxes'} onclick={() => (discoverKind = 'boxes')}>WASM Boxes</button>
+            <button type="button" class:on={discoverKind === 'capsules'} onclick={() => (discoverKind = 'capsules')}>Packs</button>
+            <button type="button" class:on={discoverKind === 'boxes'} onclick={() => (discoverKind = 'boxes')}>Tools</button>
           </div>
           <label class="chk xs">
             <input type="checkbox" bind:checked={compliantOnly} />
-            <span>Permitted only</span>
+            <span>Within limits</span>
           </label>
         </div>
 
@@ -805,11 +807,16 @@
               </div>
               <div class="or-meta xs">
                 <span class="ink2">{offer.domain}</span>
-                <span class="mut2">·</span>
-                <span class="mut">{getJurisdictionPack(offer.jurisdiction ?? 'global').label}</span>
+                {#if complianceMode}
+                  <span class="mut2">·</span>
+                  <span class="mut">{getJurisdictionPack(offer.jurisdiction ?? 'global').label}</span>
+                {:else}
+                  <span class="mut2">·</span>
+                  <span class="mut">{offer.sellerHandle}</span>
+                {/if}
                 <span class="mut2">·</span>
                 <span class:ok={!denied} class:bad={denied}>
-                  {denied ? 'Blocked' : 'Permitted'}
+                  {denied ? 'Over limit' : offer.sealed ? 'Verified' : 'Ready'}
                 </span>
               </div>
             </button>
@@ -883,17 +890,17 @@
           <aside class="box-inspector" data-testid={`box-inspector-${inspectedBox.name}`}>
             <header class="bi-hd">
               <div class="bi-top">
-                <span class="amber mono xs">Deterministic WASM Box · HTTP 402</span>
-                <strong class="mono num">{fmtSats(inspectedBox.callPriceSats)} sats / call</strong>
+                <span class="amber mono xs">Sandboxed WASM Tool · Pay per run</span>
+                <strong class="mono num">{fmtSats(inspectedBox.callPriceSats)} sats / run</strong>
               </div>
               <h3>{inspectedBox.name}</h3>
               <div class="xs mut mono">
-                v{inspectedBox.version} · {inspectedBox.executionMode} · commit {shortSha(inspectedBox.commitHash)}
+                v{inspectedBox.version} · {inspectedBox.executionMode} · {shortSha(inspectedBox.commitHash)}
               </div>
             </header>
 
             <form class="bi-body" onsubmit={invokeBox}>
-              <label class="xs mut" for="box-json-in">JSON input payload (0-sat pre-pay schema check)</label>
+              <label class="xs mut" for="box-json-in">JSON input (schema checked before paying)</label>
               <textarea
                 id="box-json-in"
                 class="mono box-area"
@@ -907,15 +914,15 @@
 
               <button type="submit" class="btn-pri" disabled={boxBusy}>
                 {boxBusy
-                  ? 'Executing in wazero sandbox…'
+                  ? 'Running in WASM sandbox…'
                   : brc100Gate.allowed
-                    ? `Execute & mint nektarx1 receipt (${fmtSats(inspectedBox.callPriceSats)}s)`
-                    : 'Connect BRC-100 to call box'}
+                    ? `Run tool (${fmtSats(inspectedBox.callPriceSats)}s)`
+                    : 'Connect wallet to run tool'}
               </button>
 
               {#if boxResult}
                 <div class="box-out" data-testid="box-execution-result">
-                  <div class="xs mono ok">Verified execution · -{fmtSats(boxResult.paidSats ?? 0)}s</div>
+                  <div class="xs mono ok">Verified run · -{fmtSats(boxResult.paidSats ?? 0)}s</div>
                   {#if boxResult.output}
                     <pre class="mono xs">{boxResult.output}</pre>
                   {/if}
@@ -925,7 +932,7 @@
                       class="hdr-btn"
                       onclick={() => boxResult?.token && onInspectReceipt(boxResult.token)}
                     >
-                      Inspect nektarx1 receipt in Verify →
+                      Inspect execution proof →
                     </button>
                   {/if}
                 </div>
@@ -933,7 +940,7 @@
             </form>
           </aside>
         {:else}
-          <div class="empty-box xs mut">Select a capsule or WASM box to inspect its cryptographic contract.</div>
+          <div class="empty-box xs mut">Select a memory pack or WASM tool to inspect its preview and proof.</div>
         {/if}
       </section>
     </div>
@@ -1040,12 +1047,12 @@
       </section>
     </div>
 
-  <!-- TAB 3: MY SHELF (Publishing with Clearance + Jurisdiction) -->
+  <!-- TAB 3: MY PACKS (Share local memories) -->
   {:else if mainTab === 'shelf'}
     <div class="tab-scroll" data-testid="market-shelf-tab">
       <div class="sec-hd">
-        <h3>My knowledge shelf</h3>
-        <span class="xs mut mono">Set clearance, jurisdiction &amp; pricing before publishing</span>
+        <h3>My memory packs</h3>
+        <span class="xs mut">Share verified notebooks with other builders and earn sats per unlock</span>
       </div>
 
       {#each shelfRows as row (row.shard)}
@@ -1056,14 +1063,16 @@
                 {prettyMemoryName(row.shard)}
               </button>
               <span class="xs mono" class:ok={row.listed} class:mut={!row.listed}>
-                {row.listed ? 'Listed on Market' : 'Private local'}
+                {row.listed ? 'Shared on Market' : 'Local only'}
               </span>
             </div>
             <div class="xs mut">
-              {row.records} {row.records === 1 ? 'record' : 'records'}
-              · {row.sealed ? 'Sealed' : 'Unsealed draft'}
+              {row.records} {row.records === 1 ? 'note' : 'notes'}
+              · {row.sealed ? 'Verified' : 'Local draft'}
               · {clearanceTierForLevel(row.clearanceLevel).label}
-              · {getJurisdictionPack(row.jurisdiction).label}
+              {#if complianceMode}
+                · {getJurisdictionPack(row.jurisdiction).label}
+              {/if}
               {#if row.listing?.priceSats}
                 · <span class="mono num ink2">{fmtSats(row.listing.priceSats)}s</span>
               {/if}
@@ -1076,7 +1085,7 @@
               </button>
             {/if}
             <button type="button" class="hdr-btn" onclick={() => openShelfEdit(row.shard)}>
-              {row.listed ? 'Edit terms' : 'Publish…'}
+              {row.listed ? 'Edit listing' : 'Share…'}
             </button>
             {#if row.listed}
               <button
@@ -1085,7 +1094,7 @@
                 disabled={shelfBusyShard === row.shard}
                 onclick={() => unpublishListing(row.shard)}
               >
-                Unpublish
+                Unlist
               </button>
             {/if}
           </div>
@@ -1095,23 +1104,15 @@
           <div class="shelf-editor" data-testid={`shelf-editor-${row.shard}`}>
             <div class="se-grid">
               <label class="se-field xs">
-                <span class="mut">Spot price (sats)</span>
+                <span class="mut">Unlock price (sats)</span>
                 <input type="number" class="in-text mono num" bind:value={editPrice} min="10" />
               </label>
               <label class="se-field xs">
-                <span class="mut">HTTP 402 probe (sats)</span>
+                <span class="mut">Test question price (sats)</span>
                 <input type="number" class="in-text mono num" bind:value={editQueryPrice} min="0" />
               </label>
               <label class="se-field xs">
-                <span class="mut">Jurisdiction scope</span>
-                <select class="in-text" bind:value={editJurisdiction}>
-                  {#each JURISDICTION_PACKS as jp (jp.id)}
-                    <option value={jp.id}>{jp.label}</option>
-                  {/each}
-                </select>
-              </label>
-              <label class="se-field xs">
-                <span class="mut">Clearance tier</span>
+                <span class="mut">Visibility</span>
                 <select class="in-text" bind:value={editClearance}>
                   {#each CLEARANCE_TIERS as ct (ct.id)}
                     <option value={ct.level}>{ct.label}</option>
@@ -1119,20 +1120,30 @@
                 </select>
               </label>
               <label class="se-field xs">
-                <span class="mut">Usage rights</span>
+                <span class="mut">Reuse rights</span>
                 <select class="in-text" bind:value={editRights}>
-                  <option value="inference_only">Inference only</option>
-                  <option value="distill_resellable">Distill &amp; resell</option>
+                  <option value="inference_only">Agent use only</option>
+                  <option value="distill_resellable">Distill &amp; reshare</option>
                 </select>
               </label>
               <label class="se-field xs">
                 <span class="mut">Freshness</span>
                 <select class="in-text" bind:value={editFreshness}>
-                  <option value="ephemeral">Ephemeral</option>
+                  <option value="ephemeral">Short-lived</option>
                   <option value="versioned">Versioned</option>
                   <option value="evergreen">Evergreen</option>
                 </select>
               </label>
+              {#if complianceMode}
+                <label class="se-field xs">
+                  <span class="mut">Jurisdiction scope</span>
+                  <select class="in-text" bind:value={editJurisdiction}>
+                    {#each JURISDICTION_PACKS as jp (jp.id)}
+                      <option value={jp.id}>{jp.label}</option>
+                    {/each}
+                  </select>
+                </label>
+              {/if}
             </div>
 
             <label class="se-field xs">
@@ -1190,11 +1201,11 @@
 
       <section class="panel-sec">
         <div class="sec-hd">
-          <h3>Settled deals</h3>
-          <span class="xs mut mono">SPV-anchored transfers</span>
+          <h3>Pack &amp; tool history</h3>
+          <span class="xs mut mono">Verified transfers</span>
         </div>
         {#if deals.length === 0}
-          <p class="xs mut">No settled deals yet. Unlock a capsule in Discover or fulfill a bounty.</p>
+          <p class="xs mut">No pack unlocks or tool runs yet. Browse packs in Browse or post a request.</p>
         {:else}
           {#each deals as d (d.id)}
             <div class="plain-row">

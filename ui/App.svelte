@@ -23,6 +23,8 @@
   } from './lib/theme'
   import './lib/appTheme.css'
   import { buildAppCommands, createAppEventSource, decideApprovalAction, forgetMemoryAction } from './lib/appActions'
+  import { readComplianceMode, writeComplianceMode } from './lib/governance'
+  import { isDockLiveState } from './lib/playground'
   import AuthGate from './components/AuthGate.svelte'
   import HeaderBar from './components/HeaderBar.svelte'
   import Workspace from './components/Workspace.svelte'
@@ -35,6 +37,12 @@
   const initialTheme = initTheme()
   let themePref = $state<ThemePreference>(initialTheme.pref)
   let resolvedTheme = $state<ResolvedTheme>(initialTheme.resolved)
+  let complianceMode = $state<boolean>(readComplianceMode())
+
+  function setComplianceMode(next: boolean) {
+    complianceMode = next
+    writeComplianceMode(next)
+  }
 
   function setThemePref(next: ThemePreference) {
     themePref = next
@@ -407,8 +415,10 @@
     }
   }
 
+  const liveAgentCount = $derived(dockedApps.filter((c) => isDockLiveState(c)).length)
+
   const sheetTitle = $derived(
-    sheet === 'apps' ? 'AI apps' : sheet === 'wallet' ? 'Wallet & limits' : sheet === 'settings' ? 'Settings' : ''
+    sheet === 'apps' ? 'Connected agents' : sheet === 'wallet' ? 'Wallet & limits' : sheet === 'settings' ? 'Settings' : ''
   )
 
   onMount(() => {
@@ -484,6 +494,7 @@
       {sheet}
       {marketEnabled}
       {live}
+      {liveAgentCount}
       {undockedCount}
       brc100={s.treasury.brc100}
       {brcBusy}
@@ -532,6 +543,7 @@
         {playgroundMemory}
         {memoryDeepLink}
         {marketEnabled}
+        {complianceMode}
         theme={resolvedTheme}
         {notebookFilter}
         {queuedCount}
@@ -610,6 +622,8 @@
             {live}
             {pulse}
             {marketEnabled}
+            {complianceMode}
+            onChangeComplianceMode={setComplianceMode}
             {themePref}
             {resolvedTheme}
             onChangeTheme={setThemePref}

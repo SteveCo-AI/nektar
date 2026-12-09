@@ -151,11 +151,11 @@
 
       <div class="ins-states mono xs">
         {#if stateMode === 'unlocked'}
-          <span class="ok">Unlocked · SPV verified</span>
+          <span class="ok">Unlocked · Verified</span>
         {:else if stateMode === 'probed'}
-          <span class="amber">Sample probed · Encrypted</span>
+          <span class="amber">Sample tested · Locked</span>
         {:else}
-          <span class="mut">Encrypted capsule · metadata verified</span>
+          <span class="mut">Encrypted pack · Metadata verified</span>
         {/if}
       </div>
 
@@ -272,7 +272,7 @@
         data-testid="offer-details-toggle"
         onclick={() => (detailsOpen = !detailsOpen)}
       >
-        <span class="td-title">Governance &amp; proof details</span>
+        <span class="td-title">Cryptographic &amp; policy details</span>
         <span class="xs mut">{detailsOpen ? 'Hide ▾' : 'Show ▸'}</span>
       </button>
 
@@ -415,26 +415,26 @@
       <div class="brc-foot-gate" data-testid="inspector-brc100-gate">
         <div class="bfg-hd xs">
           <strong class="amber">
-            {brc100Code === 'BRC100_NETWORK_MISMATCH' ? 'BRC-100 network mismatch' : 'BRC-100 signing required'}
+            {brc100Code === 'BRC100_NETWORK_MISMATCH' ? 'Wallet network mismatch' : 'Wallet needed to unlock'}
           </strong>
           {#if outOfPolicy}
-            <span class="bad mono ml-auto">Blocked by PolicyDAG</span>
+            <span class="bad mono ml-auto">Over guardrails</span>
           {/if}
         </div>
         <p class="xs mut m0">
-          {brc100Reason || 'Browse and inspect contracts freely. Connect BRC-100 Desktop Wallet to sign probes or unlock.'}
+          {brc100Reason || 'Browse and inspect previews freely. Connect your BSV Desktop wallet to test or unlock packs.'}
         </p>
         <button type="button" class="btn-pri full-btn" onclick={onOpenWalletSheet}>
-          Connect BRC-100 wallet
+          Connect wallet
         </button>
       </div>
     {:else}
-      {#if offer.zkPrivateBuySupported !== false}
+      {#if zkStatus?.enabled && offer.zkPrivateBuySupported !== false}
         <label class="zk-buy-toggle xs" data-testid="private-zk-buy-toggle">
           <input type="checkbox" bind:checked={usePrivateZk} />
           <span>
-            <strong>Private Zero-Knowledge clearance</strong>
-            <span class="mut"> · Prove eligibility against recursive ZKRoot without revealing exact tier</span>
+            <strong>Private ZK unlock</strong>
+            <span class="mut"> · Hide your access tier with a zero-knowledge proof</span>
           </span>
         </label>
       {/if}
@@ -442,9 +442,9 @@
       {#if needsOverride || outOfPolicy}
         <div class="cedar-gate" role="alert" data-testid="inspector-cedar-gate">
           <div class="cg-head xs">
-            <strong class="bad">Blocked by Cedar ∧ PolicyDAG</strong>
+            <strong class="bad">Blocked by your guardrails</strong>
             <button type="button" class="link-btn amber xs ml-auto" onclick={onOpenPolicySettings}>
-              Edit governance →
+              Edit limits →
             </button>
           </div>
           <div class="it-foot">

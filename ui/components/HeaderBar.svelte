@@ -8,6 +8,7 @@
     sheet: UtilitySheet
     marketEnabled: boolean
     live: boolean
+    liveAgentCount?: number
     undockedCount: number
     brc100?: Brc100WalletState
     brcBusy?: boolean
@@ -24,6 +25,7 @@
     sheet,
     marketEnabled,
     live,
+    liveAgentCount = 0,
     undockedCount,
     brc100,
     brcBusy = false,
@@ -40,12 +42,12 @@
   const readOnlySats = $derived(brc100?.readOnlySats ?? 0)
   const brcTitle = $derived.by(() => {
     if (walletConnected && networkMatched) {
-      return `BRC-100 connected (${brc100?.provider ?? 'BSV Desktop'} · ${fmtCompactSats(readOnlySats)}s) — click to disconnect`
+      return `Wallet connected (${brc100?.provider ?? 'BSV Desktop'} · ${fmtCompactSats(readOnlySats)}s). Click to disconnect`
     }
     if (walletConnected) {
-      return 'BRC-100 network mismatch — click to disconnect'
+      return 'Wallet network mismatch. Click to disconnect'
     }
-    return 'BRC-100 disconnected — click to connect'
+    return 'Wallet disconnected. Click to connect for paid packs and sealing'
   })
 
   const tabs = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
@@ -126,20 +128,19 @@
 
       <button
         type="button"
-        class="ico-btn"
+        class="agents-btn"
         class:on={sheet === 'apps'}
         onclick={() => onToggleSheet(sheet === 'apps' ? 'none' : 'apps')}
-        aria-label="AI apps"
-        title={undockedCount > 0 ? `Connected AI apps (${undockedCount} available)` : 'Connected AI apps'}
+        aria-label="Connected agents"
+        title={undockedCount > 0 ? `Connected AI agents (${undockedCount} ready to connect)` : 'Connected AI agents'}
+        data-testid="header-agents-btn"
       >
-        <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
-          <rect x="4" y="4" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
-          <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.7" />
-        </svg>
-        {#if undockedCount > 0}
-          <span class="ico-dot" aria-hidden="true"></span>
+        <span class="ag-dot" class:live={liveAgentCount > 0} class:pending={liveAgentCount === 0 && undockedCount > 0} aria-hidden="true"></span>
+        <span>Agents</span>
+        {#if liveAgentCount > 0}
+          <span class="ag-count">{liveAgentCount}</span>
+        {:else if undockedCount > 0}
+          <span class="ag-count pending">+{undockedCount}</span>
         {/if}
       </button>
 
@@ -345,6 +346,53 @@
       transform: scale(0.8);
       opacity: 0.45;
     }
+  }
+  .agents-btn {
+    height: 32px;
+    padding: 0 0.62rem;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    color: var(--ink2);
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .agents-btn:hover {
+    border-color: var(--line2);
+    color: var(--ink);
+  }
+  .agents-btn.on {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  .ag-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--mut2);
+    flex-shrink: 0;
+  }
+  .ag-dot.live {
+    background: var(--ok);
+  }
+  .ag-dot.pending {
+    background: var(--amber);
+  }
+  .ag-count {
+    font-size: 12px;
+    color: var(--ok);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+  }
+  .ag-count.pending {
+    color: var(--amber);
   }
   .ico-btn {
     position: relative;

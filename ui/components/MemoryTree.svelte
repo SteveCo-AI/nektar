@@ -724,18 +724,26 @@
       <div class="tp-status">
         {#if fact.retracted}
           <span class="bad" data-testid="memory-retracted-badge">
-            Retracted{#if fact.retractedAtBlock} · Block #{fact.retractedAtBlock.toLocaleString()}{/if}
+            Outdated{#if fact.retractedAtBlock} · Block #{fact.retractedAtBlock.toLocaleString()}{/if}
           </span>
         {:else if isSealed}
-          <span class="ok">Sealed</span>
+          <span class="ok">Verified on-chain</span>
         {:else}
-          <span class="amber">Local draft</span>
+          <span class="amber">Saved locally</span>
         {/if}
         <span class="mut">·</span>
         <span class={fact.level >= 50 ? 'amber' : 'mut'} data-testid="memory-clearance-label">{clearanceTier.label}</span>
         {#if fact.modality && fact.modality !== 'fact'}
           <span class="mut">·</span>
           <span class="amber" data-testid="memory-modality-label">{modalityLabel(fact.modality)}</span>
+        {/if}
+        {#if links.writtenBy}
+          <span class="mut">·</span>
+          <span class="mut">Saved by {links.writtenBy}</span>
+        {/if}
+        {#if links.recalledBy.length > 0}
+          <span class="mut">·</span>
+          <span class="mut">Used by {links.recalledBy.slice(0, 2).join(', ')}</span>
         {/if}
       </div>
     </div>
@@ -1548,12 +1556,12 @@
             <dt>Quorum</dt>
             <dd>{fact.quorumRequired}-of-{Math.max(fact.quorumRequired, s.governance?.quorumTotal ?? 3)}</dd>
           {/if}
-          <dt>Clearance</dt>
+          <dt>Visibility</dt>
           <dd>{clearanceTier.label} (L{fact.level}) · {fact.envelopeScheme || 'plaintext-spv'}</dd>
           <dt>Key epoch</dt>
           <dd>Epoch #{fact.keyEpoch ?? 3} · {fact.aorgKind || 'episode'}</dd>
           {#if links.writtenBy || links.recalledBy.length > 0}
-            <dt>AI trace</dt>
+            <dt>Agent trace</dt>
             <dd>
               {links.writtenBy ? `Saved by ${links.writtenBy}` : ''}
               {links.writtenBy && links.recalledBy.length > 0 ? ' · ' : ''}
@@ -1570,11 +1578,11 @@
               disabled={retractBusy}
               onclick={() => void retractMemory()}
             >
-              {retractBusy ? 'Retracting…' : 'Retract (preserve historical proofs)'}
+              {retractBusy ? 'Updating…' : 'Mark outdated (keeps history)'}
             </button>
             <span class="mut2 xs" aria-hidden="true">·</span>
           {:else}
-            <span class="xs mut mono">Tombstoned at Block #{fact.retractedAtBlock ?? '—'} · prior proofs intact</span>
+            <span class="xs mut mono">Marked outdated at Block #{fact.retractedAtBlock ?? 'latest'} · old proofs stay valid</span>
             <span class="mut2 xs" aria-hidden="true">·</span>
           {/if}
           {#if !shredConfirm}
@@ -1585,10 +1593,10 @@
               disabled={retractBusy}
               onclick={() => (shredConfirm = true)}
             >
-              Shred key (GDPR)
+              Permanently wipe key
             </button>
           {:else}
-            <span class="xs bad">Permanently destroy local key?</span>
+            <span class="xs bad">Destroy local decryption key forever?</span>
             <button
               type="button"
               class="danger-link"
@@ -1596,7 +1604,7 @@
               disabled={retractBusy}
               onclick={() => void shredMemoryGdpr()}
             >
-              Confirm shred
+              Confirm wipe
             </button>
             <button type="button" class="text-act" onclick={() => (shredConfirm = false)}>Cancel</button>
           {/if}

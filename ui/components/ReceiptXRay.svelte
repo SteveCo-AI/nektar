@@ -69,10 +69,10 @@
   const hasWarnOrFail = $derived(trustChecks.some((c) => c.status !== 'pass') || activeData.verdict !== 'green')
 
   const proofTypeLabel = $derived.by(() => {
-    if (isBox) return 'WASM Box Execution'
-    if (trust?.zkClearanceHidden || trust?.proofMode === 'zk_private') return 'Private ZK · Clearance Hidden'
-    if (trust?.proofMode === 'formal_derivation' || trust?.proofMode === 'derivation') return 'Formal Derivation'
-    return 'Verbatim Citation'
+    if (isBox) return 'Sandboxed Tool Run'
+    if (trust?.zkClearanceHidden || trust?.proofMode === 'zk_private') return 'Private ZK Proof'
+    if (trust?.proofMode === 'formal_derivation' || trust?.proofMode === 'derivation') return 'Derived by Rules'
+    return 'Direct Quote'
   })
 
   const historicalCheckBlocks = $derived.by(() => {
@@ -127,22 +127,22 @@
   const okHeadline = $derived(
     isBox
       ? activeData.verdict === 'green'
-        ? 'OK · Verified tool output'
+        ? 'Verified · Sandboxed tool output'
         : 'Verification failed'
       : trust?.keyStatus === 'revoked'
         ? 'Rejected · Signing key revoked'
         : trust?.clearanceSatisfied === false
-          ? 'Blocked · Insufficient clearance'
+          ? 'Blocked · Private memory lock'
           : zkAtt && !zkAtt.policyAllowed
-            ? 'Blocked by ZK audit gate'
+            ? 'Blocked by safety rule'
             : activeData.verdict === 'green'
               ? trust?.verifiedAsOfBlock
-                ? `OK · Valid as of Block #${trust.verifiedAsOfBlock.toLocaleString()}`
-                : 'OK · Verified & unaltered'
+                ? `Verified as of Block #${trust.verifiedAsOfBlock.toLocaleString()}`
+                : 'Verified · Matches saved memories'
               : activeData.verdict === 'amber'
                 ? hasBroadcastAnchor
-                  ? 'Signed · Confirming seal'
-                  : 'OK · Signed locally'
+                  ? 'Signed · Confirming on-chain'
+                  : 'Saved locally · Not yet sealed'
                 : 'Integrity check failed'
   )
 
@@ -478,7 +478,7 @@
         data-testid="verify-details-toggle"
         onclick={() => (showProof = !showProof)}
       >
-        {showProof ? 'Hide verification details ▾' : 'Verification & proof details ▸'}
+        {showProof ? 'Hide cryptographic proof ▾' : 'Show cryptographic proof ▸'}
       </button>
     </div>
     <p class="honesty">

@@ -18,31 +18,31 @@ export const CLEARANCE_TIERS: readonly ClearanceTier[] = [
     level: 0,
     minLevel: 0,
     maxLevel: 19,
-    description: 'Readable by any connected AI app or public verifier'
+    description: 'Readable by any connected agent or shared verifier'
   },
   {
     id: 'internal',
-    label: 'Internal',
+    label: 'Local',
     level: 25,
     minLevel: 20,
     maxLevel: 49,
-    description: 'Encrypted at rest · team & local agent clearance'
+    description: 'Encrypted on disk · shared across your local agents'
   },
   {
     id: 'confidential',
-    label: 'Confidential',
+    label: 'Private',
     level: 50,
     minLevel: 50,
     maxLevel: 79,
-    description: 'CLKA v3 Two-Party ECDH · restricted to confidential callers'
+    description: 'Encrypted · hidden from low-trust tools and public search'
   },
   {
     id: 'restricted',
-    label: 'Restricted',
+    label: 'Secret',
     level: 80,
     minLevel: 80,
     maxLevel: 100,
-    description: 'Highest clearance · strictly isolated from lower tiers'
+    description: 'Locked vault · never exposed without explicit unlock'
   }
 ] as const
 
@@ -172,12 +172,12 @@ export function evaluateFourPointTrust(payload: VerifyReceiptPayload): TrustChec
   const totalSources = payload.citationsChecked ?? sources.length
   const allSealed = totalSources > 0 && minedCount >= totalSources
 
-  // 1. Unaltered in append-only log
+  // 1. Unaltered since saved
   let logStatus: TrustCheckStatus = 'pass'
-  let logSummary = 'Sealed on-chain in an append-only log — nothing altered or removed.'
+  let logSummary = 'Saved on-chain in an append-only log with nothing altered or removed.'
   if (isRed && trust?.rfc9162Verified === false) {
     logStatus = 'fail'
-    logSummary = 'Log integrity check failed — record could not be verified.'
+    logSummary = 'Integrity check failed. This memory could not be verified.'
   } else if (isRed) {
     logStatus = 'fail'
     logSummary = payload.reason || 'Cryptographic integrity check failed.'
@@ -185,73 +185,72 @@ export function evaluateFourPointTrust(payload: VerifyReceiptPayload): TrustChec
     logStatus = 'warn'
     logSummary =
       minedCount > 0
-        ? `${minedCount} of ${totalSources} sources sealed on-chain; remaining signed locally.`
-        : 'Signed locally and intact; awaiting next blockchain batch seal.'
+        ? `${minedCount} of ${totalSources} memories sealed on-chain; remaining signed locally.`
+        : 'Signed locally and intact; waiting for next blockchain seal.'
   } else if (trust?.rfc9162LogSize) {
     const blk = trust.consensusBlockHeight ? ` · Block #${trust.consensusBlockHeight.toLocaleString()}` : ''
-    const auto = trust.automatonVerified ? ' · Automaton chain intact' : ''
-    logSummary = `Sealed on-chain in append-only log (checkpoint #${trust.rfc9162LogSize}${blk})${auto}.`
+    logSummary = `Unchanged since saved on-chain (log #${trust.rfc9162LogSize}${blk}).`
   }
 
-  // 2. Author & key valid
+  // 2. Signed by valid key
   let authorStatus: TrustCheckStatus = 'pass'
-  let authorSummary = 'Signed with a valid author key at creation time.'
+  let authorSummary = 'Signed with a valid node key at creation time.'
   const keyStatus = trust?.keyStatus ?? (isRed ? 'invalid' : 'valid')
   const quorumSuffix = trust?.quorumLabel ? ` · ${trust.quorumLabel}` : ''
   if (keyStatus === 'revoked' || keyStatus === 'invalid') {
     authorStatus = 'fail'
     authorSummary =
       keyStatus === 'revoked'
-        ? `Signing key (Epoch #${trust?.keyEpoch ?? '?'}) was revoked — proof rejected.`
+        ? `Signing key (Epoch #${trust?.keyEpoch ?? '?'}) was revoked. Proof rejected.`
         : 'Author signature could not be verified.'
   } else if (keyStatus === 'rotated_valid') {
     authorStatus = 'pass'
-    authorSummary = `Signed under key Epoch #${trust?.keyEpoch ?? 1} before rotation — rotation chain intact${quorumSuffix}.`
+    authorSummary = `Signed under key Epoch #${trust?.keyEpoch ?? 1} before rotation; chain intact${quorumSuffix}.`
   } else if (trust?.keyEpoch) {
-    authorSummary = `Signed under active key Epoch #${trust.keyEpoch} — no revocation${quorumSuffix}.`
+    authorSummary = `Signed by active node key (Epoch #${trust.keyEpoch})${quorumSuffix}.`
   }
 
-  // 3. Facts still current
+  // 3. Sources still current
   const superseded = trust?.supersededClaimsCount ?? 0
   const contradicted = trust?.contradictedClaimsCount ?? 0
   let claimsStatus: TrustCheckStatus = 'pass'
   const asOfTag = trust?.verifiedAsOfBlock ? ` as of Block #${trust.verifiedAsOfBlock.toLocaleString()}` : ''
   let claimsSummary =
     totalSources > 0
-      ? `All cited facts active${asOfTag} (${totalSources} ${totalSources === 1 ? 'source' : 'sources'}, 0 superseded).`
+      ? `All cited notes are still current${asOfTag} (${totalSources} ${totalSources === 1 ? 'memory' : 'memories'}).`
       : 'No active factual claims verified.'
   if (totalSources === 0 && payload.kind !== 'box') {
     claimsStatus = 'fail'
   } else if (contradicted > 0 && !trust?.verifiedAsOfBlock) {
     claimsStatus = 'warn'
-    claimsSummary = `${contradicted} cited ${contradicted === 1 ? 'fact has' : 'facts have'} since been contradicted${superseded > 0 ? ` and ${superseded} superseded` : ''}.`
+    claimsSummary = `${contradicted} cited ${contradicted === 1 ? 'note has' : 'notes have'} since been contradicted${superseded > 0 ? ` and ${superseded} updated` : ''}.`
   } else if (superseded > 0 && !trust?.verifiedAsOfBlock) {
     claimsStatus = 'warn'
-    claimsSummary = `${superseded} cited ${superseded === 1 ? 'fact has' : 'facts have'} been updated since this answer was issued.`
+    claimsSummary = `${superseded} cited ${superseded === 1 ? 'note has' : 'notes have'} been updated since this answer was issued.`
   } else if ((trust?.premiseAncestorsVerified ?? payload.premiseAncestorsVerified ?? 0) > 0) {
     const anc = trust?.premiseAncestorsVerified ?? payload.premiseAncestorsVerified ?? 0
-    claimsSummary = `All cited facts active${asOfTag} — full lineage verified across ${anc} source ${anc === 1 ? 'fact' : 'facts'}.`
+    claimsSummary = `All cited notes are current${asOfTag} with full lineage verified across ${anc} source ${anc === 1 ? 'note' : 'notes'}.`
   }
 
-  // 4. Clearance respected
+  // 4. Privacy locks respected
   let clearanceStatus: TrustCheckStatus = 'pass'
   const reqTier = clearanceTierForLevel(trust?.clearanceRequired ?? 0)
   let clearanceSummary =
     trust?.proofMode === 'zk_private' || trust?.zkClearanceHidden
-      ? 'Zero-Knowledge proof verified against recursive ZKRoot — exact clearance tier hidden.'
-      : `All cited sources and links stay within ${reqTier.label} clearance.`
+      ? 'Private ZK proof verified with exact visibility lock hidden.'
+      : `All cited memories stay within ${reqTier.label} visibility.`
   if (trust?.clearanceSatisfied === false) {
     clearanceStatus = 'fail'
-    clearanceSummary = `Blocked — references ${reqTier.label} knowledge above caller clearance.`
+    clearanceSummary = `Blocked: references ${reqTier.label} memory above caller access.`
   } else if (payload.zkAttestation && !payload.zkAttestation.policyAllowed) {
     clearanceStatus = 'fail'
-    clearanceSummary = payload.zkAttestation.policyNote || 'Blocked by audit policy gate.'
+    clearanceSummary = payload.zkAttestation.policyNote || 'Blocked by local safety rule.'
   }
 
   return [
-    { id: 'log', title: 'Unaltered in append-only log', status: logStatus, summary: logSummary },
-    { id: 'author', title: 'Author & key valid', status: authorStatus, summary: authorSummary },
-    { id: 'claims', title: 'Facts still current', status: claimsStatus, summary: claimsSummary },
-    { id: 'clearance', title: 'Clearance respected', status: clearanceStatus, summary: clearanceSummary }
+    { id: 'log', title: 'Unchanged since saved', status: logStatus, summary: logSummary },
+    { id: 'author', title: 'Signed by valid key', status: authorStatus, summary: authorSummary },
+    { id: 'claims', title: 'Sources still current', status: claimsStatus, summary: claimsSummary },
+    { id: 'clearance', title: 'Privacy locks respected', status: clearanceStatus, summary: clearanceSummary }
   ]
 }

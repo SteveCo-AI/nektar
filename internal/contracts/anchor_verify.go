@@ -1,8 +1,11 @@
 package contracts
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/chaintracker"
 	"github.com/lightwebinc/bcommon/guard"
+	"github.com/lightwebinc/shard-common/pow"
 
 	"github.com/kryptokrates/nektar/internal/core"
 )
@@ -364,6 +368,26 @@ func verifyAnchorSettlement(ctx context.Context, anchorTx *transaction.Transacti
 	return VerifyResult{OK: true, Settled: true, AncestryVerified: true, AnchorState: "mined", BlockHeight: blockHeight, Depth: depth}
 }
 
+// VerifyBlockHeaderForMerkleRoot validates a raw 80-byte (160-hex) Bitcoin/BSV block header against
+// expectedRoot (bytes [36:68]) and PoW target difficulty (bytes [72:76]), returning its uint32 unix timestamp (bytes [68:72]).
+func VerifyBlockHeaderForMerkleRoot(headerHex string, expectedRoot *chainhash.Hash) (int64, error) {
+	raw, err := hex.DecodeString(strings.TrimSpace(headerHex))
+	if err != nil || len(raw) != 80 {
+		return 0, errors.New("block header must be 80 bytes (160 hex chars)")
+	}
+	if expectedRoot != nil && !bytes.Equal(raw[36:68], expectedRoot[:]) {
+		return 0, errors.New("block header MerkleRoot [36:68] mismatches BUMP computed root")
+	}
+	if !pow.CheckHeader(raw, nil) {
+		return 0, errors.New("block header failed PoW target check")
+	}
+	ts := int64(binary.LittleEndian.Uint32(raw[68:72]))
+	if ts <= 0 {
+		return 0, errors.New("block header carries non-positive timestamp")
+	}
+	return ts, nil
+}
+
 // VerifyAnchorTxBEEF parses an AtomicBEEF containing a NektarAnchor transaction, decodes output 0's
 // on-chain AnchorState, and verifies SPV settlement (or structural validity when checkHeaders is false).
 func VerifyAnchorTxBEEF(
@@ -447,6 +471,20 @@ func verifyFragment(ctx context.Context, bundle ProofBundle, tracker chaintracke
 
 	_ = chainhash.Hash{}
 	vr := verifyAnchorSettlement(ctx, anchorTx, parsedBeef, tracker, checkHeaders, minDepth)
+	if anchorTx.MerklePath != nil && strings.TrimSpace(bundle.Anchor.BlockHeaderHex) != "" {
+		bumpRoot, rErr := anchorTx.MerklePath.ComputeRoot(anchorTx.TxID())
+		if rErr != nil {
+			return VerifyResult{OK: false, Reason: "BEEFInvalid", Detail: rErr.Error()}
+		}
+		hdrTime, hErr := VerifyBlockHeaderForMerkleRoot(bundle.Anchor.BlockHeaderHex, bumpRoot)
+		if hErr != nil {
+			return VerifyResult{OK: false, Reason: "HeaderMismatch", Detail: hErr.Error()}
+		}
+		if bundle.Anchor.HeaderTimeUnix > 0 && bundle.Anchor.HeaderTimeUnix != hdrTime {
+			return VerifyResult{OK: false, Reason: "HeaderMismatch", Detail: "anchor headerTimeUnix mismatches 80-byte block header"}
+		}
+		vr.HeaderTimeUnix = hdrTime
+	}
 	if memoOut != nil {
 		memoOut.State = state
 		memoOut.AnchorTxID = anchorTx.TxID().String()

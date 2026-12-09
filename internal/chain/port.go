@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log"
@@ -24,6 +25,7 @@ import (
 	"github.com/lightwebinc/bcommon/payee"
 	"github.com/lightwebinc/bcommon/publish"
 	"github.com/lightwebinc/bcommon/testchain"
+	"github.com/lightwebinc/shard-common/pow"
 
 	"github.com/kryptokrates/nektar/internal/core"
 	nwallet "github.com/kryptokrates/nektar/internal/wallet"
@@ -423,6 +425,57 @@ func (p *Port) ConsensusTipTime(ctx context.Context) (tipUnix uint32, mtpUnix ui
 		return hdr.Time, hdr.Time, nil //nolint:nilerr // fall back to tip block timestamp when MTP unavailable
 	}
 	return hdr.Time, mtp, nil
+}
+
+// BlockHeaderForRoot resolves the PoW-verified 80-byte BSV block header, its uint32 header timestamp,
+// and 11-block MedianTimePast at height (synthesizing a deterministic regtest-target 80-byte header
+// committing merkleRoot on ephemeral in-memory testchains, Paper §12).
+func (p *Port) BlockHeaderForRoot(
+	ctx context.Context,
+	height uint32,
+	merkleRoot *chainhash.Hash,
+) (raw80 []byte, headerUnix int64, mtpUnix int64, err error) {
+	if p == nil || height == 0 {
+		return nil, 0, 0, errors.New("chain: invalid port or zero block height")
+	}
+	if p.witnessed != nil {
+		hdr, raw, _, hErr := p.witnessed.HeaderWithSourceAt(ctx, height)
+		if hErr != nil {
+			return nil, 0, 0, hErr
+		}
+		if merkleRoot != nil && hdr.MerkleRoot != *merkleRoot {
+			return nil, 0, 0, fmt.Errorf("chain: header merkle root mismatch at height %d", height)
+		}
+		mtp, mErr := p.witnessed.MedianTimePastAt(ctx, height)
+		if mErr != nil {
+			mtp = hdr.Time
+		}
+		return raw, int64(hdr.Time), int64(mtp), nil
+	}
+	if p.network == "memory" && merkleRoot != nil {
+		synth, ts := synthesizeTestchainHeader80(height, merkleRoot)
+		return synth[:], ts, ts, nil
+	}
+	return nil, 0, 0, errors.New("chain: 80-byte block header source unavailable")
+}
+
+func synthesizeTestchainHeader80(height uint32, merkleRoot *chainhash.Hash) ([80]byte, int64) {
+	const genesisBaseUnix int64 = 1231006505
+	ts := genesisBaseUnix + int64(height)*600
+	var raw [80]byte
+	binary.LittleEndian.PutUint32(raw[0:4], 0x20000000)
+	prevSeed := core.DSHA256(fmt.Appendf(nil, "nektar:testchain:prev:%d", height-1))
+	copy(raw[4:36], prevSeed)
+	copy(raw[36:68], merkleRoot[:])
+	binary.LittleEndian.PutUint32(raw[68:72], uint32(ts)) //nolint:gosec // bounded testchain timestamp fits uint32 until 2106
+	binary.LittleEndian.PutUint32(raw[72:76], 0x207fffff) // regtest max target (~50% PoW pass per nonce)
+	for nonce := range uint32(1024) {
+		binary.LittleEndian.PutUint32(raw[76:80], nonce)
+		if pow.CheckHeader(raw[:], nil) {
+			return raw, ts
+		}
+	}
+	return raw, ts
 }
 
 // OnReorg registers a callback invoked when the witnessed header chain reorganizes.

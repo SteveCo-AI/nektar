@@ -56,6 +56,9 @@ type BatchAnchorZKMeta struct {
 	AuthorPubHex      string `json:"authorPubHex,omitempty"`
 	AuthorSigHex      string `json:"authorSigHex,omitempty"`
 	AuthorTimeUnix    int64  `json:"authorTimeUnix,omitempty"`
+	BlockHeaderHex    string `json:"blockHeaderHex,omitempty"` // 80-byte (160-hex) BSV block header proving HeaderTimeUnix
+	HeaderTimeUnix    int64  `json:"headerTimeUnix,omitempty"` // real BSV block header Time (bytes [68:72] LE uint32)
+	MedianTimePast    int64  `json:"medianTimePast,omitempty"` // 11-block consensus MedianTimePast at blockHeight
 }
 
 func decodeMetaHex32(s string) ([]byte, bool) {

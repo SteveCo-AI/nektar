@@ -347,16 +347,18 @@ func DecodeNektarAnchor(scriptBytes []byte) (*AnchorState, error) {
 
 // AnchorLink summarizes one anchor UTXO in a repo's consensus-linearized singleton chain.
 type AnchorLink struct {
-	TxID          string `json:"txid"`
-	OutputIndex   uint32 `json:"outputIndex"`
-	N             uint64 `json:"n"`
-	Size          uint64 `json:"size"`
-	R             string `json:"R"`
-	Rp            string `json:"Rp"`
-	StateHash     string `json:"stateHash,omitempty"`
-	BatchMetaHash string `json:"batchMetaHash,omitempty"`
-	MmrRoot       string `json:"mmrRoot,omitempty"`
-	AnchorBEEF    []byte `json:"anchorBeef,omitempty"`
+	TxID           string `json:"txid"`
+	OutputIndex    uint32 `json:"outputIndex"`
+	N              uint64 `json:"n"`
+	Size           uint64 `json:"size"`
+	R              string `json:"R"`
+	Rp             string `json:"Rp"`
+	StateHash      string `json:"stateHash,omitempty"`
+	BatchMetaHash  string `json:"batchMetaHash,omitempty"`
+	MmrRoot        string `json:"mmrRoot,omitempty"`
+	BlockHeaderHex string `json:"blockHeaderHex,omitempty"` // 80-byte (160-hex) BSV block header committing BUMP MerkleRoot
+	HeaderTimeUnix int64  `json:"headerTimeUnix,omitempty"` // verified BSV block header timestamp (bytes [68:72])
+	AnchorBEEF     []byte `json:"anchorBeef,omitempty"`
 }
 
 // CompactProofBundle proves any historical fragment against the shard's HEAD NektarAnchor UTXO
@@ -398,6 +400,7 @@ type VerifyResult struct {
 	AncestryVerified bool   `json:"ancestryVerified,omitempty"` // true when unmined carried BEEF ancestry passed spv.Verify
 	AnchorState      string `json:"anchorState,omitempty"`      // broadcast | mined
 	BlockHeight      uint32 `json:"blockHeight,omitempty"`
+	HeaderTimeUnix   int64  `json:"headerTimeUnix,omitempty"`
 	Depth            int    `json:"depth,omitempty"`
 	Reason           string `json:"reason,omitempty"`
 	Detail           string `json:"detail,omitempty"`

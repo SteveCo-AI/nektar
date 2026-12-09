@@ -1,6 +1,6 @@
 <script lang="ts">
   import type { CitedSource, VerifyReceiptPayload } from '../lib/types'
-  import { downloadReceiptBundle, proveReceiptBundle } from '../lib/api'
+  import { downloadReceiptBundle, postJSON, proveReceiptBundle } from '../lib/api'
   import { prettyMemoryName, shortHash, shortSha } from '../lib/format'
 
   interface Props {
@@ -29,6 +29,8 @@
   const activeCite = $derived(hoveredCite ?? pinnedCite)
   let showProof = $state(false)
   let exporting = $state(false)
+  let savingDerived = $state(false)
+  let savedDerivedRef = $state<{ shard: string; seq: number } | null>(null)
 
   // Floating correlated-memory preview position relative to .answer-stage
   let stageEl = $state<HTMLDivElement | null>(null)
@@ -174,6 +176,28 @@
       exporting = false
     }
   }
+
+  async function saveAsDerivedMemory() {
+    if (!effectiveToken || isBox || savingDerived || data.verdict === 'red') return
+    savingDerived = true
+    try {
+      const targetMem = sources[0]?.shard || 'derived'
+      const r = await postJSON<{ shard?: string; seq?: number; error?: string }>('/v1/remember', {
+        shard: targetMem,
+        fromReceipt: effectiveToken
+      })
+      if (!r.ok || r.data.error) {
+        onToast?.(r.data.error ?? 'Could not save derived memory', true)
+        return
+      }
+      const sh = r.data.shard || targetMem
+      const sq = r.data.seq || 1
+      savedDerivedRef = { shard: sh, seq: sq }
+      onToast?.(`Saved derived AORG memory ${sh}#${sq}`)
+    } finally {
+      savingDerived = false
+    }
+  }
 </script>
 
 <div class="xray" class:borderless>
@@ -196,6 +220,8 @@
     <span class="ok-meta mut sm mono num">
       {#if !isBox && sources.length > 0}
         {sources.length} {sources.length === 1 ? 'memory' : 'memories'}
+        {#if (data.claimProofsVerified ?? 0) > 0}· {data.claimProofsVerified} MPE claim {data.claimProofsVerified === 1 ? 'proof' : 'proofs'}{/if}
+        {#if (data.premiseAncestorsVerified ?? 0) > 0}· {data.premiseAncestorsVerified} AORG {data.premiseAncestorsVerified === 1 ? 'ancestor' : 'ancestors'}{/if}
         {#if (data.citationsMined ?? 0) > 0}· Sealed{/if}
         {#if zkAtt}
           · <span class={zkTone}>{zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 Groth16 (Exp)' : 'Gear 1 PLONK (Exp)'}</span>
@@ -328,6 +354,26 @@
       <button type="button" class="act-pri" disabled={exporting} onclick={() => void exportBundle()}>
         {exporting ? 'Exporting…' : 'Download .receipt.json'}
       </button>
+      {#if data.verdict !== 'red'}
+        {#if savedDerivedRef}
+          <button
+            type="button"
+            class="act-link"
+            onclick={() => onOpenSource?.(savedDerivedRef!.shard, savedDerivedRef!.seq)}
+          >
+            Derived {savedDerivedRef.shard}#{savedDerivedRef.seq} →
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="act-link"
+            disabled={savingDerived}
+            onclick={() => void saveAsDerivedMemory()}
+          >
+            {savingDerived ? 'Saving…' : 'Save as Derived Memory'}
+          </button>
+        {/if}
+      {/if}
     {/if}
     {#if !isBox && segments.some((s) => s.verified)}
       <label class="xray-chk">
@@ -394,7 +440,11 @@
       {/if}
       {#if data.citationsChecked !== undefined}
         <dt>Citations</dt>
-        <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} sealed</dd>
+        <dd>
+          {data.citationsChecked} checked · {data.citationsMined ?? 0} sealed
+          {#if (data.claimProofsVerified ?? 0) > 0}· {data.claimProofsVerified} selective MPE{/if}
+          {#if (data.premiseAncestorsVerified ?? 0) > 0}· {data.premiseAncestorsVerified} AORG ancestors{/if}
+        </dd>
       {/if}
       {#if zkAtt}
         <dt>ZK Scheme</dt>

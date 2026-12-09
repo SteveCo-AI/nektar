@@ -435,6 +435,13 @@ func (p *Port) DecryptAtRest(ctx context.Context, keyID string, ciphertext []byt
 // root seed for (shard, epoch) strictly inside BRC-100 wallet custody via CreateHMAC so raw
 // private keys never leave internal/wallet (embedded) or BSV Desktop (client).
 func (p *Port) DeriveLatticeRoot(ctx context.Context, shard string, epoch uint64) ([32]byte, error) {
+	return p.DeriveLatticeRootWithCounterparty(ctx, shard, epoch, "")
+}
+
+// DeriveLatticeRootWithCounterparty derives a 32-byte CLKA root seed using BRC-42 Two-Party ECDH
+// K_{U,A} = ECDH(sk_wallet, P_counterparty) inside BRC-100 wallet custody whenever counterpartyPubHex
+// is provided (arXiv:2506.13246 §6 & App A), falling back to CounterpartyTypeSelf for legacy v1/v2 envelopes.
+func (p *Port) DeriveLatticeRootWithCounterparty(ctx context.Context, shard string, epoch uint64, counterpartyPubHex string) ([32]byte, error) {
 	var out [32]byte
 	if p == nil || p.wallet == nil {
 		return out, errors.New("chain: wallet unavailable for DeriveLatticeRoot")
@@ -445,14 +452,28 @@ func (p *Port) DeriveLatticeRoot(ctx context.Context, shard string, epoch uint64
 	if epoch == 0 {
 		epoch = 1
 	}
-	data := core.Concat([]byte("nektar:lattice:root:v1"), core.Field([]byte(shard)), core.U64LE(epoch))
+	cp := sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeSelf}
+	cleanPub := strings.ToLower(strings.TrimSpace(counterpartyPubHex))
+	if cleanPub != "" {
+		parsedPub, _, err := core.ParseStrictCompressedPubKey(cleanPub)
+		if err != nil {
+			return out, fmt.Errorf("chain: invalid lattice counterparty pubkey: %w", err)
+		}
+		cp = sdkwallet.Counterparty{
+			Type:         sdkwallet.CounterpartyTypeOther,
+			Counterparty: parsedPub,
+		}
+	}
+	tag := []byte("nektar:lattice:root:v1")
+	if cleanPub != "" {
+		tag = []byte("nektar:lattice:ecdh-root:v2")
+	}
+	data := core.Concat(tag, core.Field([]byte(shard)), core.U64LE(epoch))
 	res, err := p.wallet.CreateHMAC(ctx, sdkwallet.CreateHMACArgs{
-		ProtocolID: sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar lattice"},
-		KeyID:      fmt.Sprintf("%s:%d", shard, epoch),
-		Counterparty: sdkwallet.Counterparty{
-			Type: sdkwallet.CounterpartyTypeSelf,
-		},
-		Data: data,
+		ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar lattice"},
+		KeyID:        fmt.Sprintf("%s:%d", shard, epoch),
+		Counterparty: cp,
+		Data:         data,
 	}, Originator)
 	if err != nil {
 		return out, fmt.Errorf("chain: derive lattice root (%s epoch %d): %w", shard, epoch, err)
@@ -462,4 +483,20 @@ func (p *Port) DeriveLatticeRoot(ctx context.Context, shard string, epoch uint64
 	}
 	copy(out[:], res.HMAC[:])
 	return out, nil
+}
+
+// DefaultLatticeCounterpartyPub returns the shard's distinct BRC-43 agent/repository compressed public key hex P_A
+// so standalone nodes also derive CLKA roots via genuine two-party secp256k1 ECDH(sk_identity, P_A).
+func (p *Port) DefaultLatticeCounterpartyPub(ctx context.Context, shard string) (string, error) {
+	if p == nil {
+		return "", errors.New("chain: nil port")
+	}
+	if strings.TrimSpace(shard) == "" {
+		shard = "default"
+	}
+	pub, err := p.DeriveRepoGenesisPubKey(ctx, shard, "main")
+	if err != nil || pub == nil {
+		return "", fmt.Errorf("chain: derive default lattice counterparty for %q: %w", shard, err)
+	}
+	return hex.EncodeToString(pub.Compressed()), nil
 }

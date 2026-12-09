@@ -286,7 +286,7 @@ func (s *Service) runEmbeddingBackfillPass(ctx context.Context, pruneOld bool) (
 				totalSkipped++
 				continue
 			}
-			storeBlob, sErr := s.sealVectorBlobForStorage(ctx, it.rec.Shard, it.isPrivate, plainBlob)
+			storeBlob, sErr := s.sealVectorBlobForStorage(ctx, it.rec, it.isPrivate, plainBlob)
 			if sErr != nil {
 				failedCoords[store.FragmentCoord{Shard: it.rec.Shard, Seq: it.rec.Seq}] = true
 				totalSkipped++
@@ -305,12 +305,20 @@ func (s *Service) runEmbeddingBackfillPass(ctx context.Context, pruneOld bool) (
 				continue
 			}
 			k := fragVectorKey(it.rec.Shard, it.rec.Seq)
-			if err := idx.UpsertBlob(k, plainBlob); err == nil && it.isPrivate {
+			if err := idx.UpsertBlob(k, plainBlob); err == nil && (it.isPrivate || it.rec.Level > 0) {
 				s.vecMu.Lock()
-				if s.vecPrivate == nil {
-					s.vecPrivate = make(map[string]bool)
+				if it.isPrivate {
+					if s.vecPrivate == nil {
+						s.vecPrivate = make(map[string]bool)
+					}
+					s.vecPrivate[k] = true
 				}
-				s.vecPrivate[k] = true
+				if it.rec.Level > 0 {
+					if s.vecLevels == nil {
+						s.vecLevels = make(map[string]int)
+					}
+					s.vecLevels[k] = it.rec.Level
+				}
 				s.vecMu.Unlock()
 			}
 			totalIndexed++

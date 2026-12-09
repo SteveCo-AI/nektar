@@ -63,6 +63,7 @@
   let pendingQuestion = $state('')
   let seeding = $state(false)
   let proving = $state(false)
+  let persistingTurnId = $state<string | null>(null)
   let turns = $state<PlaygroundTurn[]>([])
   let activeTurnId = $state<string | null>(null)
   let renderViewByTurn = $state<Record<string, RenderView>>({})
@@ -358,6 +359,28 @@
       onToast(`Downloaded ${fname}`)
     } finally {
       proving = false
+    }
+  }
+
+  async function persistTurnAsDerived(turn: PlaygroundTurn) {
+    if (!turn.receiptToken || !turn.grounded || persistingTurnId) return
+    persistingTurnId = turn.id
+    try {
+      const targetMem = scopedMemory || turn.sources?.[0]?.shard || 'derived'
+      const r = await postJSON<{ shard?: string; seq?: number; aorgKind?: 'derived'; error?: string }>('/v1/remember', {
+        shard: targetMem,
+        fromReceipt: turn.receiptToken
+      })
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not save derived memory', true)
+        return
+      }
+      const dv = { shard: r.data.shard || targetMem, seq: r.data.seq || 1, aorgKind: 'derived' as const }
+      turns = turns.map((t) => (t.id === turn.id ? { ...t, derivedVertex: dv } : t))
+      onToast(`Saved derived AORG memory ${dv.shard}#${dv.seq}`)
+      await onRefresh()
+    } finally {
+      persistingTurnId = null
     }
   }
 </script>
@@ -669,6 +692,24 @@
       </div>
       {#if inspectedTurn?.receiptToken}
         <div class="tr-acts">
+          {#if inspectedTurn.derivedVertex}
+            <button
+              type="button"
+              class="link-act amber"
+              onclick={() => onOpenMemory(inspectedTurn.derivedVertex!.shard, inspectedTurn.derivedVertex!.seq)}
+            >
+              Derived {inspectedTurn.derivedVertex.shard}#{inspectedTurn.derivedVertex.seq} →
+            </button>
+          {:else if inspectedTurn.grounded}
+            <button
+              type="button"
+              class="link-act"
+              disabled={persistingTurnId === inspectedTurn.id}
+              onclick={() => void persistTurnAsDerived(inspectedTurn)}
+            >
+              {persistingTurnId === inspectedTurn.id ? 'Saving…' : '+ Derived'}
+            </button>
+          {/if}
           <button
             type="button"
             class="link-act"

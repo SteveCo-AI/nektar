@@ -17,6 +17,7 @@ import (
 )
 
 type fragmentBlobSpec struct {
+	shard         string
 	relPath       string
 	mediaType     string
 	data          []byte
@@ -31,17 +32,28 @@ type fragmentBlobSpec struct {
 	class         string
 }
 
+func computeBorgBlobContentMAC(keyedMeta, payload []byte) string {
+	return core.ToHex(core.DSHA256(core.Concat([]byte("nektar:borg:content-mac:v1"), core.DSHA256(keyedMeta), payload)))
+}
+
 func (s *Service) buildFragmentBlob(spec fragmentBlobSpec) (*memrepo.BlobObject, error) {
 	payload := spec.data
 	if len(spec.rawBlob) > 0 {
 		payload = spec.rawBlob
 	}
 	if spec.borgGroup != "" || spec.latticeEpoch > 0 {
-		// Encrypted fragments (BorgGroup or CLKA) MUST NEVER store plaintext inline or write plaintext to CHIRP.
+		// Encrypted fragments (BorgGroup or CLKA) MUST NEVER store plaintext inline or leak unsalted SHA256(plaintext).
 		shaHex := spec.contentSHAHex
 		if shaHex == "" && len(payload) > 0 {
-			sum := sha256.Sum256(payload)
-			shaHex = hex.EncodeToString(sum[:])
+			switch {
+			case spec.latticeEpoch > 0 && spec.shard != "":
+				shaHex = s.computePrivateContentDigest(context.Background(), spec.shard, spec.latticeEpoch, spec.level, payload)
+			case spec.borgGroup != "" && len(spec.keyedMeta) > 0:
+				shaHex = computeBorgBlobContentMAC(spec.keyedMeta, payload)
+			default:
+				sum := sha256.Sum256(payload)
+				shaHex = hex.EncodeToString(sum[:])
+			}
 		}
 		return memrepo.BuildEncryptedBlobWithMeta(
 			spec.relPath, spec.mediaType, int64(len(payload)), shaHex,

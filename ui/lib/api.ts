@@ -193,12 +193,16 @@ export async function proveReceiptBundle(params: {
   token?: string
   memory?: string
   seq?: number
+  claim?: number
+  query?: string
   allowUnanchored?: boolean
 }): Promise<{ ok: boolean; bundle?: Record<string, unknown>; receiptToken?: string; error?: string }> {
   const payload: Record<string, unknown> = { action: 'prove' }
   if (params.token) payload.token = params.token
   if (params.memory) payload.memory = params.memory
   if (params.seq && params.seq > 0) payload.seq = params.seq
+  if (typeof params.claim === 'number' && params.claim >= 0) payload.claim = params.claim
+  if (params.query) payload.query = params.query
   if (params.allowUnanchored) payload.allowUnanchored = true
   const r = await postJSON<Record<string, unknown>>('/v1/tools/verify', payload)
   if (!r.ok) {

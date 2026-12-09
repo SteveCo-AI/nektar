@@ -271,19 +271,47 @@ func (s *Service) signAndCommitReceipt(
 	provBytes := core.SerializeProvenance(prov)
 	hdp := core.ComputeHDPV2(bodyJSON, prov)
 	hdpHex := core.ToHex(hdp)
+	maxCitedLevel := 0
+	hasPrivateCite := false
+	for _, r := range refs {
+		if cf, fErr := s.db.GetFragment(r.Shard, r.Seq); fErr == nil {
+			if cf.Level > maxCitedLevel {
+				maxCitedLevel = cf.Level
+			}
+			if !cf.Public || cf.Level > 0 || cf.LatticeEpoch > 0 || cf.BorgGroup != "" {
+				hasPrivateCite = true
+			}
+		}
+	}
 	mpe, mErr := buildCommittedFragmentMPE(fragmentMPESpec{
 		shard:       ReceiptsShard,
 		hdpHex:      hdpHex,
 		prov:        prov,
-		level:       0,
+		level:       maxCitedLevel,
 		class:       "receipt",
 		dataHashHex: core.ToHex(core.SHA256(bodyJSON)),
+		encrypted:   hasPrivateCite,
+		data:        bodyJSON,
 	})
 	if mErr != nil || mpe == nil {
 		return "", "", "", fmt.Errorf("memory: build receipt L1 MPE: %w", mErr)
 	}
+	storeData := bodyJSON
+	storeReceiptBody := bodyJSON
+	var storeCiphertext []byte
+	isPublicReceipt := !hasPrivateCite
+	if hasPrivateCite && s.port != nil {
+		ct, eErr := s.port.EncryptAtRest(ctx, fmt.Sprintf("nektar-rcpt-v1:lvl=%d:%s", maxCitedLevel, rcpHash), bodyJSON)
+		if eErr != nil {
+			return "", "", "", fmt.Errorf("memory: seal private receipt body: %w", eErr)
+		}
+		storeData = nil
+		storeCiphertext = ct
+		storeReceiptBody = append([]byte("NKTRENC1"), ct...)
+	}
 	leaf := core.ComputeLeaf(core.Fragment{
-		Data:       bodyJSON,
+		Data:       storeData,
+		Ciphertext: storeCiphertext,
 		Provenance: prov,
 		HDP:        hdp,
 		MPERoot:    mpe.Root,
@@ -293,10 +321,12 @@ func (s *Service) signAndCommitReceipt(
 		HDP:        hdpHex,
 		Leaf:       core.ToHex(leaf),
 		MPERoot:    mpe.RootHex,
-		Data:       bodyJSON,
+		Data:       storeData,
+		Ciphertext: storeCiphertext,
 		Provenance: provBytes,
+		Level:      maxCitedLevel,
 		Class:      "receipt",
-		Public:     true,
+		Public:     isPublicReceipt,
 		BatchN:     -1,
 		LeafIndex:  -1,
 		CreatedAt:  now,
@@ -307,7 +337,7 @@ func (s *Service) signAndCommitReceipt(
 	}
 	if _, err := s.db.CommitReceiptAtomic(fragRec, store.ReceiptRecord{
 		ReceiptHash: rcpHash,
-		BodyJSON:    bodyJSON,
+		BodyJSON:    storeReceiptBody,
 		CreatedAt:   now,
 	}, cites); err != nil {
 		return "", "", "", err
@@ -781,8 +811,24 @@ func (s *Service) loadAndCheckReceiptEnvelope(tokenOrHash string) (*store.Receip
 			TruthNote:    reasoning.TruthNote,
 		}
 	}
+	rawBody := rec.BodyJSON
+	if len(rawBody) > 8 && string(rawBody[:8]) == "NKTRENC1" {
+		if s.port == nil {
+			return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "encrypted receipt requires active wallet custody", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
+		}
+		rcptLevel := 0
+		if rf, fErr := s.db.GetFragment(ReceiptsShard, rec.ShardSeq); fErr == nil {
+			rcptLevel = rf.Level
+		}
+		pt, dErr := s.port.DecryptAtRest(context.Background(), fmt.Sprintf("nektar-rcpt-v1:lvl=%d:%s", rcptLevel, h), rawBody[8:])
+		if dErr != nil {
+			return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "failed to unseal private receipt body", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
+		}
+		rawBody = pt
+		rec.BodyJSON = pt
+	}
 	var rcp reasoning.Receipt
-	if err := json.Unmarshal(rec.BodyJSON, &rcp); err != nil {
+	if err := json.Unmarshal(rawBody, &rcp); err != nil {
 		return nil, nil, &ReceiptVerification{Verdict: "red", Reason: "corrupt receipt JSON", ReceiptHash: h, ReceiptToken: tok, TruthNote: reasoning.TruthNote}
 	}
 	recomputed, err := reasoning.ReceiptHash(rcp)

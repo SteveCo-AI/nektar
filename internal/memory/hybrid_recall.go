@@ -2,6 +2,8 @@ package memory
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"math"
 	"sort"
 	"strconv"
@@ -27,45 +29,92 @@ const (
 
 // sealedVecMagic prefixes AES-256-GCM encrypted int8 vectors stored in fragment_embeddings
 // for private/CLKA/Borg fragments (decrypted solely into RAM HNSW via chain.Port.DecryptAtRest).
-var sealedVecMagic = [4]byte{'V', 'E', 1, 0}
+var (
+	sealedVecMagic   = [4]byte{'V', 'E', 1, 0}
+	sealedVecMagicV2 = [4]byte{'V', 'E', 2, 0}
+)
 
 func isSealedVecBlob(b []byte) bool {
-	return len(b) > 4 && b[0] == sealedVecMagic[0] && b[1] == sealedVecMagic[1] && b[2] == sealedVecMagic[2] && b[3] == sealedVecMagic[3]
+	if len(b) <= 4 {
+		return false
+	}
+	return (b[0] == sealedVecMagic[0] && b[1] == sealedVecMagic[1] && b[2] == sealedVecMagic[2] && b[3] == sealedVecMagic[3]) ||
+		(b[0] == sealedVecMagicV2[0] && b[1] == sealedVecMagicV2[1] && b[2] == sealedVecMagicV2[2] && b[3] == sealedVecMagicV2[3])
 }
 
 func isNeuralModelID(modelID string) bool {
 	return modelID != "" && !strings.HasPrefix(modelID, "nektar-hash-")
 }
 
-func (s *Service) sealVectorBlobForStorage(ctx context.Context, shard string, isPrivate bool, plainQuant []byte) ([]byte, error) {
+func normVecDomain(class string) string {
+	c := strings.ToLower(strings.TrimSpace(class))
+	if c == "" {
+		return "general"
+	}
+	return c
+}
+
+func (s *Service) sealVectorBlobForStorage(ctx context.Context, rec store.FragmentRecord, isPrivate bool, plainQuant []byte) ([]byte, error) {
 	if !isPrivate {
 		return plainQuant, nil
 	}
 	if s == nil || s.Chain() == nil {
 		return nil, context.Canceled
 	}
-	ct, err := s.Chain().EncryptAtRest(ctx, "nektar-vec-v1:"+shard, plainQuant)
+	dom := normVecDomain(rec.Class)
+	if len(dom) > 255 {
+		dom = dom[:255]
+	}
+	ep := rec.LatticeEpoch
+	if rec.BorgGroup != "" && rec.BorgEpoch > 0 {
+		ep = uint64(rec.BorgEpoch)
+	}
+	scope := fmt.Sprintf("nektar-vec-v2:%s:lvl=%d:dom=%s:ep=%d", rec.Shard, rec.Level, dom, ep)
+	ct, err := s.Chain().EncryptAtRest(ctx, scope, plainQuant)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 4+len(ct))
-	copy(out[:4], sealedVecMagic[:])
-	copy(out[4:], ct)
+	hdrLen := 4 + 2 + 8 + 2 + len(dom)
+	out := make([]byte, hdrLen+len(ct))
+	copy(out[:4], sealedVecMagicV2[:])
+	binary.BigEndian.PutUint16(out[4:6], uint16(max(rec.Level, 0)))
+	binary.LittleEndian.PutUint64(out[6:14], ep)
+	binary.BigEndian.PutUint16(out[14:16], uint16(len(dom)))
+	copy(out[16:16+len(dom)], dom)
+	copy(out[hdrLen:], ct)
 	return out, nil
 }
 
-func (s *Service) openStoredVectorBlob(ctx context.Context, shard string, stored []byte) (plainQuant []byte, isPrivate bool, ok bool) {
+func (s *Service) openStoredVectorBlob(ctx context.Context, shard string, stored []byte) (plainQuant []byte, isPrivate bool, level int, ok bool) {
 	if !isSealedVecBlob(stored) {
-		return stored, false, len(stored) > 0
+		return stored, false, 0, len(stored) > 0
 	}
 	if s == nil || s.Chain() == nil {
-		return nil, true, false
+		return nil, true, 0, false
+	}
+	if stored[2] == sealedVecMagicV2[2] {
+		if len(stored) < 16 {
+			return nil, true, 0, false
+		}
+		lvl := int(binary.BigEndian.Uint16(stored[4:6]))
+		ep := binary.LittleEndian.Uint64(stored[6:14])
+		domLen := int(binary.BigEndian.Uint16(stored[14:16]))
+		if len(stored) <= 16+domLen {
+			return nil, true, lvl, false
+		}
+		dom := string(stored[16 : 16+domLen])
+		scope := fmt.Sprintf("nektar-vec-v2:%s:lvl=%d:dom=%s:ep=%d", shard, lvl, dom, ep)
+		pt, err := s.Chain().DecryptAtRest(ctx, scope, stored[16+domLen:])
+		if err != nil || len(pt) == 0 {
+			return nil, true, lvl, false
+		}
+		return pt, true, lvl, true
 	}
 	pt, err := s.Chain().DecryptAtRest(ctx, "nektar-vec-v1:"+shard, stored[4:])
 	if err != nil || len(pt) == 0 {
-		return nil, true, false
+		return nil, true, 0, false
 	}
-	return pt, true, true
+	return pt, true, 0, true
 }
 
 func fragVectorKey(shard string, seq int64) string {
@@ -104,6 +153,7 @@ func (s *Service) SetHybridEmbedder(emb vector.Embedder) {
 	s.hybridEmbedder = emb
 	s.vecIndex = nil
 	s.vecPrivate = nil
+	s.vecLevels = nil
 	s.vecLoaded = false
 	s.vecModelID = ""
 	s.vecHasSkippedPrivate = false
@@ -118,6 +168,7 @@ func (s *Service) ResetVectorIndexCache() {
 	s.vecMu.Lock()
 	s.vecIndex = nil
 	s.vecPrivate = nil
+	s.vecLevels = nil
 	s.vecLoaded = false
 	s.vecModelID = ""
 	s.vecHasSkippedPrivate = false
@@ -169,9 +220,11 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 	}
 	idx := s.vecIndex
 	privMap := s.vecPrivate
+	lvlMap := s.vecLevels
 	if !retryPrivateOnly || idx == nil {
 		idx = vector.NewHNSW()
 		privMap = make(map[string]bool)
+		lvlMap = make(map[string]int)
 	}
 	skippedPrivate := 0
 	if s.db != nil {
@@ -184,21 +237,32 @@ func (s *Service) ensureVectorIndex() (*vector.HNSW, map[string]bool, vector.Emb
 						continue
 					}
 				}
-				plainBlob, isPriv, ok := s.openStoredVectorBlob(bgCtx, row.Shard, row.VecBlob)
+				plainBlob, isPriv, lvl, ok := s.openStoredVectorBlob(bgCtx, row.Shard, row.VecBlob)
 				if !ok {
 					if isPriv {
 						skippedPrivate++
 					}
 					continue
 				}
-				if err := idx.UpsertBlob(k, plainBlob); err == nil && isPriv {
-					privMap[k] = true
+				if lvl == 0 {
+					if f, fErr := s.db.GetFragment(row.Shard, row.Seq); fErr == nil && f.Level > 0 {
+						lvl = f.Level
+					}
+				}
+				if err := idx.UpsertBlob(k, plainBlob); err == nil {
+					if isPriv {
+						privMap[k] = true
+					}
+					if lvl > 0 {
+						lvlMap[k] = lvl
+					}
 				}
 			}
 		}
 	}
 	s.vecIndex = idx
 	s.vecPrivate = privMap
+	s.vecLevels = lvlMap
 	s.vecModelID = modelID
 	s.vecLoaded = true
 	s.vecHasSkippedPrivate = skippedPrivate > 0
@@ -239,7 +303,7 @@ func (s *Service) indexFragmentEmbeddingBestEffort(ctx context.Context, rec stor
 	if err != nil {
 		return
 	}
-	storeBlob, err := s.sealVectorBlobForStorage(ctx, rec.Shard, isPrivate, plainBlob)
+	storeBlob, err := s.sealVectorBlobForStorage(ctx, rec, isPrivate, plainBlob)
 	if err != nil {
 		return
 	}
@@ -254,12 +318,20 @@ func (s *Service) indexFragmentEmbeddingBestEffort(ctx context.Context, rec stor
 		return
 	}
 	k := fragVectorKey(rec.Shard, rec.Seq)
-	if err := idx.UpsertBlob(k, plainBlob); err == nil && isPrivate {
+	if err := idx.UpsertBlob(k, plainBlob); err == nil && (isPrivate || rec.Level > 0) {
 		s.vecMu.Lock()
-		if s.vecPrivate == nil {
-			s.vecPrivate = make(map[string]bool)
+		if isPrivate {
+			if s.vecPrivate == nil {
+				s.vecPrivate = make(map[string]bool)
+			}
+			s.vecPrivate[k] = true
 		}
-		s.vecPrivate[k] = true
+		if rec.Level > 0 {
+			if s.vecLevels == nil {
+				s.vecLevels = make(map[string]int)
+			}
+			s.vecLevels[k] = rec.Level
+		}
 		s.vecMu.Unlock()
 	}
 }
@@ -270,6 +342,9 @@ func (s *Service) evictFragmentVector(shard string, seq int64) {
 	idx := s.vecIndex
 	if s.vecPrivate != nil {
 		delete(s.vecPrivate, k)
+	}
+	if s.vecLevels != nil {
+		delete(s.vecLevels, k)
 	}
 	s.vecMu.Unlock()
 	if idx != nil {
@@ -330,53 +405,65 @@ func (s *Service) embedQueryCached(ctx context.Context, emb vector.Embedder, que
 	return vec
 }
 
-func (s *Service) searchVectorCandidates(
-	ctx context.Context,
-	shard string,
-	allowedShards map[string]bool,
-	query string,
-	limit int,
-	allowPrivate bool,
-) (map[store.FragmentCoord]int, map[store.FragmentCoord]float64) {
+type vecSearchOpts struct {
+	shard         string
+	allowedShards map[string]bool
+	query         string
+	limit         int
+	allowPrivate  bool
+	maxLevel      int
+}
+
+func (s *Service) searchVectorCandidates(ctx context.Context, opts vecSearchOpts) (map[store.FragmentCoord]int, map[store.FragmentCoord]float64) {
 	idx, _, emb := s.ensureVectorIndex()
-	if emb == nil || idx == nil || idx.Len() == 0 || strings.TrimSpace(query) == "" {
+	if emb == nil || idx == nil || idx.Len() == 0 || strings.TrimSpace(opts.query) == "" {
 		return nil, nil
 	}
-	queryVec := s.embedQueryCached(ctx, emb, query)
+	queryVec := s.embedQueryCached(ctx, emb, opts.query)
 	if len(queryVec) == 0 {
 		return nil, nil
 	}
 	s.vecMu.RLock()
 	var privSnapshot map[string]bool
-	if !allowPrivate && len(s.vecPrivate) > 0 {
+	if !opts.allowPrivate && len(s.vecPrivate) > 0 {
 		privSnapshot = make(map[string]bool, len(s.vecPrivate))
 		for k, v := range s.vecPrivate {
 			privSnapshot[k] = v
 		}
 	}
+	var lvlSnapshot map[string]int
+	if opts.maxLevel >= 0 && len(s.vecLevels) > 0 {
+		lvlSnapshot = make(map[string]int, len(s.vecLevels))
+		for k, v := range s.vecLevels {
+			lvlSnapshot[k] = v
+		}
+	}
 	s.vecMu.RUnlock()
 
 	var allowFn func(string) bool
-	if shard != "" || len(allowedShards) > 0 || len(privSnapshot) > 0 {
+	if opts.shard != "" || len(opts.allowedShards) > 0 || len(privSnapshot) > 0 || len(lvlSnapshot) > 0 {
 		prefix := ""
-		if shard != "" {
-			prefix = shard + "\x00"
+		if opts.shard != "" {
+			prefix = opts.shard + "\x00"
 		}
 		allowFn = func(k string) bool {
 			if len(privSnapshot) > 0 && privSnapshot[k] {
 				return false
 			}
+			if len(lvlSnapshot) > 0 && lvlSnapshot[k] > opts.maxLevel {
+				return false
+			}
 			if prefix != "" {
 				return strings.HasPrefix(k, prefix)
 			}
-			if len(allowedShards) > 0 {
+			if len(opts.allowedShards) > 0 {
 				c, ok := parseFragVectorKey(k)
-				return ok && allowedShards[c.Shard]
+				return ok && opts.allowedShards[c.Shard]
 			}
 			return true
 		}
 	}
-	hits := idx.Search(queryVec, limit, allowFn)
+	hits := idx.Search(queryVec, opts.limit, allowFn)
 	if len(hits) == 0 {
 		return nil, nil
 	}
@@ -408,6 +495,7 @@ func (s *Service) searchGraphCandidates(
 	query string,
 	seedCoords []store.FragmentCoord,
 	limit int,
+	maxLevel int,
 ) map[store.FragmentCoord]int {
 	if s == nil || s.db == nil {
 		return nil
@@ -421,7 +509,7 @@ func (s *Service) searchGraphCandidates(
 	if len(seeds) == 0 {
 		return nil
 	}
-	ghits, err := s.db.TraverseMemoryEdges(shard, seeds, 2, limit)
+	ghits, err := s.db.TraverseMemoryEdgesWithMaxLevel(shard, seeds, 2, limit, maxLevel)
 	if err != nil || len(ghits) == 0 {
 		return nil
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -31,6 +32,8 @@ const (
 	SchemeV1 = "clka-brc369-v1"
 	// SchemeV2 identifies strict §6–§7 disjoint-tier + policy-bound CLKA envelopes.
 	SchemeV2 = "clka-brc369-v2"
+	// SchemeV3 identifies Two-Party BRC-42 ECDH K_{U,A} + full (t_i, psi_i, rho_i, pi_i, l) HKDF envelopes (§6 Eq. 316).
+	SchemeV3 = "clka-brc369-v3"
 	// BRC369LatticeDomain domain-separates CLKA wraps inside bcommon/keyed.
 	BRC369LatticeDomain = "nektar:lattice:brc369:v1"
 	// DefaultDomain is the base ontological class node when a fragment specifies no class.
@@ -51,6 +54,13 @@ var (
 // RootProvider derives the BRC-43 wallet-rooted 32-byte lattice master seed for (shard, epoch)
 // without exposing raw private keys outside wallet custody.
 type RootProvider func(ctx context.Context, shard string, epoch uint64) ([32]byte, error)
+
+// CounterpartyRootProvider derives a Two-Party BRC-42 ECDH root seed K_{U,A} = ECDH(sk_wallet, P_counterparty)
+// for (shard, epoch, counterpartyPubHex) inside wallet custody (§6 & App A).
+type CounterpartyRootProvider func(ctx context.Context, shard string, epoch uint64, counterpartyPubHex string) ([32]byte, error)
+
+// DefaultCounterpartyProvider resolves the default compressed secp256k1 counterparty pubkey hex for shard.
+type DefaultCounterpartyProvider func(ctx context.Context, shard string) (string, error)
 
 // DomainEdge expresses ontological dominance: Parent >= Child (holding Parent's key unlocks Child's key).
 type DomainEdge struct {
@@ -81,17 +91,30 @@ type Manifest struct {
 // SealedEnvelope is a BRC-369 keyed content envelope sealed under a CLKA (level, domain, epoch, hdp) node key.
 // Compatible with DisclosureSale paid atomic reveals via KeyCommitment == keyed.Commitment(k).
 type SealedEnvelope struct {
-	Scheme        string `json:"scheme"`               // "clka-brc369-v1"
-	Shard         string `json:"shard"`
-	Epoch         uint64 `json:"epoch"`
-	Level         int    `json:"level"`
-	Domain        string `json:"domain"`
-	PolicyHash    string `json:"policyHash,omitempty"` // optional committed Cedar policy hash bound into node key
-	ContentID     string `json:"contentId"`            // 32-byte hex HDP
-	KeyCommitment string `json:"keyCommitment"`        // 32-byte hex BRC-369 keyed.Commitment(k)
-	Salt          string `json:"salt"`                 // 4-byte hex BRC-369 segment salt
-	Ciphertext    string `json:"ciphertext"`           // hex BRC-369 sealed segment
-	NodeWrap      string `json:"nodeWrap"`             // hex content key wrapped to derived node key
+	Scheme          string `json:"scheme"`                    // "clka-brc369-v1" | "clka-brc369-v2" | "clka-brc369-v3"
+	Shard           string `json:"shard"`
+	Epoch           uint64 `json:"epoch"`
+	Level           int    `json:"level"`
+	Domain          string `json:"domain"`
+	PolicyHash      string `json:"policyHash,omitempty"`      // pi_i: committed Cedar + PolicyDAG hash bound into node key
+	Timestamp       int64  `json:"timestamp,omitempty"`       // t_i: unix timestamp bound into node key (§6 Eq. 316)
+	ContextTag      string `json:"contextTag,omitempty"`      // psi_i: contextual classifier bound into node key (§6 Eq. 316)
+	RefRoot         string `json:"refRoot,omitempty"`         // rho_i: prior anchored shard Merkle root bound into node key (§6 Eq. 316)
+	CounterpartyPub string `json:"counterpartyPub,omitempty"` // P_U / P_A: Two-Party BRC-42 ECDH counterparty pubkey hex
+	ContentID       string `json:"contentId"`                 // 32-byte hex HDP or blob digest
+	KeyCommitment   string `json:"keyCommitment"`             // 32-byte hex BRC-369 keyed.Commitment(k)
+	Salt            string `json:"salt"`                      // 4-byte hex BRC-369 segment salt
+	Ciphertext      string `json:"ciphertext"`                // hex BRC-369 sealed segment
+	NodeWrap        string `json:"nodeWrap"`                  // hex content key wrapped to derived node key
+}
+
+// SealContext carries the Paper §6 Eq. (316) & App A cryptographic context tuple (t_i, psi_i, rho_i, pi_i) + optional ECDH counterparty.
+type SealContext struct {
+	PolicyHash      string
+	Timestamp       int64
+	ContextTag      string
+	RefRoot         string
+	CounterpartyPub string
 }
 
 // Clearance holds the exact cryptographic keys provisioned to a principal for a shard epoch:
@@ -109,9 +132,10 @@ type Clearance struct {
 
 // ShardState persists per-shard lattice epoch & domain DAG topology (never persisting raw keys!).
 type ShardState struct {
-	Shard       string       `json:"shard"`
-	Epoch       uint64       `json:"epoch"`
-	DomainEdges []DomainEdge `json:"domainEdges,omitempty"`
+	Shard              string       `json:"shard"`
+	Epoch              uint64       `json:"epoch"`
+	CounterpartyPubHex string       `json:"counterpartyPub,omitempty"`
+	DomainEdges        []DomainEdge `json:"domainEdges,omitempty"`
 }
 
 // Persistence optionally persists shard epoch and domain DAG structure across restarts.
@@ -304,17 +328,22 @@ func ComputeManifestHash(m Manifest) (string, error) {
 }
 
 type fragmentNodeKeyInput struct {
-	levelKey   [32]byte
-	domainKey  [32]byte
-	shard      string
-	epoch      uint64
-	level      int
-	domain     string
-	policyHash string
-	contentID  [32]byte
+	levelKey        [32]byte
+	domainKey       [32]byte
+	shard           string
+	epoch           uint64
+	level           int
+	domain          string
+	policyHash      string
+	timestamp       int64
+	contextTag      string
+	refRoot         string
+	counterpartyPub string
+	contentID       [32]byte
 }
 
-// deriveFragmentNodeKey binds level key + domain secret + canonical CBOR fragment context (shard, epoch, level, domain, optional policyHash, hdp).
+// deriveFragmentNodeKey binds level key + domain secret + canonical CBOR fragment context
+// (shard, epoch, level, domain, policyHash pi_i, timestamp t_i, contextTag psi_i, refRoot rho_i, counterpartyPub, hdp).
 func deriveFragmentNodeKey(in fragmentNodeKeyInput) ([32]byte, error) {
 	var out [32]byte
 	entries := cbor.Map{
@@ -325,6 +354,18 @@ func deriveFragmentNodeKey(in fragmentNodeKeyInput) ([32]byte, error) {
 	}
 	if ph := strings.ToLower(strings.TrimSpace(in.policyHash)); ph != "" {
 		entries = append(entries, cbor.Pair{Key: uint64(4), Val: ph})
+	}
+	if in.timestamp > 0 {
+		entries = append(entries, cbor.Pair{Key: uint64(5), Val: uint64(in.timestamp)})
+	}
+	if ct := strings.TrimSpace(in.contextTag); ct != "" {
+		entries = append(entries, cbor.Pair{Key: uint64(6), Val: ct})
+	}
+	if rr := strings.ToLower(strings.TrimSpace(in.refRoot)); rr != "" {
+		entries = append(entries, cbor.Pair{Key: uint64(7), Val: rr})
+	}
+	if cp := strings.ToLower(strings.TrimSpace(in.counterpartyPub)); cp != "" {
+		entries = append(entries, cbor.Pair{Key: uint64(8), Val: cp})
 	}
 	ctxCBOR, err := core.EncodeCBOR(entries)
 	if err != nil {
@@ -355,20 +396,35 @@ func SealWithKeys(shard string, epoch uint64, level int, domain string, contentI
 //
 //nolint:revive // exported signature
 func SealWithKeysAndPolicy(shard string, epoch uint64, level int, domain, policyHash string, contentID [32]byte, levelKey, domainKey [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
+	return SealWithKeysAndContext(shard, epoch, level, domain, SealContext{PolicyHash: policyHash}, contentID, levelKey, domainKey, plaintext)
+}
+
+// SealWithKeysAndContext encrypts plaintext under a fresh BRC-369 content scalar k wrapped to the CLKA node key,
+// binding the full Paper §6 Eq. (316) & App A tuple (t_i, psi_i, rho_i, pi_i, l) + optional ECDH counterparty.
+//
+//nolint:revive // exported signature
+func SealWithKeysAndContext(shard string, epoch uint64, level int, domain string, sctx SealContext, contentID [32]byte, levelKey, domainKey [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
 	if err := clampLevel(level); err != nil {
 		return nil, [32]byte{}, err
 	}
 	dom := normDomain(domain)
-	ph := strings.ToLower(strings.TrimSpace(policyHash))
+	ph := strings.ToLower(strings.TrimSpace(sctx.PolicyHash))
+	ctag := strings.TrimSpace(sctx.ContextTag)
+	rroot := strings.ToLower(strings.TrimSpace(sctx.RefRoot))
+	cpub := strings.ToLower(strings.TrimSpace(sctx.CounterpartyPub))
 	nodeKey, err := deriveFragmentNodeKey(fragmentNodeKeyInput{
-		levelKey:   levelKey,
-		domainKey:  domainKey,
-		shard:      shard,
-		epoch:      epoch,
-		level:      level,
-		domain:     dom,
-		policyHash: ph,
-		contentID:  contentID,
+		levelKey:        levelKey,
+		domainKey:       domainKey,
+		shard:           shard,
+		epoch:           epoch,
+		level:           level,
+		domain:          dom,
+		policyHash:      ph,
+		timestamp:       sctx.Timestamp,
+		contextTag:      ctag,
+		refRoot:         rroot,
+		counterpartyPub: cpub,
+		contentID:       contentID,
 	})
 	if err != nil {
 		return nil, [32]byte{}, err
@@ -395,18 +451,26 @@ func SealWithKeysAndPolicy(shard string, epoch uint64, level int, domain, policy
 		core.Zero32Array(&k)
 		return nil, [32]byte{}, fmt.Errorf("lattice: wrap to node key: %w", err)
 	}
+	scheme := SchemeV2
+	if cpub != "" || sctx.Timestamp > 0 || ctag != "" || rroot != "" {
+		scheme = SchemeV3
+	}
 	return &SealedEnvelope{
-		Scheme:        SchemeV2,
-		Shard:         shard,
-		Epoch:         epoch,
-		Level:         level,
-		Domain:        dom,
-		PolicyHash:    ph,
-		ContentID:     hex.EncodeToString(contentID[:]),
-		KeyCommitment: hex.EncodeToString(commit[:]),
-		Salt:          hex.EncodeToString(salt[:]),
-		Ciphertext:    hex.EncodeToString(ct),
-		NodeWrap:      hex.EncodeToString(wrap),
+		Scheme:          scheme,
+		Shard:           shard,
+		Epoch:           epoch,
+		Level:           level,
+		Domain:          dom,
+		PolicyHash:      ph,
+		Timestamp:       sctx.Timestamp,
+		ContextTag:      ctag,
+		RefRoot:         rroot,
+		CounterpartyPub: cpub,
+		ContentID:       hex.EncodeToString(contentID[:]),
+		KeyCommitment:   hex.EncodeToString(commit[:]),
+		Salt:            hex.EncodeToString(salt[:]),
+		Ciphertext:      hex.EncodeToString(ct),
+		NodeWrap:        hex.EncodeToString(wrap),
 	}, k, nil
 }
 
@@ -521,14 +585,18 @@ func openWithNodeKeys(env *SealedEnvelope, levelKey, domainKey [32]byte) ([]byte
 	copy(salt[:], saltBytes)
 
 	nodeKey, err := deriveFragmentNodeKey(fragmentNodeKeyInput{
-		levelKey:   levelKey,
-		domainKey:  domainKey,
-		shard:      env.Shard,
-		epoch:      env.Epoch,
-		level:      env.Level,
-		domain:     env.Domain,
-		policyHash: env.PolicyHash,
-		contentID:  cid,
+		levelKey:        levelKey,
+		domainKey:       domainKey,
+		shard:           env.Shard,
+		epoch:           env.Epoch,
+		level:           env.Level,
+		domain:          env.Domain,
+		policyHash:      env.PolicyHash,
+		timestamp:       env.Timestamp,
+		contextTag:      env.ContextTag,
+		refRoot:         env.RefRoot,
+		counterpartyPub: env.CounterpartyPub,
+		contentID:       cid,
 	})
 	if err != nil {
 		return nil, err
@@ -712,12 +780,14 @@ func OpenClearanceBsecret(rec *bstack.BsecretRecord, epochSymKey [32]byte) (*Cle
 
 // Manager coordinates per-shard CLKA epochs, domain privilege DAGs, sealing/opening, and clearance provisioning.
 type Manager struct {
-	mu       sync.RWMutex
-	rootFn   RootProvider
-	persist  Persistence
-	states   map[string]*ShardState
-	lvlCache map[string][32]byte
-	domCache map[string][32]byte
+	mu          sync.RWMutex
+	rootFn      RootProvider
+	cpRootFn    CounterpartyRootProvider
+	defaultCPFn DefaultCounterpartyProvider
+	persist     Persistence
+	states      map[string]*ShardState
+	lvlCache    map[string][32]byte
+	domCache    map[string][32]byte
 }
 
 // NewManager creates a CLKA Manager backed by a BRC-43 RootProvider.
@@ -728,6 +798,78 @@ func NewManager(rootFn RootProvider) *Manager {
 		lvlCache: make(map[string][32]byte),
 		domCache: make(map[string][32]byte),
 	}
+}
+
+// AttachTwoPartyECDH wires BRC-42 Two-Party ECDH root derivation K_{U,A} = ECDH(sk_wallet, P_counterparty)
+// and a default counterparty pubkey resolver onto Manager (§6 & App A).
+func (m *Manager) AttachTwoPartyECDH(cpRootFn CounterpartyRootProvider, defaultCPFn DefaultCounterpartyProvider) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.cpRootFn = cpRootFn
+	m.defaultCPFn = defaultCPFn
+	m.mu.Unlock()
+}
+
+// SetCounterpartyPub pairs an explicit User/Operator compressed secp256k1 public key P_U with shard
+// so all subsequent seals and clearances derive roots from K_{U,A} = ECDH(sk_A, P_U) = ECDH(sk_U, P_A).
+func (m *Manager) SetCounterpartyPub(shard, pubHex string) error {
+	clean := strings.ToLower(strings.TrimSpace(pubHex))
+	if clean != "" {
+		if _, _, err := core.ParseStrictCompressedPubKey(clean); err != nil {
+			return fmt.Errorf("lattice: invalid counterparty pubkey: %w", err)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur := m.getOrInitStateLocked(shard)
+	next := *cur
+	next.CounterpartyPubHex = clean
+	if m.persist != nil {
+		if err := m.persist.SaveLatticeState(next); err != nil {
+			return err
+		}
+	}
+	m.states[shard] = &next
+	m.clearShardKeyCacheLocked(shard)
+	return nil
+}
+
+func (m *Manager) resolveActiveCounterparty(ctx context.Context, shard string) string {
+	m.mu.RLock()
+	st := m.states[shard]
+	var cp string
+	if st != nil {
+		cp = st.CounterpartyPubHex
+	}
+	defFn := m.defaultCPFn
+	cpFn := m.cpRootFn
+	m.mu.RUnlock()
+	if cp != "" {
+		return cp
+	}
+	if cpFn != nil && defFn != nil {
+		if derived, err := defFn(ctx, shard); err == nil {
+			return strings.ToLower(strings.TrimSpace(derived))
+		}
+	}
+	return ""
+}
+
+func (m *Manager) resolveRoot(ctx context.Context, shard string, epoch uint64, counterpartyPub string) ([32]byte, error) {
+	cp := strings.ToLower(strings.TrimSpace(counterpartyPub))
+	m.mu.RLock()
+	cpFn := m.cpRootFn
+	rFn := m.rootFn
+	m.mu.RUnlock()
+	if cp != "" && cpFn != nil {
+		return cpFn(ctx, shard, epoch, cp)
+	}
+	if rFn == nil {
+		return [32]byte{}, errors.New("lattice: nil root provider")
+	}
+	return rFn(ctx, shard, epoch)
 }
 
 func (m *Manager) clearShardKeyCacheLocked(shard string) {
@@ -746,10 +888,11 @@ func (m *Manager) clearShardKeyCacheLocked(shard string) {
 	}
 }
 
-func (m *Manager) cachedShardKeys(ctx context.Context, shard string, epoch uint64, level int, domain string) ([32]byte, [32]byte, error) {
+func (m *Manager) cachedShardKeysForCP(ctx context.Context, shard string, epoch uint64, level int, domain, counterpartyPub string) ([32]byte, [32]byte, error) {
 	dom := normDomain(domain)
-	lkKey := fmt.Sprintf("%s\x00%d\x00%d", shard, epoch, level)
-	dkKey := fmt.Sprintf("%s\x00%d\x00%s", shard, epoch, dom)
+	cp := strings.ToLower(strings.TrimSpace(counterpartyPub))
+	lkKey := fmt.Sprintf("%s\x00%d\x00%d\x00%s", shard, epoch, level, cp)
+	dkKey := fmt.Sprintf("%s\x00%d\x00%s\x00%s", shard, epoch, dom, cp)
 
 	m.mu.RLock()
 	lk, hasLK := m.lvlCache[lkKey]
@@ -759,7 +902,7 @@ func (m *Manager) cachedShardKeys(ctx context.Context, shard string, epoch uint6
 		return lk, dk, nil
 	}
 
-	root, err := m.rootFn(ctx, shard, epoch)
+	root, err := m.resolveRoot(ctx, shard, epoch, cp)
 	if err != nil {
 		return [32]byte{}, [32]byte{}, err
 	}
@@ -802,6 +945,28 @@ func (m *Manager) cachedShardKeys(ctx context.Context, shard string, epoch uint6
 	m.domCache[dkKey] = dk
 	m.mu.Unlock()
 	return lk, dk, nil
+}
+
+// ComputeTierContentHMAC computes a deterministic tier-keyed HMAC-SHA256 over plaintext so private
+// SQLite/Git blob ContentSHA256 digests never leak unsalted SHA256(plaintext) across clearance levels (§7).
+func (m *Manager) ComputeTierContentHMAC(ctx context.Context, shard string, epoch uint64, level int, plaintext []byte) (string, error) {
+	if m == nil {
+		return "", errors.New("lattice: nil manager")
+	}
+	if epoch == 0 {
+		epoch = m.CurrentEpoch(shard)
+	}
+	cp := m.resolveActiveCounterparty(ctx, shard)
+	lk, dk, err := m.cachedShardKeysForCP(ctx, shard, epoch, level, DefaultDomain, cp)
+	core.Zero32Array(&dk)
+	if err != nil {
+		return "", err
+	}
+	defer core.Zero32Array(&lk)
+	mac := hmac.New(sha256.New, lk[:])
+	_, _ = mac.Write([]byte("nektar:lattice:content-mac:v1:"))
+	_, _ = mac.Write(plaintext)
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 // SetPersistence attaches durable epoch/DAG persistence and loads existing shard states.
@@ -870,7 +1035,7 @@ func (m *Manager) SetDomainHierarchy(shard string, edges []DomainEdge) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur := m.getOrInitStateLocked(shard)
-	next := ShardState{Shard: shard, Epoch: cur.Epoch, DomainEdges: norm}
+	next := ShardState{Shard: shard, Epoch: cur.Epoch, CounterpartyPubHex: cur.CounterpartyPubHex, DomainEdges: norm}
 	if m.persist != nil {
 		if err := m.persist.SaveLatticeState(next); err != nil {
 			return err
@@ -927,9 +1092,10 @@ func (m *Manager) RotateEpoch(shard string) (uint64, error) {
 	defer m.mu.Unlock()
 	cur := m.getOrInitStateLocked(shard)
 	next := ShardState{
-		Shard:       shard,
-		Epoch:       cur.Epoch + 1,
-		DomainEdges: append([]DomainEdge(nil), cur.DomainEdges...),
+		Shard:              shard,
+		Epoch:              cur.Epoch + 1,
+		CounterpartyPubHex: cur.CounterpartyPubHex,
+		DomainEdges:        append([]DomainEdge(nil), cur.DomainEdges...),
 	}
 	if m.persist != nil {
 		if err := m.persist.SaveLatticeState(next); err != nil {
@@ -943,6 +1109,10 @@ func (m *Manager) RotateEpoch(shard string) (uint64, error) {
 
 // BuildManifest constructs the public, canonical CBOR-hashed Manifest with AEAD edge tokens for (shard, epoch).
 func (m *Manager) BuildManifest(ctx context.Context, shard string, epoch uint64) (*Manifest, error) {
+	return m.buildManifestWithCP(ctx, shard, epoch, m.resolveActiveCounterparty(ctx, shard))
+}
+
+func (m *Manager) buildManifestWithCP(ctx context.Context, shard string, epoch uint64, cp string) (*Manifest, error) {
 	m.mu.RLock()
 	st := m.states[shard]
 	var edges []DomainEdge
@@ -956,7 +1126,7 @@ func (m *Manager) BuildManifest(ctx context.Context, shard string, epoch uint64)
 	if epoch == 0 {
 		epoch = 1
 	}
-	root, err := m.rootFn(ctx, shard, epoch)
+	root, err := m.resolveRoot(ctx, shard, epoch, cp)
 	if err != nil {
 		return nil, err
 	}
@@ -1010,20 +1180,29 @@ func (m *Manager) BuildManifest(ctx context.Context, shard string, epoch uint64)
 
 // SealFragment encrypts plaintext for (shard, level, domain, contentID) under the shard's current CLKA epoch.
 func (m *Manager) SealFragment(ctx context.Context, shard string, level int, domain string, contentID [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
-	return m.SealFragmentWithPolicy(ctx, shard, level, domain, "", contentID, plaintext)
+	return m.SealFragmentWithContext(ctx, shard, level, domain, SealContext{}, contentID, plaintext)
 }
 
 // SealFragmentWithPolicy encrypts plaintext for (shard, level, domain, policyHash, contentID) under the shard's current CLKA epoch.
 func (m *Manager) SealFragmentWithPolicy(ctx context.Context, shard string, level int, domain, policyHash string, contentID [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
+	return m.SealFragmentWithContext(ctx, shard, level, domain, SealContext{PolicyHash: policyHash}, contentID, plaintext)
+}
+
+// SealFragmentWithContext encrypts plaintext under the shard's Two-Party BRC-42 ECDH root and binds
+// the full Paper §6 Eq. (316) & App A context tuple (t_i, psi_i, rho_i, pi_i, l).
+func (m *Manager) SealFragmentWithContext(ctx context.Context, shard string, level int, domain string, sctx SealContext, contentID [32]byte, plaintext []byte) (*SealedEnvelope, [32]byte, error) {
 	if err := clampLevel(level); err != nil {
 		return nil, [32]byte{}, err
 	}
 	epoch := m.CurrentEpoch(shard)
-	lvlKey, domKey, err := m.cachedShardKeys(ctx, shard, epoch, level, domain)
+	if strings.TrimSpace(sctx.CounterpartyPub) == "" {
+		sctx.CounterpartyPub = m.resolveActiveCounterparty(ctx, shard)
+	}
+	lvlKey, domKey, err := m.cachedShardKeysForCP(ctx, shard, epoch, level, domain, sctx.CounterpartyPub)
 	if err != nil {
 		return nil, [32]byte{}, err
 	}
-	return SealWithKeysAndPolicy(shard, epoch, level, domain, policyHash, contentID, lvlKey, domKey, plaintext)
+	return SealWithKeysAndContext(shard, epoch, level, domain, sctx, contentID, lvlKey, domKey, plaintext)
 }
 
 func (m *Manager) deriveEnvelopeTierKey(root [32]byte, env *SealedEnvelope, principalLevel int) ([32]byte, error) {
@@ -1056,7 +1235,7 @@ func (m *Manager) OpenFragmentForPrincipal(ctx context.Context, env *SealedEnvel
 	if principalLevel < env.Level {
 		return nil, fmt.Errorf("%w: principal level %d < fragment level %d", ErrUpwardTraversal, principalLevel, env.Level)
 	}
-	root, err := m.rootFn(ctx, env.Shard, env.Epoch)
+	root, err := m.resolveRoot(ctx, env.Shard, env.Epoch, env.CounterpartyPub)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,7 +1276,7 @@ func (m *Manager) OpenFragmentForPrincipalDomains(ctx context.Context, env *Seal
 	for l := 0; l <= principalLevel; l++ {
 		levels[l] = l
 	}
-	clr, man, err := m.provisionClearanceAtEpoch(ctx, env.Shard, env.Epoch, principalLevel, levels, principalDomains)
+	clr, man, err := m.provisionClearanceAtEpochWithCP(ctx, env.Shard, env.Epoch, env.CounterpartyPub, principalLevel, levels, principalDomains)
 	if err != nil {
 		return nil, err
 	}
@@ -1105,10 +1284,14 @@ func (m *Manager) OpenFragmentForPrincipalDomains(ctx context.Context, env *Seal
 }
 
 func (m *Manager) provisionClearanceAtEpoch(ctx context.Context, shard string, epoch uint64, maxLevel int, allowedLevels []int, domains []string) (*Clearance, *Manifest, error) {
+	return m.provisionClearanceAtEpochWithCP(ctx, shard, epoch, m.resolveActiveCounterparty(ctx, shard), maxLevel, allowedLevels, domains)
+}
+
+func (m *Manager) provisionClearanceAtEpochWithCP(ctx context.Context, shard string, epoch uint64, cpPub string, maxLevel int, allowedLevels []int, domains []string) (*Clearance, *Manifest, error) { //nolint:revive // internal helper
 	if err := clampLevel(maxLevel); err != nil {
 		return nil, nil, err
 	}
-	root, err := m.rootFn(ctx, shard, epoch)
+	root, err := m.resolveRoot(ctx, shard, epoch, cpPub)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1152,7 +1335,7 @@ func (m *Manager) provisionClearanceAtEpoch(ctx context.Context, shard string, e
 		domKeys[nd] = hex.EncodeToString(sk[:])
 		core.Zero32Array(&sk)
 	}
-	man, err := m.BuildManifest(ctx, shard, epoch)
+	man, err := m.buildManifestWithCP(ctx, shard, epoch, cpPub)
 	if err != nil {
 		return nil, nil, err
 	}

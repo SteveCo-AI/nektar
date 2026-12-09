@@ -223,11 +223,40 @@ type AnchorPolicy = {
   cadenceSec: number
 }
 
+type AORGKind = 'episode' | 'derived' | 'refinement'
+
+type FragmentClaim = {
+  index: number
+  text: string
+  literal?: string
+  claimHash: string
+  startOffset?: number
+  endOffset?: number
+  active: boolean
+  supersededBy?: string
+  contradicted?: string
+}
+
+type RefinementEdgeView = {
+  targetShard: string
+  targetSeq?: number
+  targetHdp?: string
+  targetLeaf?: string
+  targetClaim?: number
+  targetClaimHash?: string
+  sourceClaim?: number
+  kind: 'derived_from' | 'refines' | 'supersedes' | 'qualifies' | 'contradicts' | 'corroborates' | string
+  reason?: string
+}
+
 export type FeedFragment = {
   shard: string
   seq: number
   hdp: string
   text: string
+  aorgKind?: AORGKind
+  claims?: FragmentClaim[]
+  refines?: RefinementEdgeView[]
   encrypted?: boolean
   borgGroup?: string
   level: number
@@ -1173,6 +1202,7 @@ export type PlaygroundTurn = {
   citationsChecked?: number
   citationsMined?: number
   truthNote?: string
+  derivedVertex?: { shard: string; seq: number; aorgKind?: AORGKind }
   recalledFragments?: PlaygroundRecalledFragment[]
   toolTrace?: PlaygroundToolTrace[]
   error?: string
@@ -1190,6 +1220,8 @@ export type VerifyReceiptPayload = {
   receiptToken?: string
   citationsChecked?: number
   citationsMined?: number
+  claimProofsVerified?: number
+  premiseAncestorsVerified?: number
   verifiedSpans?: VerifiedSpan[]
   sources?: CitedSource[]
   zkAttestation?: import('./custodyZk').ZkAttestationResult | null

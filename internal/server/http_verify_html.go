@@ -703,8 +703,9 @@ const verifyInspectorJS = `
         if(i>0){
           const px = padX + (i-1)*stepX;
           const ed = edgeByFrom[n.shard+'#'+n.seq];
-          const lbl = ed ? ed.kind : 'update';
-          const edgeCol = lbl==='contradicts' ? '#ef5f5f' : (lbl==='refines' ? '#56b6e6' : (lbl==='qualifies' ? '#4cc26b' : '#f59e0b'));
+          const claimTag = ed && typeof ed.toClaim === 'number' ? '#' + ed.toClaim : '';
+          const lbl = (ed ? ed.kind : 'update') + claimTag;
+          const edgeCol = !ed ? '#f59e0b' : (ed.kind==='contradicts' ? '#ef5f5f' : (ed.kind==='derived_from' ? '#a78bfa' : (ed.kind==='refines' ? '#56b6e6' : (ed.kind==='qualifies' ? '#4cc26b' : '#f59e0b'))));
           edgesSVG += '<line x1="'+(px+14)+'" y1="'+cy+'" x2="'+(x-14)+'" y2="'+cy+'" stroke="'+edgeCol+'" stroke-opacity=".55" stroke-width="2"/>';
           edgesSVG += '<text x="'+((px+x)/2)+'" y="'+(cy-8)+'" text-anchor="middle" fill="#8b8379" font-size="9.5" font-family="system-ui,sans-serif">'+esc(lbl)+'</text>';
         }
@@ -988,18 +989,22 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
       const cites = Array.isArray(data.citations) ? data.citations : [];
       let citesHtml = '';
       for (const c of cites) {
+        const claimSuffix = typeof c.claim === 'number' ? ('#' + esc(c.claim)) : '';
+        const mpeInfo = c.disclosedClaims > 0 ? (' · MPE selective (' + esc(c.disclosedClaims) + ')') : '';
         const txInfo = c.anchorTxId ? (' · tx ' + esc(c.anchorTxId.slice(0, 16)) + '…' + (c.blockHeight > 0 ? ' · block #' + esc(c.blockHeight) : ' · broadcast')) : ' · signed draft';
-        citesHtml += '<pre>' + esc(c.shard + '#' + c.seq) + txInfo + '\n"' + esc(c.preview || '') + '"</pre>';
+        citesHtml += '<pre>' + esc(c.shard + '#' + c.seq) + claimSuffix + mpeInfo + txInfo + '\n"' + esc(c.preview || '') + '"</pre>';
       }
       const ansHtml = data.answer
         ? (v === 'red'
           ? '<p class="meta" style="color:var(--bad);font-weight:600">UNVERIFIED / TAMPERED CLAIM: <span style="text-decoration:line-through">' + esc(data.answer) + '</span></p>'
           : '<p class="ans">' + esc(data.answer) + '</p>')
         : '';
+      const aorgExtra = (data.claimProofsVerified ? ' · ' + esc(data.claimProofsVerified) + ' MPE claim proof(s)' : '') +
+        (data.premiseAncestorsVerified ? ' · ' + esc(data.premiseAncestorsVerified) + ' AORG premise ancestor(s)' : '');
       out.innerHTML = '<span class="st ' + badgeCls + '"><span class="dot"></span>' + esc(lbl) + '</span>' +
         ansHtml +
         citesHtml +
-        '<p class="meta">' + esc(cites.length) + ' citation(s) · ' + (data.network ? 'network: ' + esc(data.network) + ' · ' : '') + esc(data.reason || data.error || '') + '</p>' +
+        '<p class="meta">' + esc(cites.length) + ' citation(s)' + aorgExtra + ' · ' + (data.network ? 'network: ' + esc(data.network) + ' · ' : '') + esc(data.reason || data.error || '') + '</p>' +
         '<p class="meta">' + esc(data.truthNote || 'Proofs establish recorded, unaltered, and derivable, never objective truth.') + '</p>';
     } catch (e) {
       out.innerHTML = '<span class="st red"><span class="dot"></span>Bundle verification error</span><p class="meta">' + esc(e.message || e) + '</p>';

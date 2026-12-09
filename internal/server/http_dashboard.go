@@ -388,7 +388,12 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 	for _, f := range frags {
 		encrypted := f.BorgGroup != "" || f.LatticeEpoch > 0
 		restricted := !isOperator && (f.Level > 0 || strings.HasPrefix(f.Shard, "repo-") || strings.HasPrefix(f.Shard, "code-"))
+		rawPlain, hasPlain := a.dashboardReadablePlaintext(ctx, isOperator, restricted, f)
+		aorgKind, claims, refines, projectedPlain := a.mem.InspectDashboardFragmentClaims(f, rawPlain)
 		txt := a.dashboardFeedText(ctx, isOperator, restricted, f)
+		if hasPlain && projectedPlain != "" {
+			txt = shortStr(projectedPlain, 500)
+		}
 		batchKey := fmt.Sprintf("%s#%d", f.Shard, f.BatchN)
 		// Fail closed if unsettled anchor lookup errored or fragment has no recorded anchor txid.
 		settled := uErr == nil && f.BatchN >= 0 && f.AnchorTxID != "" && !unsettledKeys[batchKey]
@@ -434,6 +439,13 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 			"branches":     branches,
 			"origin":       origin,
 			"revisions":    revs,
+			"aorgKind":     aorgKind,
+		}
+		if len(claims) > 0 {
+			row["claims"] = claims
+		}
+		if len(refines) > 0 {
+			row["refines"] = refines
 		}
 		if purch != nil {
 			row["purchase"] = purch
@@ -441,6 +453,20 @@ func (a *App) formatDashboardFeedRows(ctx context.Context, isOperator bool, frag
 		feedRows = append(feedRows, row)
 	}
 	return feedRows
+}
+
+func (a *App) dashboardReadablePlaintext(ctx context.Context, isOperator, restricted bool, f store.FragmentRecord) (string, bool) {
+	if restricted || f.BorgGroup != "" {
+		return "", false
+	}
+	if f.LatticeEpoch > 0 {
+		if !isOperator {
+			return "", false
+		}
+		plain, ok := a.mem.OpenLocalFragmentPreview(ctx, f)
+		return plain, ok && strings.TrimSpace(plain) != ""
+	}
+	return string(f.Data), len(f.Data) > 0
 }
 
 func (a *App) dashboardFeedText(ctx context.Context, isOperator, restricted bool, f store.FragmentRecord) string {

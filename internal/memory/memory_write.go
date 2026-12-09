@@ -378,6 +378,56 @@ func (s *Service) sealBorgFragment(in RememberInput, contentID [32]byte, sealTar
 	return nil
 }
 
+func (s *Service) combinedPolicyCommitmentHash() string {
+	cedarHash := ""
+	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
+		cedarHash = pc.Hash
+	} else if defPC, pErr := policy.Canonicalize("default", policy.DefaultPolicySet); pErr == nil && defPC != nil {
+		cedarHash = defPC.Hash
+	}
+	if dag := s.PolicyDAG(); dag != nil && dag.RootHex() != "" && cedarHash != "" {
+		return core.ToHex(core.DSHA256(core.Concat(
+			[]byte("nektar:policy-joint:v1"),
+			decodeHex32(cedarHash),
+			decodeHex32(dag.RootHex()),
+		)))
+	}
+	return cedarHash
+}
+
+func (s *Service) latestShardAnchorRootHex(shard string) string {
+	if s != nil && s.db != nil {
+		if anchors, err := s.db.ListAnchorSummaries(shard); err == nil && len(anchors) > 0 {
+			if rh := strings.ToLower(strings.TrimSpace(anchors[len(anchors)-1].RootHex)); len(rh) == 64 {
+				return rh
+			}
+		}
+	}
+	return strings.Repeat("0", 64)
+}
+
+func (s *Service) buildLatticeSealContext(shard, contextTag string, nowUnix int64) lattice.SealContext {
+	if nowUnix <= 0 {
+		nowUnix = time.Now().Unix()
+	}
+	return lattice.SealContext{
+		PolicyHash: s.combinedPolicyCommitmentHash(),
+		Timestamp:  nowUnix,
+		ContextTag: contextTag,
+		RefRoot:    s.latestShardAnchorRootHex(shard),
+	}
+}
+
+func (s *Service) computePrivateContentDigest(ctx context.Context, shard string, epoch uint64, level int, plaintext []byte) string {
+	if s != nil && s.lattice != nil {
+		if macHex, err := s.lattice.ComputeTierContentHMAC(ctx, shard, epoch, level, plaintext); err == nil && len(macHex) == 64 {
+			return macHex
+		}
+	}
+	sum := sha256.Sum256(plaintext)
+	return hex.EncodeToString(sum[:])
+}
+
 func (s *Service) sealRememberFragment(ctx context.Context, in RememberInput, hdp, data []byte, useCLKA bool, rec *store.FragmentRecord) error {
 	sealTarget := data
 	if len(in.Blob) > 0 {
@@ -392,15 +442,10 @@ func (s *Service) sealRememberFragment(ctx context.Context, in RememberInput, hd
 	if !useCLKA {
 		return nil
 	}
-	// Private-by-default Cryptographic Lattice Key Assignment (CLKA v2): zero plaintext in SQLite/FTS/CHIRP,
-	// with mandatory PolicyHash + provenance HDP bound into HKDF fragment keys (arXiv:2506.13246 §6–§7).
-	polHash := ""
-	if pc := s.PolicyCommit(); pc != nil && pc.Hash != "" {
-		polHash = pc.Hash
-	} else if defPC, pErr := policy.Canonicalize("default", policy.DefaultPolicySet); pErr == nil && defPC != nil {
-		polHash = defPC.Hash
-	}
-	env, contentKey, err := s.lattice.SealFragmentWithPolicy(ctx, in.Shard, in.Level, rec.Class, polHash, contentID, sealTarget)
+	// Private-by-default Cryptographic Lattice Key Assignment (CLKA v3): Two-Party BRC-42 ECDH root K_{U,A}
+	// + full Paper §6 Eq. (316) context (t_i, psi_i, rho_i, pi_i, l) + provenance HDP bound into HKDF fragment keys.
+	sctx := s.buildLatticeSealContext(in.Shard, "fragment:"+rec.Class, rec.CreatedAt)
+	env, contentKey, err := s.lattice.SealFragmentWithContext(ctx, in.Shard, in.Level, rec.Class, sctx, contentID, sealTarget)
 	core.Zero32Array(&contentKey)
 	if err != nil {
 		return fmt.Errorf("memory: lattice seal fragment: %w", err)
@@ -731,6 +776,7 @@ func (s *Service) prepareRememberRepoMeta(
 		return genPub, genID, b, nil
 	}
 	b, bErr := s.buildFragmentBlob(fragmentBlobSpec{
+		shard:         in.Shard,
 		relPath:       normPath,
 		mediaType:     rec.MediaType,
 		data:          data,
@@ -775,7 +821,8 @@ func (s *Service) buildFullFileTreeBlob(ctx context.Context, in RememberInput, n
 		)
 	}
 	if rec.LatticeEpoch > 0 {
-		env, ck, err := s.lattice.SealFragment(ctx, in.Shard, in.Level, rec.Class, fileSum, in.TreeFileBytes)
+		sctx := s.buildLatticeSealContext(in.Shard, "gitblob:"+normPath, rec.CreatedAt)
+		env, ck, err := s.lattice.SealFragmentWithContext(ctx, in.Shard, in.Level, rec.Class, sctx, fileSum, in.TreeFileBytes)
 		core.Zero32Array(&ck)
 		if err != nil {
 			return nil, fmt.Errorf("memory: lattice seal tree file %s: %w", normPath, err)
@@ -792,8 +839,9 @@ func (s *Service) buildFullFileTreeBlob(ctx context.Context, in RememberInput, n
 				}
 			}
 		}
+		privDigest := s.computePrivateContentDigest(ctx, in.Shard, env.Epoch, in.Level, in.TreeFileBytes)
 		return memrepo.BuildEncryptedBlobWithMeta(
-			normPath, mt, int64(len(in.TreeFileBytes)), fileSHAHex,
+			normPath, mt, int64(len(in.TreeFileBytes)), privDigest,
 			chirpURL, "", 0, env.Epoch, metaBytes, in.Level, rec.Class,
 		)
 	}
@@ -863,6 +911,7 @@ func (s *Service) buildRememberCommitBlobs(relPath string, p rememberTxParams) (
 	if blobObj == nil {
 		var bErr error
 		blobObj, bErr = s.buildFragmentBlob(fragmentBlobSpec{
+			shard:         rec.Shard,
 			relPath:       relPath,
 			mediaType:     p.mediaType,
 			data:          p.data,

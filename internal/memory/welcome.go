@@ -202,7 +202,17 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 			rank++
 		}
 	}
-	vecRanks, _ := s.searchVectorCandidates(ctx, "", allowedShards, in.Query, 120, !in.DisallowPrivate && !in.DisallowBorg)
+	maxLvl := 100
+	if in.Principal.ID != "" {
+		maxLvl = int(in.Principal.Level)
+	}
+	vecRanks, _ := s.searchVectorCandidates(ctx, vecSearchOpts{
+		allowedShards: allowedShards,
+		query:         in.Query,
+		limit:         120,
+		allowPrivate:  !in.DisallowPrivate && !in.DisallowBorg,
+		maxLevel:      maxLvl,
+	})
 
 	seedCoords := make([]store.FragmentCoord, 0, 12)
 	for i := 0; i < len(orderedCoords) && i < 8; i++ {
@@ -213,7 +223,7 @@ func (s *Service) recallAllShardsRanked(ctx context.Context, shards []string, in
 			seedCoords = append(seedCoords, c)
 		}
 	}
-	graphRanks := s.searchGraphCandidates("", allowedShards, in.Query, seedCoords, 120)
+	graphRanks := s.searchGraphCandidates("", allowedShards, in.Query, seedCoords, 120, maxLvl)
 
 	// Pull any cross-shard 1/2-hop graph or vector hits not already retrieved per-shard,
 	// enforcing identical Cedar authz, leaf integrity, SPV verify-before-decrypt, and Trojan sanitization.

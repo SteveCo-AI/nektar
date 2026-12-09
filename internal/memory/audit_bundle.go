@@ -1028,31 +1028,39 @@ func verifyAuditRevocationAnchorBinding(ctx context.Context, rp AuditRevocationP
 	return true, ""
 }
 
-func verifyAuditRotationAndRevocation(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
+func verifyAuditRotationChain(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
 	genPub := strings.TrimSpace(opts.ExpectedGenesisPub)
 	if genPub == "" {
 		genPub = strings.TrimSpace(bundle.GenesisIssuerPub)
 	}
-	if genPub != "" {
-		if len(bundle.RotationChain) == 0 {
-			if !strings.EqualFold(genPub, bundle.Receipt.IssuerPub) {
-				return false, "receipt issuerPub mismatches expected genesis pubkey (missing RotationChain)"
-			}
-		} else {
-			tipPub, rErr := contracts.VerifyRotationCertChainAt(genPub, bundle.RotationChain, bundle.Receipt.Timestamp)
-			if rErr != nil {
-				return false, fmt.Sprintf("rotation certificate chain invalid: %v", rErr)
-			}
-			if !strings.EqualFold(tipPub, bundle.Receipt.IssuerPub) {
-				return false, "rotation certificate chain tip mismatches receipt issuerPub"
-			}
-			for i, rpb := range bundle.RotationProofs {
-				if _, err := verifyAuditSPVBundle(ctx, rpb, opts); err != nil {
-					return false, fmt.Sprintf("rotation proof %d %v", i, err)
-				}
-			}
-			out.RotationVerified = true
+	if genPub == "" {
+		return true, ""
+	}
+	if len(bundle.RotationChain) == 0 {
+		if !strings.EqualFold(genPub, bundle.Receipt.IssuerPub) {
+			return false, "receipt issuerPub mismatches expected genesis pubkey (missing RotationChain)"
 		}
+		return true, ""
+	}
+	tipPub, rErr := contracts.VerifyRotationCertChainAt(genPub, bundle.RotationChain, bundle.Receipt.Timestamp)
+	if rErr != nil {
+		return false, fmt.Sprintf("rotation certificate chain invalid: %v", rErr)
+	}
+	if !strings.EqualFold(tipPub, bundle.Receipt.IssuerPub) {
+		return false, "rotation certificate chain tip mismatches receipt issuerPub"
+	}
+	for i, rpb := range bundle.RotationProofs {
+		if _, err := verifyAuditSPVBundle(ctx, rpb, opts); err != nil {
+			return false, fmt.Sprintf("rotation proof %d %v", i, err)
+		}
+	}
+	out.RotationVerified = true
+	return true, ""
+}
+
+func verifyAuditRotationAndRevocation(ctx context.Context, bundle *AuditBundle, opts AuditVerifyOptions, out *AuditBundleVerification) (bool, string) {
+	if okChain, reason := verifyAuditRotationChain(ctx, bundle, opts, out); !okChain {
+		return false, reason
 	}
 	if len(bundle.RevocationProofs) == 0 {
 		return false, "missing §19 Sparse Merkle non-revocation proof for receipt issuer"

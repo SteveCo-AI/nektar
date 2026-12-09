@@ -258,8 +258,24 @@ func (s *Service) openEncryptedBlob(ctx context.Context, b memrepo.BlobObject, o
 	}
 }
 
+func (s *Service) verifyEncryptedBlobDigest(ctx context.Context, b memrepo.BlobObject, opened []byte) bool {
+	if b.ContentSHA256 == "" || verifyContentSHA256(opened, b.ContentSHA256) {
+		return true
+	}
+	if b.BorgGroup != "" && len(b.KeyedMeta) > 0 {
+		return strings.EqualFold(computeBorgBlobContentMAC(b.KeyedMeta, opened), b.ContentSHA256)
+	}
+	if b.LatticeEpoch > 0 && len(b.KeyedMeta) > 0 {
+		var env lattice.SealedEnvelope
+		if json.Unmarshal(b.KeyedMeta, &env) == nil && env.Shard != "" {
+			return strings.EqualFold(s.computePrivateContentDigest(ctx, env.Shard, b.LatticeEpoch, env.Level, opened), b.ContentSHA256)
+		}
+	}
+	return false
+}
+
 // openBlobPlaintext decrypts an encrypted BlobObject (BorgGroup or CLKA) ephemerally in memory
-// and verifies ContentSHA256. Never writes plaintext to disk/SQLite/CHIRP.
+// and verifies ContentSHA256 (or tier-keyed content HMAC). Never writes plaintext to disk/SQLite/CHIRP.
 func (s *Service) openBlobPlaintext(ctx context.Context, b memrepo.BlobObject, opts openPlaintextOpts) ([]byte, bool) {
 	if b.Forgotten {
 		return nil, false
@@ -268,7 +284,7 @@ func (s *Service) openBlobPlaintext(ctx context.Context, b memrepo.BlobObject, o
 		return s.openUnencryptedBlob(b)
 	}
 	opened, ok := s.openEncryptedBlob(ctx, b, opts)
-	if !ok || !verifyContentSHA256(opened, b.ContentSHA256) {
+	if !ok || !s.verifyEncryptedBlobDigest(ctx, b, opened) {
 		return nil, false
 	}
 	return opened, true
@@ -773,14 +789,21 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		}
 	}
 
-	vecRanks, _ := s.searchVectorCandidates(ctx, in.Shard, nil, in.Query, 100, !qctx.openOpts.disallowPrivate && !qctx.openOpts.disallowBorg)
+	maxLvl := int(qctx.principal.Level)
+	vecRanks, _ := s.searchVectorCandidates(ctx, vecSearchOpts{
+		shard:        in.Shard,
+		query:        in.Query,
+		limit:        100,
+		allowPrivate: !qctx.openOpts.disallowPrivate && !qctx.openOpts.disallowBorg,
+		maxLevel:     maxLvl,
+	})
 	seedCoords := append([]store.FragmentCoord(nil), topLexSeeds...)
 	for c, r := range vecRanks {
 		if r < 4 {
 			seedCoords = append(seedCoords, c)
 		}
 	}
-	graphRanks := s.searchGraphCandidates(in.Shard, nil, in.Query, seedCoords, 100)
+	graphRanks := s.searchGraphCandidates(in.Shard, nil, in.Query, seedCoords, 100, maxLvl)
 
 	var matched []authorizedRecallRecord
 	byCoord := make(map[store.FragmentCoord]authorizedRecallRecord)

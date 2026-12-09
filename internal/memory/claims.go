@@ -453,6 +453,25 @@ func buildHistoricalRecalledClaims(text string) []RecalledClaim {
 	return out
 }
 
+// InspectDashboardFragmentClaims resolves AORG vertex kind, committed provenance edges, and live
+// per-claim validity annotations for dashboard feed / inspector views (passing empty plain when encrypted/redacted).
+func (s *Service) InspectDashboardFragmentClaims(r store.FragmentRecord, plain string) (core.AORGKind, []RecalledClaim, []core.RefinementEdge, string) {
+	var refines []core.RefinementEdge
+	if len(r.Provenance) > 0 {
+		if prov, pErr := core.ParseProvenance(r.Provenance); pErr == nil {
+			refines = prov.Refines
+		}
+	}
+	kind := core.ClassifyAORGKind(refines)
+	if strings.TrimSpace(plain) == "" || IsSystemShard(r.Shard) {
+		return kind, nil, refines, plain
+	}
+	val := s.EvaluateFragmentValidity(r.Shard, r.Seq)
+	claims := s.buildRecalledClaims(r, []byte(plain), val)
+	projected := projectActiveRecalledText(plain, claims, val, false)
+	return kind, claims, refines, projected
+}
+
 // filterPlaintextForClaimRef extracts either the exact single claim selected by ref.Claim (failing closed if
 // that claim is out-of-range or invalidated) OR the active non-invalidated claim subset when ref.Claim is unset.
 func (s *Service) filterPlaintextForClaimRef(r store.FragmentRecord, rawPlain []byte, ref reasoning.FragmentRef, val FragmentValidity) (string, bool) {

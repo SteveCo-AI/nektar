@@ -600,8 +600,10 @@
         receiptToken?: string
         answer?: string
         truthNote?: string
+        claimProofsVerified?: number
+        premiseAncestorsVerified?: number
         verifiedSpans?: Array<{ start: number; end: number; sourceIndex: number; text?: string }>
-        citations?: Array<{ shard: string; seq: number; anchorTxId?: string; blockHeight?: number; unanchoredDraft?: boolean; preview?: string }>
+        citations?: Array<{ shard: string; seq: number; claim?: number; disclosedClaims?: number; anchorTxId?: string; blockHeight?: number; unanchoredDraft?: boolean; preview?: string }>
       }
       if (!r.ok && j.error) {
         verifyErr = j.error
@@ -620,6 +622,8 @@
           receiptToken: j.receiptToken,
           citationsChecked: cites.length,
           citationsMined: cites.filter((c) => Boolean(c.anchorTxId) && !c.unanchoredDraft).length,
+          claimProofsVerified: j.claimProofsVerified,
+          premiseAncestorsVerified: j.premiseAncestorsVerified,
           verifiedSpans: j.verifiedSpans,
           sources: cites.map((c, idx) => ({
             index: idx + 1,
@@ -1312,6 +1316,11 @@
                   {:else}
                     <span>{prettyMemoryName(f.shard)}</span>
                     <span class="mono">· v{revCount}</span>
+                    {#if f.aorgKind === 'derived'}<span class="derived-tag">· Derived</span>{/if}
+                    {#if f.claims && f.claims.length > 1}
+                      {@const activeClaims = f.claims.filter((c) => c.active).length}
+                      <span class="mono">· {activeClaims === f.claims.length ? `${f.claims.length} claims` : `${activeClaims}/${f.claims.length} claims`}</span>
+                    {/if}
                     {#if f.activeBranch && f.activeBranch !== 'main'}<span class="amber mono">· {f.activeBranch}</span>{/if}
                     {#if listed?.active}<span class="ok">· On Market</span>{/if}
                   {/if}
@@ -1735,6 +1744,10 @@
   }
   .bought-tag {
     color: var(--ok);
+    font-weight: 600;
+  }
+  .derived-tag {
+    color: var(--amber);
     font-weight: 600;
   }
 

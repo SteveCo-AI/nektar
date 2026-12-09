@@ -228,6 +228,7 @@ type Service struct {
 	hybridEmbedder         vector.Embedder
 	vecIndex               *vector.HNSW
 	vecPrivate             map[string]bool
+	vecLevels              map[string]int
 	vecLoaded              bool
 	vecModelID             string
 	vecHasSkippedPrivate   bool
@@ -351,6 +352,9 @@ func New(db *store.DB, port *chain.Port, groups *bstack.GroupRegistry, objects b
 		return nil, fmt.Errorf("memory: load borg groups: %w", err)
 	}
 	latMgr := lattice.NewManager(port.DeriveLatticeRoot)
+	if port != nil {
+		latMgr.AttachTwoPartyECDH(port.DeriveLatticeRootWithCounterparty, port.DefaultLatticeCounterpartyPub)
+	}
 	if err := latMgr.SetPersistence(&dbLatticeStore{db: db}); err != nil {
 		return nil, fmt.Errorf("memory: load lattice states: %w", err)
 	}

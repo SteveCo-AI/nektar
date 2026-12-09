@@ -109,7 +109,7 @@ func migrateHybridRecallTx(tx *sql.Tx) error {
 		       ke.created_at
 		FROM knowledge_edges ke
 		JOIN fragments f ON f.shard = ke.shard AND f.seq = ke.seq
-		WHERE ke.status = 'accepted' AND f.forgotten = 0 AND f.borg_group = '' AND COALESCE(f.lattice_epoch, 0) = 0
+		WHERE ke.status = 'accepted' AND f.forgotten = 0 AND f.public_flag = 1 AND COALESCE(f.level, 0) = 0 AND f.borg_group = '' AND COALESCE(f.lattice_epoch, 0) = 0
 		  AND TRIM(ke.subject) != '' AND TRIM(ke.object) != ''`); err != nil {
 		return fmt.Errorf("store: backfill memory_edges from knowledge_edges: %w", err)
 	}
@@ -142,7 +142,7 @@ func ensureFTS5TitleTagsTx(tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT shard, seq, COALESCE(path, ''), COALESCE(class, ''), COALESCE(ontology_id, ''), data, COALESCE(blob_hash, '')
 		FROM fragments
-		WHERE forgotten = 0 AND borg_group = '' AND COALESCE(lattice_epoch, 0) = 0`)
+		WHERE forgotten = 0 AND public_flag = 1 AND COALESCE(level, 0) = 0 AND borg_group = '' AND COALESCE(lattice_epoch, 0) = 0`)
 	if err != nil {
 		return fmt.Errorf("store: backfill fragments_fts select: %w", err)
 	}
@@ -584,6 +584,12 @@ func (d *DB) EntitiesForFragments(refs []FragmentCoord, maxEntities int) ([]stri
 // over memory_edges, returning active (non-forgotten, non-superseded) fragments ranked by graph proximity.
 // When shard is empty, traverses across all non-system shards.
 func (d *DB) TraverseMemoryEdges(shard string, seedEntities []string, maxHops int, limit int) ([]GraphHit, error) {
+	return d.TraverseMemoryEdgesWithMaxLevel(shard, seedEntities, maxHops, limit, -1)
+}
+
+// TraverseMemoryEdgesWithMaxLevel performs bounded 1-hop and 2-hop undirected entity graph traversal
+// strictly restricted to fragments with level <= maxLevel when maxLevel >= 0 (§7 / §9 level isolation).
+func (d *DB) TraverseMemoryEdgesWithMaxLevel(shard string, seedEntities []string, maxHops int, limit int, maxLevel int) ([]GraphHit, error) {
 	seeds := normalizeGraphSeeds(seedEntities, 24)
 	if len(seeds) == 0 {
 		return nil, nil
@@ -635,7 +641,7 @@ func (d *DB) TraverseMemoryEdges(shard string, seedEntities []string, maxHops in
 
 	frontier := seeds
 	for hop := 1; hop <= maxHops && len(frontier) > 0; hop++ {
-		edges, err := queryEdgesByEntities(rdb, shard, frontier, 256)
+		edges, err := queryEdgesByEntities(rdb, shard, frontier, 256, maxLevel)
 		if err != nil {
 			return nil, err
 		}
@@ -702,22 +708,27 @@ func (d *DB) TraverseMemoryEdges(shard string, seedEntities []string, maxHops in
 	return out, nil
 }
 
-func queryEdgesByEntities(rdb *sql.DB, shard string, entities []string, limit int) ([]MemoryEdgeRow, error) {
+func queryEdgesByEntities(rdb *sql.DB, shard string, entities []string, limit int, maxLevel int) ([]MemoryEdgeRow, error) {
 	if len(entities) == 0 {
 		return nil, nil
 	}
 	placeholders := strings.TrimRight(strings.Repeat("?,", len(entities)), ",")
-	args := make([]any, 0, len(entities)*2+2)
+	args := make([]any, 0, len(entities)*2+3)
 	for _, e := range entities {
 		args = append(args, e)
 	}
 	for _, e := range entities {
 		args = append(args, e)
 	}
-	shardFilter := `me.shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__')`
+	shardFilter := `me.shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__revocations__')`
 	if shard != "" {
 		shardFilter = `me.shard = ?`
 		args = append(args, shard)
+	}
+	levelFilter := "1 = 1"
+	if maxLevel >= 0 {
+		levelFilter = "COALESCE(f.level, 0) <= ?"
+		args = append(args, maxLevel)
 	}
 	args = append(args, limit)
 	q := fmt.Sprintf(`
@@ -726,13 +737,14 @@ func queryEdgesByEntities(rdb *sql.DB, shard string, entities []string, limit in
 		JOIN fragments f ON f.shard = me.shard AND f.seq = me.seq
 		WHERE (me.subject IN (%s) OR me.object IN (%s))
 		  AND %s
+		  AND %s
 		  AND f.forgotten = 0
 		  AND NOT EXISTS (
 		      SELECT 1 FROM fragments fs
 		      WHERE fs.shard = me.shard AND fs.supersedes = me.seq AND fs.forgotten = 0
 		  )
 		ORDER BY me.weight DESC, me.seq DESC
-		LIMIT ?`, placeholders, placeholders, shardFilter)
+		LIMIT ?`, placeholders, placeholders, shardFilter, levelFilter)
 
 	rows, err := rdb.QueryContext(context.Background(), q, args...)
 	if err != nil {

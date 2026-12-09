@@ -232,3 +232,119 @@ func TestCLKANoUpwardOrLateralTraversal(t *testing.T) {
 		t.Fatal("CRITICAL: Tier 3 key decrypted Tier 0 envelope — §7 strict compartmentalization violated!")
 	}
 }
+
+func TestTwoPartyECDHContextBindingAnd101DisjointLevels(t *testing.T) {
+	ctx := context.Background()
+	userKey, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("user key: %v", err)
+	}
+	agentKey, err := ec.NewPrivateKey()
+	if err != nil {
+		t.Fatalf("agent key: %v", err)
+	}
+	userPW, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: userKey})
+	if err != nil {
+		t.Fatalf("user ProtoWallet: %v", err)
+	}
+	agentPW, err := sdkwallet.NewProtoWallet(sdkwallet.ProtoWalletArgs{Type: sdkwallet.ProtoWalletArgsTypePrivateKey, PrivateKey: agentKey})
+	if err != nil {
+		t.Fatalf("agent ProtoWallet: %v", err)
+	}
+	userW := &bwallet.Embedded{ProtoWallet: userPW}
+	agentW := &bwallet.Embedded{ProtoWallet: agentPW}
+	userPubHex := hex.EncodeToString(userKey.PubKey().Compressed())
+	agentPubHex := hex.EncodeToString(agentKey.PubKey().Compressed())
+
+	mkCPRoot := func(w sdkwallet.Interface) CounterpartyRootProvider {
+		return func(ctx context.Context, shard string, epoch uint64, cpPubHex string) ([32]byte, error) {
+			var out [32]byte
+			pub, _, pErr := core.ParseStrictCompressedPubKey(cpPubHex)
+			if pErr != nil {
+				return out, pErr
+			}
+			res, hErr := w.CreateHMAC(ctx, sdkwallet.CreateHMACArgs{
+				ProtocolID:   sdkwallet.Protocol{SecurityLevel: sdkwallet.SecurityLevelEveryApp, Protocol: "nektar lattice"},
+				KeyID:        shard + ":1",
+				Counterparty: sdkwallet.Counterparty{Type: sdkwallet.CounterpartyTypeOther, Counterparty: pub},
+				Data:         core.Concat([]byte("nektar:lattice:ecdh-root:v2"), core.Field([]byte(shard)), core.U64LE(epoch)),
+			}, "nektar.local")
+			if hErr != nil {
+				return out, hErr
+			}
+			copy(out[:], res.HMAC[:])
+			return out, nil
+		}
+	}
+
+	// 1. Symmetric BRC-42 Two-Party ECDH: K_{A,U} == K_{U,A}!
+	agentMgr := NewManager(testRootProvider("fallback-a"))
+	agentMgr.AttachTwoPartyECDH(mkCPRoot(agentW), nil)
+	if err := agentMgr.SetCounterpartyPub("vault", userPubHex); err != nil {
+		t.Fatalf("SetCounterpartyPub(agent->user): %v", err)
+	}
+
+	userMgr := NewManager(testRootProvider("fallback-u"))
+	userMgr.AttachTwoPartyECDH(mkCPRoot(userW), nil)
+	if err := userMgr.SetCounterpartyPub("vault", agentPubHex); err != nil {
+		t.Fatalf("SetCounterpartyPub(user->agent): %v", err)
+	}
+
+	var cid [32]byte
+	copy(cid[:], core.SHA256([]byte("ecdh-two-party-payload")))
+	sctx := SealContext{
+		PolicyHash: hex.EncodeToString(core.SHA256([]byte("joint-policy-v1"))),
+		Timestamp:  1765000000,
+		ContextTag: "fragment:finance",
+		RefRoot:    hex.EncodeToString(core.SHA256([]byte("prev-anchor-root"))),
+	}
+	env, ck, err := agentMgr.SealFragmentWithContext(ctx, "vault", 17, "finance", sctx, cid, []byte("secret-two-party-ecdh"))
+	core.Zero32Array(&ck)
+	if err != nil {
+		t.Fatalf("SealFragmentWithContext: %v", err)
+	}
+	if env.Scheme != SchemeV3 || env.CounterpartyPub != userPubHex {
+		t.Fatalf("expected SchemeV3 with CounterpartyPub=%s, got %+v", userPubHex, env)
+	}
+
+	// User opens envelope by swapping CounterpartyPub perspective to agentPubHex (K_{U,A} == K_{A,U}) — Wait:
+	// because CounterpartyPub is also bound in HKDF CBOR slot 8, User provisions Clearance on userMgr (same K_{U,A}!)
+	// and opens env directly via OpenWithClearance!
+	userClr, userMan, err := userMgr.ProvisionStrictTierClearance(ctx, "vault", []int{17}, []string{"finance"})
+	if err != nil {
+		t.Fatalf("userMgr.ProvisionStrictTierClearance: %v", err)
+	}
+	opened, err := OpenWithClearance(env, userClr, userMan)
+	if err != nil || string(opened) != "secret-two-party-ecdh" {
+		t.Fatalf("symmetric Two-Party ECDH open failed: opened=%q err=%v", opened, err)
+	}
+
+	// 2. Tampering ANY element of (t_i, psi_i, rho_i, pi_i) MUST fail closed!
+	for name, mutate := range map[string]func(*SealedEnvelope){
+		"timestamp":  func(e *SealedEnvelope) { e.Timestamp++ },
+		"contextTag": func(e *SealedEnvelope) { e.ContextTag = "fragment:hr" },
+		"refRoot":    func(e *SealedEnvelope) { e.RefRoot = hex.EncodeToString(core.SHA256([]byte("wrong-root"))) },
+		"policyHash": func(e *SealedEnvelope) { e.PolicyHash = hex.EncodeToString(core.SHA256([]byte("wrong-pol"))) },
+	} {
+		bad := *env
+		mutate(&bad)
+		if _, bErr := OpenWithClearance(&bad, userClr, userMan); bErr == nil {
+			t.Fatalf("tampered %s unexpectedly decrypted!", name)
+		}
+	}
+
+	// 3. Exact [0..100] level disjointness (no 6-bucket collapse: 15 != 16 != 19)!
+	var root32 [32]byte
+	copy(root32[:], core.SHA256([]byte("disjoint-101-root")))
+	seen := make(map[[32]byte]int, MaxLevel+1)
+	for lvl := 0; lvl <= MaxLevel; lvl++ {
+		tk, dErr := DeriveDisjointTierKey(root32, lvl, "vault", 1)
+		if dErr != nil {
+			t.Fatalf("DeriveDisjointTierKey(%d): %v", lvl, dErr)
+		}
+		if prev, dup := seen[tk]; dup {
+			t.Fatalf("tier key collision between level %d and level %d", prev, lvl)
+		}
+		seen[tk] = lvl
+	}
+}

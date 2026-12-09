@@ -523,7 +523,7 @@ func buildAuditBundleCitationViews(bundle *memory.AuditBundle) []map[string]any 
 		if len(preview) > 240 {
 			preview = preview[:240] + "…"
 		}
-		citations = append(citations, map[string]any{
+		entry := map[string]any{
 			"shard":           ev.Shard,
 			"seq":             ev.Seq,
 			"anchorTxId":      txid,
@@ -531,7 +531,14 @@ func buildAuditBundleCitationViews(bundle *memory.AuditBundle) []map[string]any 
 			"commitHash":      ev.CommitHash,
 			"unanchoredDraft": ev.UnanchoredDraft,
 			"preview":         preview,
-		})
+		}
+		if ref.Claim.HasIndex() {
+			entry["claim"] = ref.Claim.Index()
+		}
+		if len(ev.DisclosedOpenings) > 0 {
+			entry["disclosedClaims"] = len(ev.DisclosedOpenings)
+		}
+		citations = append(citations, entry)
 	}
 	return citations
 }
@@ -588,18 +595,20 @@ func (a *App) handleVerifyAuditBundle(w http.ResponseWriter, r *http.Request) {
 		effNet = bundle.Network
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           ver.OK,
-		"verdict":      ver.Verdict,
-		"reason":       ver.Reason,
-		"bundleHash":   ver.BundleHash,
-		"receiptHash":  ver.ReceiptHash,
-		"receiptToken": bundle.ReceiptToken,
-		"network":      effNet,
-		"issuerPub":    bundle.Receipt.IssuerPub,
-		"answer":       bundle.Receipt.Answer,
-		"claims":       bundle.Receipt.GroundedClaims,
-		"citations":    citations,
-		"verification": ver,
-		"truthNote":    ver.TruthNote,
+		"ok":                       ver.OK,
+		"verdict":                  ver.Verdict,
+		"reason":                   ver.Reason,
+		"bundleHash":               ver.BundleHash,
+		"receiptHash":              ver.ReceiptHash,
+		"receiptToken":             bundle.ReceiptToken,
+		"network":                  effNet,
+		"issuerPub":                bundle.Receipt.IssuerPub,
+		"answer":                   bundle.Receipt.Answer,
+		"claims":                   bundle.Receipt.GroundedClaims,
+		"citations":                citations,
+		"claimProofsVerified":      ver.ClaimProofsVerified,
+		"premiseAncestorsVerified": ver.PremiseAncestorsVerified,
+		"verification":             ver,
+		"truthNote":                ver.TruthNote,
 	})
 }

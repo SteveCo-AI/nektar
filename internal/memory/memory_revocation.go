@@ -160,52 +160,62 @@ func (s *Service) revokeKeyAt(ctx context.Context, keyID, reason string, now, ro
 //   - Scheduled key rotations (`AppendRotationCert`) allow historical signatures with signedAtUnix <= rotatedAt
 //     while rejecting post-rotation signatures (`signedAtUnix > rotatedAt`).
 //   - Incoming rotated keys with DeprecationHorizonSec > 0 enforce cert.Timestamp <= signedAtUnix <= cert.Timestamp + delta_i.
+func (s *Service) isRevokedKeyAllowedHistorical(cleanKey string, signedAtUnix int64) bool {
+	if s.db == nil || signedAtUnix <= 0 {
+		return false
+	}
+	var metaMap map[string]revocationMetaEntry
+	s.revMu.RLock()
+	ok, _ := s.db.GetJSON(kvRevocationMeta, &metaMap)
+	s.revMu.RUnlock()
+	if !ok {
+		return false
+	}
+	entry, hasMeta := metaMap[cleanKey]
+	if !hasMeta || entry.RotatedAt <= 0 || !strings.HasPrefix(entry.Reason, "rotated-epoch-") {
+		return false
+	}
+	return signedAtUnix <= entry.RotatedAt
+}
+
+func (s *Service) isIncomingKeyWithinHorizon(cleanKey string, signedAtUnix int64) bool {
+	if s.db == nil || signedAtUnix <= 0 {
+		return true
+	}
+	frags, err := s.db.ListFragments(IdentityShard)
+	if err != nil {
+		return true
+	}
+	for _, f := range frags {
+		if f.Forgotten || len(f.Data) == 0 {
+			continue
+		}
+		var rec struct {
+			Kind string                 `json:"kind"`
+			Cert contracts.RotationCert `json:"cert"`
+		}
+		if json.Unmarshal(f.Data, &rec) != nil || rec.Kind != "rotation_cert" || !strings.EqualFold(rec.Cert.NewPubHex, cleanKey) {
+			continue
+		}
+		if signedAtUnix < rec.Cert.Timestamp {
+			return false
+		}
+		if rec.Cert.DeprecationHorizonSec > 0 && signedAtUnix > rec.Cert.Timestamp+rec.Cert.DeprecationHorizonSec {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) IsKeyValidAt(keyID string, signedAtUnix int64) bool {
 	clean := strings.ToLower(strings.TrimSpace(keyID))
 	if s == nil || clean == "" {
 		return false
 	}
-	if s.IsKeyRevoked(clean) {
-		var metaMap map[string]revocationMetaEntry
-		if s.db == nil {
-			return false
-		}
-		s.revMu.RLock()
-		ok, _ := s.db.GetJSON(kvRevocationMeta, &metaMap)
-		s.revMu.RUnlock()
-		if !ok {
-			return false
-		}
-		entry, hasMeta := metaMap[clean]
-		if !hasMeta || entry.RotatedAt <= 0 || !strings.HasPrefix(entry.Reason, "rotated-epoch-") {
-			return false
-		}
-		if signedAtUnix <= 0 || signedAtUnix > entry.RotatedAt {
-			return false
-		}
+	if s.IsKeyRevoked(clean) && !s.isRevokedKeyAllowedHistorical(clean, signedAtUnix) {
+		return false
 	}
-	if s.db != nil && signedAtUnix > 0 {
-		if frags, err := s.db.ListFragments(IdentityShard); err == nil {
-			for _, f := range frags {
-				if f.Forgotten || len(f.Data) == 0 {
-					continue
-				}
-				var rec struct {
-					Kind string                 `json:"kind"`
-					Cert contracts.RotationCert `json:"cert"`
-				}
-				if json.Unmarshal(f.Data, &rec) == nil && rec.Kind == "rotation_cert" && strings.EqualFold(rec.Cert.NewPubHex, clean) {
-					if signedAtUnix < rec.Cert.Timestamp {
-						return false
-					}
-					if rec.Cert.DeprecationHorizonSec > 0 && signedAtUnix > rec.Cert.Timestamp+rec.Cert.DeprecationHorizonSec {
-						return false
-					}
-				}
-			}
-		}
-	}
-	return true
+	return s.isIncomingKeyWithinHorizon(clean, signedAtUnix)
 }
 
 // AppendRotationCert verifies a dual-signed §19 RotationCert C_U^(i) against any prior chain in __identity__,

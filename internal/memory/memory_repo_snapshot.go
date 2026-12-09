@@ -73,25 +73,34 @@ func (s *Service) buildEncryptedSnapshotEntry(
 ) (*memrepo.BlobObject, memrepo.TreeEntry, error) {
 	sum := sha256.Sum256(raw)
 	sumHex := hex.EncodeToString(sum[:])
+	epoch := uint64(1)
+	if s.lattice != nil {
+		epoch = s.lattice.CurrentEpoch(repo)
+	}
+	privDigest := s.computePrivateContentDigest(ctx, repo, epoch, prev.Level, raw)
 	if opts != nil && len(opts.ExistingByContent) > 0 {
+		if exact, ok := opts.ExistingByContent[normP+"\x00"+privDigest]; ok && exact.BlobHash != "" {
+			return nil, exact, nil
+		}
 		if exact, ok := opts.ExistingByContent[normP+"\x00"+sumHex]; ok && exact.BlobHash != "" {
 			return nil, exact, nil
 		}
 	}
-	if prev.ContentSHA256 != "" && strings.EqualFold(prev.ContentSHA256, sumHex) && prev.BlobHash != "" {
+	if prev.ContentSHA256 != "" && (strings.EqualFold(prev.ContentSHA256, privDigest) || strings.EqualFold(prev.ContentSHA256, sumHex)) && prev.BlobHash != "" {
 		return nil, prev, nil
 	}
 	cls := prev.Class
 	if cls == "" {
 		cls = "general"
 	}
-	env, ck, sErr := s.lattice.SealFragment(ctx, repo, prev.Level, cls, sum, raw)
+	sctx := s.buildLatticeSealContext(repo, "gitblob:"+normP, time.Now().Unix())
+	env, ck, sErr := s.lattice.SealFragmentWithContext(ctx, repo, prev.Level, cls, sctx, sum, raw)
 	core.Zero32Array(&ck)
 	if sErr != nil {
 		return nil, memrepo.TreeEntry{}, fmt.Errorf("memory: re-seal merged file %q: %w", normP, sErr)
 	}
 	km, _ := json.Marshal(env)
-	b, err := memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), sumHex, "", "", 0, env.Epoch, km, prev.Level, cls)
+	b, err := memrepo.BuildEncryptedBlobWithMeta(normP, "", int64(len(raw)), privDigest, "", "", 0, env.Epoch, km, prev.Level, cls)
 	if err != nil {
 		return nil, memrepo.TreeEntry{}, err
 	}

@@ -11,7 +11,7 @@
     State,
     VerifyReceiptPayload
   } from '../lib/types'
-  import { operatorFetch, postJSON, proveReceiptBundle } from '../lib/api'
+  import { downloadReceiptBundle, operatorFetch, postJSON, proveReceiptBundle } from '../lib/api'
   import {
     buildInlineDiffStream,
     computeClientDiff,
@@ -136,6 +136,8 @@
       compareFromRev = allRevisions[allRevisions.length - 1]?.rev ?? 1
       compareToRev = allRevisions[0]?.rev ?? 1
       editing = false
+      editingClaimIdx = null
+      claimEditDraft = ''
       askOpen = false
       branchFormOpen = false
       linkMenuOpen = false
@@ -273,6 +275,85 @@
   let editDraft = $state('')
   let editMsg = $state('')
   let editBusy = $state(false)
+
+  // Claim-granular MPE proof & single-claim update state
+  let provingClaimIdx = $state<number | null>(null)
+  let editingClaimIdx = $state<number | null>(null)
+  let claimEditDraft = $state('')
+  let claimEditBusy = $state(false)
+
+  const aorgLabel = $derived(
+    fact.aorgKind === 'derived'
+      ? 'Derived AORG'
+      : fact.aorgKind === 'refinement'
+        ? 'Refinement'
+        : 'Episode'
+  )
+
+  const premiseEdges = $derived(
+    (fact.refines ?? []).filter((e) => e.kind !== 'supersedes' && e.kind !== 'contradicts' && (e.targetSeq ?? 0) > 0)
+  )
+
+  async function proveSingleClaim(claimIdx: number, claimText: string) {
+    if (provingClaimIdx !== null) return
+    provingClaimIdx = claimIdx
+    try {
+      let res = await proveReceiptBundle({
+        memory: fact.shard,
+        seq: fact.seq,
+        claim: claimIdx,
+        query: claimText
+      })
+      if (!res.ok && res.error && res.error.toLowerCase().includes('allow-unanchored')) {
+        res = await proveReceiptBundle({
+          memory: fact.shard,
+          seq: fact.seq,
+          claim: claimIdx,
+          query: claimText,
+          allowUnanchored: true
+        })
+      }
+      if (!res.ok || !res.bundle) {
+        onToast(res.error ?? 'Could not export selective claim proof', true)
+        return
+      }
+      const fname = downloadReceiptBundle(res.bundle, `${fact.shard}-${fact.seq}-claim-${claimIdx}`)
+      onToast(`Downloaded selective MPE proof ${fname}`)
+    } finally {
+      provingClaimIdx = null
+    }
+  }
+
+  function startClaimEdit(claimIdx: number, currentText: string) {
+    editingClaimIdx = claimIdx
+    claimEditDraft = currentText
+  }
+
+  async function saveSingleClaimUpdate(e: Event, claimIdx: number) {
+    e.preventDefault()
+    const clean = claimEditDraft.trim()
+    if (!clean || claimEditBusy) return
+    claimEditBusy = true
+    try {
+      const r = await postJSON<{ shard?: string; seq?: number; error?: string }>('/v1/remember', {
+        shard: fact.shard,
+        text: clean,
+        supersedes: fact.seq,
+        targetClaim: claimIdx,
+        commitMessage: `update claim #${claimIdx} of ${fact.shard}#${fact.seq}`
+      })
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not update claim', true)
+        return
+      }
+      editingClaimIdx = null
+      claimEditDraft = ''
+      onToast(`Updated claim #${claimIdx} (sibling claims stay active)`)
+      await onRefresh()
+    } finally {
+      claimEditBusy = false
+    }
+  }
 
   function startEdit() {
     editDraft = fact.text
@@ -583,6 +664,10 @@
           <span class="amber">Unsealed draft</span>
           <span class="mut">· {isAutoAnchor ? 'queued for auto seal' : 'held locally'}</span>
         {/if}
+        <span class="mut">·</span>
+        <span class="aorg-pill mono" class:derived={fact.aorgKind === 'derived'} class:refinement={fact.aorgKind === 'refinement'}>
+          {aorgLabel}
+        </span>
       </div>
     </div>
 
@@ -890,6 +975,101 @@
         {/if}
       {/each}
     </p>
+  {/if}
+
+  {#if (fact.claims && fact.claims.length > 0) || premiseEdges.length > 0}
+    <section class="claims-box" aria-label="Atomic MPE claims and AORG premises" data-testid="atomic-claims-panel">
+      {#if premiseEdges.length > 0}
+        <div class="prem-row">
+          <span class="mut xs mono">Derived from:</span>
+          {#each premiseEdges as pe, pIdx (`${pe.targetShard}-${pe.targetSeq}-${pe.targetClaim ?? 'all'}-${pIdx}`)}
+            <button
+              type="button"
+              class="wiki-chip mono"
+              onclick={() => onOpenMemory?.(pe.targetShard || fact.shard, pe.targetSeq)}
+            >
+              {pe.targetShard || fact.shard}#{pe.targetSeq}{typeof pe.targetClaim === 'number' ? `#${pe.targetClaim}` : ''}
+            </button>
+          {/each}
+        </div>
+      {/if}
+
+      {#if fact.claims && (fact.claims.length > 1 || fact.claims.some((c) => !c.active) || fact.aorgKind === 'derived')}
+        <div class="sec-hd">
+          <div class="sec-hd-left">
+            <span class="sec-lbl">Atomic claims</span>
+            <span class="mut sm mono num">
+              · {fact.claims.filter((c) => c.active).length}/{fact.claims.length} active
+            </span>
+          </div>
+          <span class="mut xs mono">MPE selective proofs</span>
+        </div>
+
+        <div class="claim-list">
+          {#each fact.claims as cl (cl.index)}
+            <div class="claim-item" class:inactive={!cl.active}>
+              <div class="claim-top">
+                <div class="claim-meta mono xs">
+                  <span class="claim-idx">#{cl.index}</span>
+                  {#if cl.active}
+                    <span class="ok">Active</span>
+                  {:else if cl.contradicted}
+                    <span class="bad" title={cl.contradicted}>Contradicted</span>
+                  {:else}
+                    <span class="amber" title={cl.supersededBy}>Superseded{cl.supersededBy ? ` by ${cl.supersededBy}` : ''}</span>
+                  {/if}
+                  {#if cl.claimHash}
+                    <span class="mut">· {shortSha(cl.claimHash)}</span>
+                  {/if}
+                </div>
+                {#if cl.active}
+                  <div class="claim-acts">
+                    <button
+                      type="button"
+                      class="text-act"
+                      disabled={provingClaimIdx !== null}
+                      onclick={() => void proveSingleClaim(cl.index, cl.text)}
+                    >
+                      {provingClaimIdx === cl.index ? 'Proving…' : 'Prove claim'}
+                    </button>
+                    <button
+                      type="button"
+                      class="text-act"
+                      onclick={() =>
+                        editingClaimIdx === cl.index
+                          ? (editingClaimIdx = null)
+                          : startClaimEdit(cl.index, cl.text)
+                      }
+                    >
+                      {editingClaimIdx === cl.index ? 'Cancel' : 'Update'}
+                    </button>
+                  </div>
+                {/if}
+              </div>
+
+              <p class="claim-txt" class:dim={!cl.active}>{cl.text}</p>
+
+              {#if editingClaimIdx === cl.index}
+                <form class="inline-bar" onsubmit={(e) => void saveSingleClaimUpdate(e, cl.index)}>
+                  <label class="sr-only" for={`claim-edit-${cl.index}`}>Replacement text for claim #{cl.index}</label>
+                  <input
+                    id={`claim-edit-${cl.index}`}
+                    type="text"
+                    class="msg-in"
+                    bind:value={claimEditDraft}
+                    placeholder={`Supersede claim #${cl.index} without invalidating sibling claims…`}
+                    disabled={claimEditBusy}
+                  />
+                  <button type="submit" class="btn-pri" disabled={claimEditBusy || !claimEditDraft.trim()}>
+                    {claimEditBusy ? 'Saving…' : 'Save claim'}
+                  </button>
+                </form>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
   {/if}
 
   <!-- Compare Any Two Revisions Panel -->
@@ -2234,6 +2414,88 @@
     flex-shrink: 0;
     font-weight: 600;
   }
+  .aorg-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.04rem 0.42rem;
+    border-radius: 999px;
+    border: 1px solid var(--line2);
+    font-size: 11.5px;
+    color: var(--mut);
+  }
+  .aorg-pill.derived {
+    color: var(--amber);
+    border-color: rgba(247, 153, 27, 0.4);
+    background: var(--amber-soft);
+  }
+  .aorg-pill.refinement {
+    color: var(--ok);
+    border-color: var(--ok-line);
+    background: var(--ok-soft);
+  }
+
+  .claims-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--line);
+  }
+  .prem-row {
+    display: flex;
+    align-items: center;
+    gap: 0.38rem;
+    flex-wrap: wrap;
+  }
+  .claim-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.42rem;
+  }
+  .claim-item {
+    display: flex;
+    flex-direction: column;
+    gap: 0.32rem;
+    padding: 0.55rem 0.7rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .claim-item.inactive {
+    opacity: 0.68;
+  }
+  .claim-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .claim-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.32rem;
+  }
+  .claim-idx {
+    font-weight: 600;
+    color: var(--ink2);
+  }
+  .claim-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+  }
+  .claim-txt {
+    margin: 0;
+    font-size: var(--text-sm);
+    line-height: 1.5;
+    color: var(--ink);
+  }
+  .claim-txt.dim {
+    text-decoration: line-through;
+    color: var(--mut);
+  }
+
   .bl-snip {
     overflow: hidden;
     text-overflow: ellipsis;

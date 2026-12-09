@@ -116,6 +116,7 @@ func (s *Service) buildFilteredPackSnapshot(
 			relPath = fmt.Sprintf("facts/%04d.md", r.Seq)
 		}
 		b, bErr := s.buildFragmentBlob(fragmentBlobSpec{
+			shard:         r.Shard,
 			relPath:       relPath,
 			mediaType:     r.MediaType,
 			data:          r.Data,

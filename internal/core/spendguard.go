@@ -306,6 +306,9 @@ func (g *SpendGuard) loadLegacySnapshot(trimmed []byte) {
 	if st.ResSeq > g.resSeq {
 		g.resSeq = st.ResSeq
 	}
+	if st.DayKey > g.dayKey {
+		g.dayKey = st.DayKey
+	}
 	if st.DayKey == g.dayKey {
 		g.spentToday = st.SpentToday
 		g.txCount = len(st.Records)
@@ -351,7 +354,15 @@ func (g *SpendGuard) loadNDJSON(trimmed []byte) {
 		if e.ResSeq > g.resSeq {
 			g.resSeq = e.ResSeq
 		}
-		if e.Day != g.dayKey {
+		if e.Day > g.dayKey {
+			// Enforce monotonic UTC day floor during WAL replay (matching rollDayLocked):
+			// a restart during a backward NTP clock step across UTC midnight MUST NOT discard active-day spend.
+			g.dayKey = e.Day
+			g.spentToday = 0
+			g.txCount = 0
+			clear(g.txSpend)
+			g.needsCompact = true
+		} else if e.Day < g.dayKey {
 			g.needsCompact = true
 			continue
 		}

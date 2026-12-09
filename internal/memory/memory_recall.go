@@ -1037,17 +1037,20 @@ func (s *Service) proveWithMemo(ctx context.Context, shard string, seq int64, pr
 		if mh, ok := store.RecomputeBatchMetaHash(a.BatchMetaJSON); ok {
 			metaHex = core.ToHex(mh)
 		}
+		hdrHex, hdrTime := extractAnchorHeaderFields(a.BatchMetaJSON)
 		link := contracts.AnchorLink{
-			TxID:          a.TxID,
-			OutputIndex:   0,
-			N:             uint64(a.N),
-			Size:          uint64(a.Size),
-			R:             a.RootHex,
-			Rp:            a.ChainedHex,
-			StateHash:     a.StateHash,
-			BatchMetaHash: metaHex,
-			MmrRoot:       a.MmrRoot,
-			AnchorBEEF:    a.Beef,
+			TxID:           a.TxID,
+			OutputIndex:    0,
+			N:              uint64(max(a.N, 0)),    //nolint:gosec // clamped >= 0
+			Size:           uint64(max(a.Size, 0)), //nolint:gosec // clamped >= 0
+			R:              a.RootHex,
+			Rp:             a.ChainedHex,
+			StateHash:      a.StateHash,
+			BatchMetaHash:  metaHex,
+			MmrRoot:        a.MmrRoot,
+			BlockHeaderHex: hdrHex,
+			HeaderTimeUnix: hdrTime,
+			AnchorBEEF:     a.Beef,
 		}
 		if a.N <= rec.BatchN {
 			tail = append(tail, link)
@@ -1064,6 +1067,7 @@ func (s *Service) proveWithMemo(ctx context.Context, shard string, seq int64, pr
 	if mh, ok := store.RecomputeBatchMetaHash(target.BatchMetaJSON); ok {
 		targetMetaHex = core.ToHex(mh)
 	}
+	targetHdrHex, targetHdrTime := extractAnchorHeaderFields(target.BatchMetaJSON)
 	bundle := &contracts.ProofBundle{
 		Version:   1,
 		Shard:     target.ShardID,
@@ -1073,15 +1077,17 @@ func (s *Service) proveWithMemo(ctx context.Context, shard string, seq int64, pr
 		LeafIndex: rec.LeafIndex,
 		Path:      pathHex,
 		Anchor: contracts.AnchorLink{
-			TxID:          target.TxID,
-			OutputIndex:   0,
-			N:             uint64(target.N),
-			Size:          uint64(target.Size),
-			R:             target.RootHex,
-			Rp:            target.ChainedHex,
-			StateHash:     target.StateHash,
-			BatchMetaHash: targetMetaHex,
-			MmrRoot:       target.MmrRoot,
+			TxID:           target.TxID,
+			OutputIndex:    0,
+			N:              uint64(max(target.N, 0)),    //nolint:gosec // clamped >= 0
+			Size:           uint64(max(target.Size, 0)), //nolint:gosec // clamped >= 0
+			R:              target.RootHex,
+			Rp:             target.ChainedHex,
+			StateHash:      target.StateHash,
+			BatchMetaHash:  targetMetaHex,
+			MmrRoot:        target.MmrRoot,
+			BlockHeaderHex: targetHdrHex,
+			HeaderTimeUnix: targetHdrTime,
 		},
 		ChainTail:  tail,
 		AnchorBEEF: target.Beef,

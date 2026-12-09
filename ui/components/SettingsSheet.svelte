@@ -9,10 +9,11 @@
     State
   } from '../lib/types'
   import { generateCedarDsl, type CedarPolicyConfig } from '../lib/cedar'
-  import { operatorFetch, switchNetworkProfile } from '../lib/api'
-  import { fmtBytes, shortHash, shortHost } from '../lib/format'
+  import { operatorFetch, postJSON, switchNetworkProfile } from '../lib/api'
+  import { agoUnix, fmtBytes, prettyMemoryName, shortHash, shortHost } from '../lib/format'
   import { accordionSlide } from '../lib/motion'
   import type { ResolvedTheme, ThemePreference } from '../lib/theme'
+  import { clearanceTierForLevel } from '../lib/trust'
 
   interface Props {
     s: State
@@ -56,11 +57,14 @@
   let killSwitch = $state(false)
   let policyBusy = $state(false)
   let zkBusy = $state(false)
+  let keyBusy = $state(false)
   let lastSyncedPolicyHash = $state('')
 
   const activePolicy = $derived(s.marketBook?.activePolicy)
   const brc100 = $derived(s.treasury.brc100)
   const zk = $derived(s.zk)
+  const keyLifecycle = $derived(s.keyLifecycle ?? null)
+  const accessAudit = $derived(s.accessAudit ?? [])
   const isMain = $derived(s.network === 'main' || s.network === 'mainnet')
   const zkEnabled = $derived(Boolean(zk?.enabled))
   const zkStrictChecked = $derived(isMain || Boolean(zk?.requireAuditedProductionZk))
@@ -216,6 +220,52 @@
     }
   }
 
+  async function rotateSigningKey() {
+    if (keyBusy) return
+    keyBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; keyLifecycle?: { activeEpoch: number }; error?: string }>(
+        '/v1/security/keys/rotate',
+        { reason: 'Scheduled operator rotation' }
+      )
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not rotate signing key', true)
+        return
+      }
+      const nextEpoch = r.data.keyLifecycle?.activeEpoch ?? (keyLifecycle?.activeEpoch ?? 0) + 1
+      onToast(`Rotated to Epoch #${nextEpoch} · prior proofs remain valid`)
+      await onRefresh()
+    } finally {
+      keyBusy = false
+    }
+  }
+
+  async function revokeSigningKey() {
+    if (keyBusy || !keyLifecycle) return
+    const curEpoch = keyLifecycle.activeEpoch
+    const ok = await onConfirm(
+      `Revoke signing key Epoch #${curEpoch}?`,
+      `Receipts signed under Epoch #${curEpoch} will fail verification immediately, and a fresh replacement Epoch #${curEpoch + 1} will be issued.`
+    )
+    if (!ok) return
+    keyBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; keyLifecycle?: { activeEpoch: number }; error?: string }>(
+        '/v1/security/keys/revoke',
+        { epoch: curEpoch, reason: 'Operator emergency revocation' }
+      )
+      if (!r.ok || r.data.error) {
+        onToast(r.data.error ?? 'Could not revoke signing key', true)
+        return
+      }
+      const nextEpoch = r.data.keyLifecycle?.activeEpoch ?? curEpoch + 1
+      onToast(`Revoked Epoch #${curEpoch} · issued replacement Epoch #${nextEpoch}`)
+      await onRefresh()
+    } finally {
+      keyBusy = false
+    }
+  }
+
   async function loadExtras() {
     try {
       const er = await fetch('/v1/embeddings/status')
@@ -344,6 +394,126 @@
       </div>
     </div>
   </div>
+
+  {#if keyLifecycle}
+    <section class="sec" aria-label="Signing key lifecycle" data-testid="key-lifecycle-section">
+      <div class="row-hd">
+        <div class="cedar-title">
+          <strong>Key lifecycle</strong>
+          <span class="xs mut">Author signing epochs &amp; CLKA v3 confidentiality envelope</span>
+        </div>
+        <span class="xs mono ok">Epoch #{keyLifecycle.activeEpoch} · Active</span>
+      </div>
+
+      <div class="kl-meta xs mono mut">
+        <span>{keyLifecycle.scheme}</span>
+        <span aria-hidden="true">·</span>
+        <span>Key {keyLifecycle.activePubPrefix}</span>
+        {#if keyLifecycle.revokedEpochs.length > 0}
+          <span aria-hidden="true">·</span>
+          <span class="bad">{keyLifecycle.revokedEpochs.length} revoked</span>
+        {/if}
+      </div>
+
+      <div class="kl-acts">
+        <button
+          type="button"
+          class="btn-ghost"
+          data-testid="rotate-key-btn"
+          disabled={keyBusy}
+          onclick={() => void rotateSigningKey()}
+        >
+          {keyBusy ? 'Working…' : 'Rotate key'}
+        </button>
+        <button
+          type="button"
+          class="btn-danger-ghost"
+          data-testid="revoke-key-btn"
+          disabled={keyBusy}
+          onclick={() => void revokeSigningKey()}
+        >
+          Revoke Epoch #{keyLifecycle.activeEpoch}
+        </button>
+      </div>
+
+      {#if keyLifecycle.events.length > 0}
+        <div class="hl-list" role="list" aria-label="Key epoch history">
+          {#each keyLifecycle.events.slice(0, 5) as ev (ev.id)}
+            <div class="hl-row" role="listitem">
+              <div class="hl-main">
+                <span class="mono xs ink2">Epoch #{ev.epoch}</span>
+                <span class="mut2 xs">·</span>
+                <span
+                  class="xs"
+                  class:ok={ev.action === 'created'}
+                  class:amber={ev.action === 'rotated'}
+                  class:bad={ev.action === 'revoked'}
+                >
+                  {ev.action === 'created' ? 'Created' : ev.action === 'rotated' ? 'Rotated' : 'Revoked'}
+                </span>
+                <span class="xs mut hl-reason">{ev.reason}</span>
+              </div>
+              <span class="mono xs mut num">{agoUnix(ev.at)}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
+
+  <section class="sec" aria-label="Access audit log" data-testid="access-audit-section">
+    <div class="row-hd">
+      <div class="cedar-title">
+        <strong>Access audit log</strong>
+        <span class="xs mut">Every recall, clearance decision &amp; SPV-before-decrypt check</span>
+      </div>
+      <span class="xs mono mut num">{accessAudit.length} events</span>
+    </div>
+
+    {#if accessAudit.length > 0}
+      <div class="hl-list audit-scroll" role="list" aria-label="Recent memory access events">
+        {#each accessAudit.slice(0, 12) as entry (entry.id)}
+          {@const callerTier = clearanceTierForLevel(entry.callerClearance)}
+          {@const reqTier = clearanceTierForLevel(entry.requiredClearance)}
+          <div class="hl-row audit-row" role="listitem" data-testid="access-audit-row">
+            <div class="audit-left">
+              <div class="hl-main">
+                <strong class="xs">{entry.actor}</strong>
+                <span class="mut2 xs">·</span>
+                <span class="mono xs ink2">
+                  {prettyMemoryName(entry.shard)}{entry.seq ? ` #${entry.seq}` : ''}
+                </span>
+              </div>
+              <div class="xs mut audit-sub">
+                <span>{callerTier.label} → {reqTier.label}</span>
+                {#if entry.detail}
+                  <span aria-hidden="true">·</span>
+                  <span>{entry.detail}</span>
+                {/if}
+              </div>
+            </div>
+            <div class="audit-right">
+              <span
+                class="xs mono"
+                class:ok={entry.outcome === 'allowed'}
+                class:amber={entry.outcome === 'blocked_spv'}
+                class:bad={entry.outcome === 'blocked_clearance'}
+              >
+                {entry.outcome === 'allowed'
+                  ? 'Allowed'
+                  : entry.outcome === 'blocked_spv'
+                    ? 'Blocked · SPV'
+                    : 'Blocked · Clearance'}
+              </span>
+              <span class="mono xs mut num">{agoUnix(entry.at)}</span>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else}
+      <p class="xs mut">No memory access events recorded yet.</p>
+    {/if}
+  </section>
 
   <form class="sec cedar-sec" onsubmit={saveCedarPolicy}>
     <div class="row-hd">
@@ -992,5 +1162,88 @@
   }
   .ink2 {
     color: var(--ink2);
+  }
+  .kl-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+  }
+  .kl-acts {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+  }
+  .btn-danger-ghost {
+    background: transparent;
+    color: var(--bad);
+    border: 1px solid var(--bad-line);
+    border-radius: 7px;
+    padding: 0.36rem 0.75rem;
+    font-size: var(--text-sm);
+    cursor: pointer;
+  }
+  .btn-danger-ghost:hover:not(:disabled) {
+    background: var(--bad-soft);
+  }
+  .btn-danger-ghost:disabled {
+    opacity: 0.5;
+    cursor: default;
+  }
+  .hl-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+    margin-top: 0.15rem;
+  }
+  .audit-scroll {
+    max-height: 260px;
+    overflow-y: auto;
+  }
+  .hl-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.45rem 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .hl-row:last-child {
+    border-bottom: 0;
+  }
+  .hl-main {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.32rem;
+    min-width: 0;
+  }
+  .hl-reason {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .audit-row {
+    align-items: flex-start;
+  }
+  .audit-left {
+    display: flex;
+    flex-direction: column;
+    gap: 0.12rem;
+    min-width: 0;
+  }
+  .audit-sub {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.32rem;
+    line-height: 1.35;
+  }
+  .audit-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.1rem;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 </style>

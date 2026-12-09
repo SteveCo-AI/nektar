@@ -189,7 +189,7 @@ func (s *Service) recordGroundedAnswerDecision(
 	}
 	for _, bx := range rcp.BoxExecutions {
 		links = append(links, core.CausalLink{
-			Ref:  bx.ReceiptToken,
+			Ref:  bx.BoxReceiptToken,
 			Role: core.CausalRoleBoxExec,
 		})
 	}

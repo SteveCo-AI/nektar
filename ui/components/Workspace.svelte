@@ -24,6 +24,7 @@
   import { canSignWithBrc100 } from '../lib/custodyZk'
   import { agoUnix, bytesToBase64, firstLine, fmtSats, prettyMemoryName } from '../lib/format'
   import { buildLensHref, buildMemoryHref } from '../lib/router'
+  import { CLEARANCE_TIERS, clearanceTierForLevel, type ClearanceTierId } from '../lib/trust'
   import type { ResolvedTheme } from '../lib/theme'
   import ThreadPanel from './ThreadPanel.svelte'
   import ReceiptXRay from './ReceiptXRay.svelte'
@@ -159,8 +160,10 @@
 
   // Memories state
   let rememberText = $state('')
+  let rememberLevel = $state<number>(0)
   let rememberBusy = $state(false)
   let originFilter = $state<'all' | 'mine' | 'bought'>('all')
+  let clearanceFilter = $state<'all' | ClearanceTierId>('all')
   let filterOpen = $state(false)
   let searchQuery = $state('')
   let remoteFeed = $state<FeedFragment[] | null>(null)
@@ -279,9 +282,12 @@
   })
 
   const visibleFacts = $derived.by(() => {
-    if (originFilter === 'bought') return allCleanFacts.filter((g) => g.fact.origin === 'bought')
-    if (originFilter === 'mine') return allCleanFacts.filter((g) => g.fact.origin !== 'bought')
-    return allCleanFacts
+    return allCleanFacts.filter((g) => {
+      if (originFilter === 'bought' && g.fact.origin !== 'bought') return false
+      if (originFilter === 'mine' && g.fact.origin === 'bought') return false
+      if (clearanceFilter !== 'all' && clearanceTierForLevel(g.fact.level).id !== clearanceFilter) return false
+      return true
+    })
   })
 
   let lastLens = $state<StageLens | null>(null)
@@ -386,9 +392,10 @@
     rememberBusy = true
     try {
       const shard = notebookFilter || 'default'
-      const r = await postJSON<{ seq?: number; shard?: string; error?: string }>('/v1/tools/remember', {
+      const r = await postJSON<{ seq?: number; shard?: string; error?: string }>('/v1/remember', {
         shard,
         text,
+        level: rememberLevel,
         autoAnchor: false
       })
       if (!r.ok) {
@@ -398,7 +405,12 @@
       rememberText = ''
       await onRefresh()
       if (r.data.seq) selectNode({ kind: 'fact', shard: r.data.shard || shard, seq: r.data.seq })
-      onToast(anchorMode === 'auto' ? 'Saved · sealing in next batch' : 'Saved as local draft')
+      const tierLbl = clearanceTierForLevel(rememberLevel).label
+      onToast(
+        anchorMode === 'auto'
+          ? `Saved (${tierLbl}) · local until next batch seal`
+          : `Saved (${tierLbl}) · local draft`
+      )
     } finally {
       rememberBusy = false
     }
@@ -600,10 +612,11 @@
         receiptToken?: string
         answer?: string
         truthNote?: string
-        claimProofsVerified?: number
+        claimProofsVerified?: boolean | number
         premiseAncestorsVerified?: number
+        trustReport?: VerifyReceiptPayload['trustReport']
         verifiedSpans?: Array<{ start: number; end: number; sourceIndex: number; text?: string }>
-        citations?: Array<{ shard: string; seq: number; claim?: number; disclosedClaims?: number; anchorTxId?: string; blockHeight?: number; unanchoredDraft?: boolean; preview?: string }>
+        citations?: Array<{ shard: string; seq: number; anchorTxId?: string; blockHeight?: number; unanchoredDraft?: boolean; preview?: string }>
       }
       if (!r.ok && j.error) {
         verifyErr = j.error
@@ -624,6 +637,7 @@
           citationsMined: cites.filter((c) => Boolean(c.anchorTxId) && !c.unanchoredDraft).length,
           claimProofsVerified: j.claimProofsVerified,
           premiseAncestorsVerified: j.premiseAncestorsVerified,
+          trustReport: j.trustReport,
           verifiedSpans: j.verifiedSpans,
           sources: cites.map((c, idx) => ({
             index: idx + 1,
@@ -1019,6 +1033,8 @@
         onOpenSource={(shard, seq) =>
           void openMemoryInWorkspace(shard, seq, { receipt: externalVerify?.token || undefined })
         }
+        onOpenMemory={(shard, seq) => void openMemoryInWorkspace(shard, seq)}
+        {onRefresh}
         {onToast}
       />
     {:else}
@@ -1065,6 +1081,19 @@
             placeholder="Remember something…"
             disabled={rememberBusy}
           />
+          <label class="sr-only" for="remember-clearance">Clearance level</label>
+          <select
+            id="remember-clearance"
+            class="omni-lvl"
+            bind:value={rememberLevel}
+            disabled={rememberBusy}
+            title="Clearance tier for this memory"
+            data-testid="remember-clearance-select"
+          >
+            {#each CLEARANCE_TIERS as tier (tier.id)}
+              <option value={tier.level}>{tier.label}</option>
+            {/each}
+          </select>
           <button
             type="button"
             class="omni-ico"
@@ -1120,14 +1149,12 @@
                 {/if}
               </svg>
               <span class="sb-status">
-                <strong class="amber num">{queuedCount} {queuedCount === 1 ? 'draft' : 'drafts'}</strong>
+                <strong class="amber num">{queuedCount} {queuedCount === 1 ? 'local draft' : 'local drafts'}</strong>
                 <span class="mut">
                   {#if anchorMode === 'auto' && brc100Gate.allowed}
-                    · sealing in <span class="mono">{countdownSec}s</span>
-                  {:else if anchorMode === 'auto'}
-                    · awaiting BRC-100 signer
+                    · blocked from AI proxies · sealing in <span class="mono">{countdownSec}s</span>
                   {:else}
-                    · held locally
+                    · blocked from AI proxies until sealed
                   {/if}
                 </span>
               </span>
@@ -1256,8 +1283,8 @@
           </div>
         {/if}
 
-        <!-- Origin Scope Filter (All | Mine | Bought) -->
-        <div class="origin-bar" role="group" aria-label="Filter memories by origin">
+        <!-- Origin Scope & Clearance Filter -->
+        <div class="origin-bar" role="group" aria-label="Filter memories by origin and clearance">
           <button
             type="button"
             class="ob-btn"
@@ -1286,6 +1313,19 @@
           >
             Bought <span class="mono num">{originCounts.bought}</span>
           </button>
+
+          <label class="sr-only" for="clearance-filter">Filter by clearance</label>
+          <select
+            id="clearance-filter"
+            class="ob-sel"
+            bind:value={clearanceFilter}
+            data-testid="clearance-filter-select"
+          >
+            <option value="all">All clearances</option>
+            {#each CLEARANCE_TIERS as tier (tier.id)}
+              <option value={tier.id}>{tier.label}</option>
+            {/each}
+          </select>
         </div>
 
         <!-- Clean, Unboxed Memory Rows -->
@@ -1295,6 +1335,8 @@
             {@const info = describeFact(f)}
             {@const revCount = f.revisions?.length ?? 1}
             {@const listed = listedByShard.get(f.shard)}
+            {@const tier = clearanceTierForLevel(f.level)}
+            {@const claimCount = f.claims?.length ?? 0}
             {@const active = isSelected({ kind: 'fact', shard: f.shard, seq: f.seq })}
             <button
               type="button"
@@ -1315,16 +1357,14 @@
                     <span>· {prettyMemoryName(f.shard)}</span>
                   {:else}
                     <span>{prettyMemoryName(f.shard)}</span>
-                    <span class="mono">· v{revCount}</span>
-                    {#if f.aorgKind === 'derived'}<span class="derived-tag">· Derived</span>{/if}
-                    {#if f.claims && f.claims.length > 1}
-                      {@const activeClaims = f.claims.filter((c) => c.active).length}
-                      <span class="mono">· {activeClaims === f.claims.length ? `${f.claims.length} claims` : `${activeClaims}/${f.claims.length} claims`}</span>
-                    {/if}
+                    <span class={f.level >= 50 ? 'amber' : ''}>· {tier.label}</span>
+                    {#if f.aorgKind === 'derived'}<span class="ok">· Derived</span>{/if}
+                    {#if claimCount > 1}<span class="num">· {claimCount} claims</span>{/if}
+                    {#if revCount > 1}<span class="mono">· v{revCount}</span>{/if}
                     {#if f.activeBranch && f.activeBranch !== 'main'}<span class="amber mono">· {f.activeBranch}</span>{/if}
                     {#if listed?.active}<span class="ok">· On Market</span>{/if}
                   {/if}
-                  {#if !info.sealed}<span class="amber">· Draft</span>{/if}
+                  {#if !info.sealed}<span class="amber">· Local only</span>{/if}
                   {#if f.createdAt}<span>· {agoUnix(f.createdAt)}</span>{/if}
                 </span>
               </div>
@@ -1374,6 +1414,46 @@
 {/if}
 
 <style>
+  .omni-lvl {
+    background: transparent;
+    border: 0;
+    border-left: 1px solid var(--line);
+    padding: 0 0.45rem;
+    height: 24px;
+    color: var(--ink2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    outline: none;
+  }
+  .omni-lvl:hover,
+  .omni-lvl:focus-visible {
+    color: var(--ink);
+  }
+  .omni-lvl option {
+    background: var(--surf);
+    color: var(--ink);
+  }
+  .ob-sel {
+    margin-left: auto;
+    background: transparent;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0.18rem 0.45rem;
+    color: var(--ink2);
+    font-size: 12px;
+    cursor: pointer;
+    outline: none;
+  }
+  .ob-sel:hover,
+  .ob-sel:focus-visible {
+    border-color: var(--line2);
+    color: var(--ink);
+  }
+  .ob-sel option {
+    background: var(--surf);
+    color: var(--ink);
+  }
   .hidden {
     display: none;
   }
@@ -1744,10 +1824,6 @@
   }
   .bought-tag {
     color: var(--ok);
-    font-weight: 600;
-  }
-  .derived-tag {
-    color: var(--amber);
     font-weight: 600;
   }
 

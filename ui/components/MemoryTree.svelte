@@ -1,6 +1,7 @@
 <script lang="ts">
   import type {
     FeedFragment,
+    FragmentClaim,
     FragmentRevision,
     MemoryBacklink,
     MemoryDeepLink,
@@ -25,6 +26,7 @@
   import { agoUnix, decodeInline, fmtBytes, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
   import { receiptKey, type FactConnections } from '../lib/graph'
   import { buildMemoryHref, parseWikiMemoryLinks, splitHighlightedSegments } from '../lib/router'
+  import { clearanceTierForLevel, splitIntoAtomicClaims } from '../lib/trust'
 
   interface Props {
     s: State
@@ -102,6 +104,29 @@
   const latestRev = $derived(revisions[0] ?? allRevisions[0])
   const isSealed = $derived(Boolean(fact.settled || fact.anchorTxid))
   const isAutoAnchor = $derived((s.anchorPolicy?.mode ?? 'auto') === 'auto')
+  const clearanceTier = $derived(clearanceTierForLevel(fact.level))
+
+  const claimsList = $derived.by<FragmentClaim[]>(() => {
+    if (fact.claims && fact.claims.length > 0) return fact.claims
+    return splitIntoAtomicClaims(fact.text || '').map((c) => ({
+      index: c.index,
+      text: c.text,
+      active: true,
+      status: 'active' as const
+    }))
+  })
+  const activeClaimsCount = $derived(claimsList.filter((c) => c.active).length)
+  const retiredClaimsCount = $derived(claimsList.filter((c) => !c.active).length)
+
+  // Interactive claim state
+  let selectedClaimIdx = $state<number | null>(null)
+  let claimSupersedeIdx = $state<number | null>(null)
+  let claimReplacementDraft = $state('')
+  let claimBusy = $state(false)
+  let claimProvingIdx = $state<number | null>(null)
+
+  // Revision history collapsed by default so claims & clearance own the inspector
+  let showHistory = $state(false)
 
   let expandedRev = $state<number | null>(null)
   let diffMode = $state<'inline' | 'lines'>('inline')
@@ -136,15 +161,84 @@
       compareFromRev = allRevisions[allRevisions.length - 1]?.rev ?? 1
       compareToRev = allRevisions[0]?.rev ?? 1
       editing = false
-      editingClaimIdx = null
-      claimEditDraft = ''
       askOpen = false
       branchFormOpen = false
       linkMenuOpen = false
       showFiles = false
       showTech = false
+      showHistory = false
+      selectedClaimIdx = null
+      claimSupersedeIdx = null
+      claimReplacementDraft = ''
     }
   })
+
+  async function supersedeClaim(claim: FragmentClaim, e: Event) {
+    e.preventDefault()
+    const nextText = claimReplacementDraft.trim()
+    if (!nextText || claimBusy) return
+    claimBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>(
+        `/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}/claim`,
+        { claimIndex: claim.index, action: 'supersede', replacementText: nextText }
+      )
+      if (!r.ok) {
+        onToast(r.data.error ?? 'Could not update claim', true)
+        return
+      }
+      claimSupersedeIdx = null
+      selectedClaimIdx = null
+      claimReplacementDraft = ''
+      onToast(`Claim #${claim.index + 1} superseded`)
+      await onRefresh()
+    } finally {
+      claimBusy = false
+    }
+  }
+
+  async function contradictClaim(claim: FragmentClaim) {
+    if (claimBusy) return
+    claimBusy = true
+    try {
+      const r = await postJSON<{ ok?: boolean; error?: string }>(
+        `/v1/memories/${encodeURIComponent(fact.shard)}/fragment/${fact.seq}/claim`,
+        { claimIndex: claim.index, action: 'contradict' }
+      )
+      if (!r.ok) {
+        onToast(r.data.error ?? 'Could not contradict claim', true)
+        return
+      }
+      selectedClaimIdx = null
+      claimSupersedeIdx = null
+      onToast(`Claim #${claim.index + 1} marked contradicted`)
+      await onRefresh()
+    } finally {
+      claimBusy = false
+    }
+  }
+
+  async function proveSingleClaim(claim: FragmentClaim) {
+    if (claimProvingIdx !== null) return
+    claimProvingIdx = claim.index
+    try {
+      const res = await proveReceiptBundle({
+        memory: fact.shard,
+        seq: fact.seq,
+        claim: claim.index,
+        allowUnanchored: !isSealed
+      })
+      if (!res.ok || !res.bundle) {
+        onToast(res.error ?? 'Could not prove selected claim', true)
+        return
+      }
+      const fname = downloadReceiptBundle(res.bundle, `${fact.shard}-${fact.seq}-claim-${claim.index + 1}`)
+      onToast(`Downloaded selective proof ${fname}`)
+      await onRefresh()
+    } finally {
+      claimProvingIdx = null
+    }
+  }
 
   // Deep-link Citation Context, auto-focus (?rev=, ?action=edit|diff), Copy Link menu, and Backlinks
   let linkMenuOpen = $state(false)
@@ -203,12 +297,16 @@
           (r.commitHash && r.commitHash.toLowerCase().startsWith(targetRev)) ||
           String(r.rev) === targetRev
       )
-      if (hit) expandedRev = hit.rev
+      if (hit) {
+        expandedRev = hit.rev
+        showHistory = true
+      }
     }
     if (deepLink.action === 'edit') {
       startEdit()
     } else if (deepLink.action === 'diff' && allRevisions.length > 1) {
       compareOpen = true
+      showHistory = true
       if (deepLink.fromRev && allRevisions.some((r) => r.rev === deepLink.fromRev)) {
         compareFromRev = deepLink.fromRev
       }
@@ -231,8 +329,6 @@
   const highlightedQuote = $derived(
     (deepLink?.quote || matchedCiteSource?.matchedText || '').trim()
   )
-
-  const bodySegments = $derived(parseWikiMemoryLinks(fact.text || ''))
 
   async function copyMemoryLink(kind: 'url' | 'rev' | 'md' | 'wiki') {
     const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:18420'
@@ -275,85 +371,6 @@
   let editDraft = $state('')
   let editMsg = $state('')
   let editBusy = $state(false)
-
-  // Claim-granular MPE proof & single-claim update state
-  let provingClaimIdx = $state<number | null>(null)
-  let editingClaimIdx = $state<number | null>(null)
-  let claimEditDraft = $state('')
-  let claimEditBusy = $state(false)
-
-  const aorgLabel = $derived(
-    fact.aorgKind === 'derived'
-      ? 'Derived AORG'
-      : fact.aorgKind === 'refinement'
-        ? 'Refinement'
-        : 'Episode'
-  )
-
-  const premiseEdges = $derived(
-    (fact.refines ?? []).filter((e) => e.kind !== 'supersedes' && e.kind !== 'contradicts' && (e.targetSeq ?? 0) > 0)
-  )
-
-  async function proveSingleClaim(claimIdx: number, claimText: string) {
-    if (provingClaimIdx !== null) return
-    provingClaimIdx = claimIdx
-    try {
-      let res = await proveReceiptBundle({
-        memory: fact.shard,
-        seq: fact.seq,
-        claim: claimIdx,
-        query: claimText
-      })
-      if (!res.ok && res.error && res.error.toLowerCase().includes('allow-unanchored')) {
-        res = await proveReceiptBundle({
-          memory: fact.shard,
-          seq: fact.seq,
-          claim: claimIdx,
-          query: claimText,
-          allowUnanchored: true
-        })
-      }
-      if (!res.ok || !res.bundle) {
-        onToast(res.error ?? 'Could not export selective claim proof', true)
-        return
-      }
-      const fname = downloadReceiptBundle(res.bundle, `${fact.shard}-${fact.seq}-claim-${claimIdx}`)
-      onToast(`Downloaded selective MPE proof ${fname}`)
-    } finally {
-      provingClaimIdx = null
-    }
-  }
-
-  function startClaimEdit(claimIdx: number, currentText: string) {
-    editingClaimIdx = claimIdx
-    claimEditDraft = currentText
-  }
-
-  async function saveSingleClaimUpdate(e: Event, claimIdx: number) {
-    e.preventDefault()
-    const clean = claimEditDraft.trim()
-    if (!clean || claimEditBusy) return
-    claimEditBusy = true
-    try {
-      const r = await postJSON<{ shard?: string; seq?: number; error?: string }>('/v1/remember', {
-        shard: fact.shard,
-        text: clean,
-        supersedes: fact.seq,
-        targetClaim: claimIdx,
-        commitMessage: `update claim #${claimIdx} of ${fact.shard}#${fact.seq}`
-      })
-      if (!r.ok || r.data.error) {
-        onToast(r.data.error ?? 'Could not update claim', true)
-        return
-      }
-      editingClaimIdx = null
-      claimEditDraft = ''
-      onToast(`Updated claim #${claimIdx} (sibling claims stay active)`)
-      await onRefresh()
-    } finally {
-      claimEditBusy = false
-    }
-  }
 
   function startEdit() {
     editDraft = fact.text
@@ -661,13 +678,13 @@
           <span class="ok">Sealed</span>
           {#if fact.blockHeight}<span class="mut mono num">· Block #{fact.blockHeight.toLocaleString()}</span>{/if}
         {:else}
-          <span class="amber">Unsealed draft</span>
-          <span class="mut">· {isAutoAnchor ? 'queued for auto seal' : 'held locally'}</span>
+          <span class="amber">Local only · blocked from AI proxies until sealed</span>
         {/if}
         <span class="mut">·</span>
-        <span class="aorg-pill mono" class:derived={fact.aorgKind === 'derived'} class:refinement={fact.aorgKind === 'refinement'}>
-          {aorgLabel}
-        </span>
+        <span class={fact.level >= 50 ? 'amber' : 'mut'} data-testid="memory-clearance-label">{clearanceTier.label}</span>
+        {#if fact.level >= 50}
+          <span class="mut mono xs">· CLKA v3</span>
+        {/if}
       </div>
     </div>
 
@@ -824,6 +841,34 @@
     </div>
   {/if}
 
+  <!-- Derived Memory Lineage Strip -->
+  {#if fact.aorgKind === 'derived' || (fact.refines && fact.refines.length > 0)}
+    {@const derivedEdges = fact.refines ?? []}
+    <div class="lineage-strip" role="region" aria-label="Derived memory lineage" data-testid="derived-lineage-strip">
+      <div class="lin-head">
+        <span class="ok sm">Derived from {derivedEdges.length} {derivedEdges.length === 1 ? 'fact' : 'facts'}</span>
+        <span class="mut xs">· Lineage verified</span>
+      </div>
+      {#if derivedEdges.length > 0}
+        <div class="lin-links">
+          {#each derivedEdges as edge, eIdx (`${edge.targetShard}#${edge.targetSeq ?? ''}:${eIdx}`)}
+            {@const edgeClaim = edge.targetClaim ?? edge.claimIndex}
+            {#if eIdx > 0}<span class="mut xs" aria-hidden="true">·</span>{/if}
+            <button
+              type="button"
+              class="lin-link"
+              onclick={() => onOpenMemory?.(edge.targetShard, edge.targetSeq)}
+            >
+              <span>{prettyMemoryName(edge.targetShard)}</span>
+              {#if edge.targetSeq}<span class="mono xs mut">#{edge.targetSeq}</span>{/if}
+              {#if typeof edgeClaim === 'number'}<span class="mono xs mut">· c{edgeClaim + 1}</span>{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   <!-- Purchased Provenance Strip (for memories acquired from the Market) -->
   {#if fact.origin === 'bought' && fact.purchase}
     <div class="bought-strip" role="note" aria-label="Purchased memory provenance">
@@ -952,123 +997,129 @@
       </div>
     </form>
   {:else}
-    <p class="mem-body" data-testid="memory-body">
-      {#each bodySegments as seg, sIdx (sIdx)}
-        {#if seg.kind === 'link'}
-          <button
-            type="button"
-            class="wiki-chip mono"
-            data-testid="wiki-memory-link"
-            title={`Open ${seg.seq ? `${seg.shard}#${seg.seq}` : seg.shard}`}
-            onclick={() => onOpenMemory?.(seg.shard, seg.seq)}
-          >
-            {seg.text}
-          </button>
-        {:else}
-          {#each splitHighlightedSegments(seg.text, highlightedQuote) as piece, pIdx (pIdx)}
-            {#if piece.highlight}
-              <mark class="cite-mark" data-testid="cited-quote-mark">{piece.text}</mark>
-            {:else}
-              {piece.text}
-            {/if}
-          {/each}
-        {/if}
-      {/each}
-    </p>
-  {/if}
+    <section class="claims-stage" aria-label="Atomic memory claims" data-testid="memory-body">
+      <div class="claims-meta">
+        <span class="sm mut">
+          {activeClaimsCount} active {activeClaimsCount === 1 ? 'claim' : 'claims'}
+          {#if retiredClaimsCount > 0}
+            · {retiredClaimsCount} updated
+          {/if}
+        </span>
+        <span class="xs mut2">Select a claim to correct or prove</span>
+      </div>
 
-  {#if (fact.claims && fact.claims.length > 0) || premiseEdges.length > 0}
-    <section class="claims-box" aria-label="Atomic MPE claims and AORG premises" data-testid="atomic-claims-panel">
-      {#if premiseEdges.length > 0}
-        <div class="prem-row">
-          <span class="mut xs mono">Derived from:</span>
-          {#each premiseEdges as pe, pIdx (`${pe.targetShard}-${pe.targetSeq}-${pe.targetClaim ?? 'all'}-${pIdx}`)}
+      <div class="claims-list">
+        {#each claimsList as claim (claim.index)}
+          {@const isSelectedClaim = selectedClaimIdx === claim.index}
+          {@const isSuperseding = claimSupersedeIdx === claim.index}
+          {@const segs = parseWikiMemoryLinks(claim.text)}
+          <div class="claim-item" class:retired={!claim.active} class:open={isSelectedClaim} data-testid="claim-row">
             <button
               type="button"
-              class="wiki-chip mono"
-              onclick={() => onOpenMemory?.(pe.targetShard || fact.shard, pe.targetSeq)}
+              class="claim-btn"
+              aria-expanded={isSelectedClaim}
+              onclick={() => {
+                selectedClaimIdx = isSelectedClaim ? null : claim.index
+                if (claimSupersedeIdx !== claim.index) claimSupersedeIdx = null
+              }}
             >
-              {pe.targetShard || fact.shard}#{pe.targetSeq}{typeof pe.targetClaim === 'number' ? `#${pe.targetClaim}` : ''}
-            </button>
-          {/each}
-        </div>
-      {/if}
-
-      {#if fact.claims && (fact.claims.length > 1 || fact.claims.some((c) => !c.active) || fact.aorgKind === 'derived')}
-        <div class="sec-hd">
-          <div class="sec-hd-left">
-            <span class="sec-lbl">Atomic claims</span>
-            <span class="mut sm mono num">
-              · {fact.claims.filter((c) => c.active).length}/{fact.claims.length} active
-            </span>
-          </div>
-          <span class="mut xs mono">MPE selective proofs</span>
-        </div>
-
-        <div class="claim-list">
-          {#each fact.claims as cl (cl.index)}
-            <div class="claim-item" class:inactive={!cl.active}>
-              <div class="claim-top">
-                <div class="claim-meta mono xs">
-                  <span class="claim-idx">#{cl.index}</span>
-                  {#if cl.active}
-                    <span class="ok">Active</span>
-                  {:else if cl.contradicted}
-                    <span class="bad" title={cl.contradicted}>Contradicted</span>
+              <span class="claim-text" class:struck={!claim.active}>
+                {#each segs as seg, sIdx (sIdx)}
+                  {#if seg.kind === 'link'}
+                    <span
+                      role="link"
+                      tabindex="0"
+                      class="wiki-chip mono"
+                      data-testid="wiki-memory-link"
+                      title={`Open ${seg.seq ? `${seg.shard}#${seg.seq}` : seg.shard}`}
+                      onclick={(ev) => {
+                        ev.stopPropagation()
+                        onOpenMemory?.(seg.shard, seg.seq)
+                      }}
+                      onkeydown={(ev) => {
+                        if (ev.key === 'Enter' || ev.key === ' ') {
+                          ev.preventDefault()
+                          ev.stopPropagation()
+                          onOpenMemory?.(seg.shard, seg.seq)
+                        }
+                      }}
+                    >
+                      {seg.text}
+                    </span>
                   {:else}
-                    <span class="amber" title={cl.supersededBy}>Superseded{cl.supersededBy ? ` by ${cl.supersededBy}` : ''}</span>
+                    {#each splitHighlightedSegments(seg.text, highlightedQuote) as piece, pIdx (pIdx)}
+                      {#if piece.highlight}
+                        <mark class="cite-mark" data-testid="cited-quote-mark">{piece.text}</mark>
+                      {:else}
+                        {piece.text}
+                      {/if}
+                    {/each}
                   {/if}
-                  {#if cl.claimHash}
-                    <span class="mut">· {shortSha(cl.claimHash)}</span>
-                  {/if}
-                </div>
-                {#if cl.active}
-                  <div class="claim-acts">
-                    <button
-                      type="button"
-                      class="text-act"
-                      disabled={provingClaimIdx !== null}
-                      onclick={() => void proveSingleClaim(cl.index, cl.text)}
-                    >
-                      {provingClaimIdx === cl.index ? 'Proving…' : 'Prove claim'}
-                    </button>
-                    <button
-                      type="button"
-                      class="text-act"
-                      onclick={() =>
-                        editingClaimIdx === cl.index
-                          ? (editingClaimIdx = null)
-                          : startClaimEdit(cl.index, cl.text)
-                      }
-                    >
-                      {editingClaimIdx === cl.index ? 'Cancel' : 'Update'}
-                    </button>
-                  </div>
+                {/each}
+              </span>
+              {#if !claim.active}
+                {@const claimStatus = claim.status ?? (claim.contradicted ? 'contradicted' : 'superseded')}
+                <span class="claim-state xs" class:amber={claimStatus === 'superseded'} class:bad={claimStatus === 'contradicted'}>
+                  {claimStatus === 'contradicted' ? 'Contradicted' : 'Superseded'}
+                </span>
+              {/if}
+            </button>
+
+            {#if isSelectedClaim}
+              <div class="claim-acts" data-testid="claim-actions">
+                {#if claim.active}
+                  <button
+                    type="button"
+                    class="text-act accent"
+                    disabled={claimBusy}
+                    onclick={() => {
+                      claimSupersedeIdx = isSuperseding ? null : claim.index
+                      claimReplacementDraft = claim.text
+                    }}
+                  >
+                    {isSuperseding ? 'Close' : 'Correct'}
+                  </button>
+                  <span class="mut2 xs" aria-hidden="true">·</span>
+                  <button
+                    type="button"
+                    class="text-act bad-act"
+                    disabled={claimBusy}
+                    onclick={() => void contradictClaim(claim)}
+                  >
+                    Contradict
+                  </button>
+                  <span class="mut2 xs" aria-hidden="true">·</span>
                 {/if}
+                <button
+                  type="button"
+                  class="text-act"
+                  disabled={claimProvingIdx !== null}
+                  onclick={() => void proveSingleClaim(claim)}
+                >
+                  {claimProvingIdx === claim.index ? 'Preparing…' : 'Prove only this claim'}
+                </button>
               </div>
 
-              <p class="claim-txt" class:dim={!cl.active}>{cl.text}</p>
-
-              {#if editingClaimIdx === cl.index}
-                <form class="inline-bar" onsubmit={(e) => void saveSingleClaimUpdate(e, cl.index)}>
-                  <label class="sr-only" for={`claim-edit-${cl.index}`}>Replacement text for claim #{cl.index}</label>
+              {#if isSuperseding && claim.active}
+                <form class="claim-edit-form" onsubmit={(e) => void supersedeClaim(claim, e)}>
+                  <label class="sr-only" for={`claim-replace-${claim.index}`}>Replacement claim text</label>
                   <input
-                    id={`claim-edit-${cl.index}`}
+                    id={`claim-replace-${claim.index}`}
                     type="text"
                     class="msg-in"
-                    bind:value={claimEditDraft}
-                    placeholder={`Supersede claim #${cl.index} without invalidating sibling claims…`}
-                    disabled={claimEditBusy}
+                    bind:value={claimReplacementDraft}
+                    placeholder="Enter corrected statement…"
+                    disabled={claimBusy}
                   />
-                  <button type="submit" class="btn-pri" disabled={claimEditBusy || !claimEditDraft.trim()}>
-                    {claimEditBusy ? 'Saving…' : 'Save claim'}
+                  <button type="submit" class="btn-pri" disabled={claimBusy || !claimReplacementDraft.trim()}>
+                    {claimBusy ? 'Saving…' : 'Supersede'}
                   </button>
                 </form>
               {/if}
-            </div>
-          {/each}
-        </div>
-      {/if}
+            {/if}
+          </div>
+        {/each}
+      </div>
     </section>
   {/if}
 
@@ -1141,15 +1192,22 @@
     </section>
   {/if}
 
-  <!-- Interactive Git Commit & Seal Tree -->
+  <!-- Collapsible Git Commit & Seal History (collapsed by default so claims own the view) -->
   <section class="git-section" aria-label="Revision history and seal timeline">
     <div class="sec-hd">
-      <div class="sec-hd-left">
-        <span class="sec-lbl">Revision tree</span>
+      <button
+        type="button"
+        class="hist-toggle"
+        data-testid="revision-history-toggle"
+        aria-expanded={showHistory}
+        onclick={() => (showHistory = !showHistory)}
+      >
+        <span class="sec-lbl">Revision history</span>
         <span class="mut sm mono">· {activeBranch}</span>
         <span class="mut sm num">· {revisions.length} {revisions.length === 1 ? 'commit' : 'commits'}</span>
-      </div>
-      {#if branches.length > 1}
+        <span class="mut sm">{showHistory ? '▾' : '▸'}</span>
+      </button>
+      {#if showHistory && branches.length > 1}
         <button
           type="button"
           class="foot-btn"
@@ -1160,6 +1218,7 @@
       {/if}
     </div>
 
+    {#if showHistory}
     <div class="git-tree">
       {#each revisions as rev, idx (rev.commitHash)}
         {@const isHead = rev.commitHash === fact.commitHash}
@@ -1285,6 +1344,7 @@
         </div>
       {/each}
     </div>
+    {/if}
   </section>
 
   <!-- Unified Anchor = Proof Bar -->
@@ -1309,10 +1369,10 @@
     {:else}
       <div class="pb-draft">
         <button type="button" class="btn-pri" disabled={anchoring} onclick={() => void onAnchorShard(fact.shard)}>
-          {anchoring ? 'Sealing…' : 'Seal now to unlock proof'}
+          {anchoring ? 'Sealing…' : 'Seal now'}
         </button>
         <span class="mut sm">
-          {isAutoAnchor ? 'Or waits for next 20s automatic batch seal.' : 'Manual mode active — seal when ready.'}
+          Local only · blocked from AI proxies until sealed.
         </span>
       </div>
     {/if}
@@ -1428,6 +1488,10 @@
             <dt>Block</dt>
             <dd>{fact.blockHeight}</dd>
           {/if}
+          <dt>Clearance</dt>
+          <dd>{clearanceTier.label} (L{fact.level}) · {fact.envelopeScheme || 'plaintext-spv'}</dd>
+          <dt>Key epoch</dt>
+          <dd>Epoch #{fact.keyEpoch ?? 3} · {fact.aorgKind || 'episode'}</dd>
           {#if links.writtenBy || links.recalledBy.length > 0}
             <dt>AI trace</dt>
             <dd>
@@ -1678,10 +1742,132 @@
     min-width: 96px;
   }
 
-  .mem-body {
-    margin: 0;
+  .lineage-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.52rem 0.72rem;
+    border-left: 2px solid var(--ok);
+    background: var(--ok-soft);
+    border-radius: 0 6px 6px 0;
+  }
+  .lin-head {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-weight: 500;
+  }
+  .lin-links {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+  .lin-link {
+    background: none;
+    border: 0;
+    padding: 0;
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.25rem;
+    color: var(--ink);
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: underline;
+    text-decoration-color: var(--line2);
+    text-underline-offset: 3px;
+  }
+  .lin-link:hover {
+    color: var(--amber);
+    text-decoration-color: var(--amber);
+  }
+
+  .claims-stage {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .claims-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .claims-list {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+  .claim-item {
+    border-bottom: 1px solid var(--line);
+    padding: 0.5rem 0.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    transition: background-color 140ms var(--ease);
+  }
+  .claim-item:hover,
+  .claim-item.open {
+    background: var(--row-hover);
+  }
+  .claim-btn {
+    width: 100%;
+    text-align: left;
+    background: none;
+    border: 0;
+    padding: 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.7rem;
+    cursor: pointer;
+    color: var(--ink);
+  }
+  .claim-text {
     font-size: var(--text-body);
-    line-height: 1.62;
+    line-height: 1.58;
+    color: var(--ink);
+    flex: 1;
+    min-width: 0;
+  }
+  .claim-text.struck {
+    color: var(--mut);
+    text-decoration: line-through;
+    text-decoration-color: var(--mut2);
+  }
+  .claim-state {
+    flex-shrink: 0;
+    font-weight: 500;
+  }
+  .claim-acts {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+  .bad-act {
+    color: var(--bad);
+  }
+  .claim-edit-form {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .hist-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: none;
+    border: 0;
+    padding: 0.15rem 0;
+    cursor: pointer;
+    color: var(--ink2);
+  }
+  .hist-toggle:hover {
     color: var(--ink);
   }
 
@@ -2414,88 +2600,6 @@
     flex-shrink: 0;
     font-weight: 600;
   }
-  .aorg-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.04rem 0.42rem;
-    border-radius: 999px;
-    border: 1px solid var(--line2);
-    font-size: 11.5px;
-    color: var(--mut);
-  }
-  .aorg-pill.derived {
-    color: var(--amber);
-    border-color: rgba(247, 153, 27, 0.4);
-    background: var(--amber-soft);
-  }
-  .aorg-pill.refinement {
-    color: var(--ok);
-    border-color: var(--ok-line);
-    background: var(--ok-soft);
-  }
-
-  .claims-box {
-    display: flex;
-    flex-direction: column;
-    gap: 0.5rem;
-    padding-top: 0.7rem;
-    border-top: 1px solid var(--line);
-  }
-  .prem-row {
-    display: flex;
-    align-items: center;
-    gap: 0.38rem;
-    flex-wrap: wrap;
-  }
-  .claim-list {
-    display: flex;
-    flex-direction: column;
-    gap: 0.42rem;
-  }
-  .claim-item {
-    display: flex;
-    flex-direction: column;
-    gap: 0.32rem;
-    padding: 0.55rem 0.7rem;
-    background: var(--surf);
-    border: 1px solid var(--line);
-    border-radius: 8px;
-  }
-  .claim-item.inactive {
-    opacity: 0.68;
-  }
-  .claim-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    flex-wrap: wrap;
-  }
-  .claim-meta {
-    display: flex;
-    align-items: center;
-    gap: 0.32rem;
-  }
-  .claim-idx {
-    font-weight: 600;
-    color: var(--ink2);
-  }
-  .claim-acts {
-    display: flex;
-    align-items: center;
-    gap: 0.65rem;
-  }
-  .claim-txt {
-    margin: 0;
-    font-size: var(--text-sm);
-    line-height: 1.5;
-    color: var(--ink);
-  }
-  .claim-txt.dim {
-    text-decoration: line-through;
-    color: var(--mut);
-  }
-
   .bl-snip {
     overflow: hidden;
     text-overflow: ellipsis;

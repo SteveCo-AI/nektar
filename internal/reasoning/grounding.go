@@ -425,8 +425,9 @@ func tryEntailClaim(literal string, verifiedFrags []fetchedFrag, rules []Committ
 // and must never be asserted directly by raw fragment text or custom mangleRule heads.
 func IsReservedSystemPredicate(symbol string) bool {
 	switch strings.ToLower(strings.TrimSpace(symbol)) {
-	case "consensus_time", "consensus_height", "permitted", "prohibited", "obligated",
-		"deontic_violation", "ontology_conflict", "trust_score":
+	case "consensus_time", "consensus_height", "consensus_time_unix", "consensus_block_height",
+		"fact_at", "holds_always_until", "holds_within", "sla_satisfied", "sla_violated",
+		"permitted", "prohibited", "obligated", "deontic_violation", "ontology_conflict", "trust_score":
 		return true
 	default:
 		return false

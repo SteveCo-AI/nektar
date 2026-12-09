@@ -122,7 +122,11 @@ func VerifyDecisionChain(tuples []DecisionTuple) (string, error) {
 		rawHashes = append(rawHashes, hb)
 		expectedPrev = normH
 	}
-	return ToHex(MerkleRootRFC6962(rawHashes)), nil
+	tr, err := BuildRFC9162Tree(rawHashes)
+	if err != nil {
+		return "", err
+	}
+	return tr.RootHex(), nil
 }
 
 func verifyDecisionCausalLinks(t DecisionTuple, prior map[string]DecisionTuple) error {

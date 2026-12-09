@@ -148,6 +148,8 @@
           onOpenSource={(shard, seq) =>
             onOpenMemory(shard, seq, { receipt: resolvedVerify.token || undefined })
           }
+          onOpenMemory={(shard, seq) => onOpenMemory(shard, seq)}
+          {onRefresh}
           {onToast}
         />
       {:else if activeReceipt}

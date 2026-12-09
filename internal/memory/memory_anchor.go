@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -244,6 +245,52 @@ func (s *Service) finalizeAnchorBEEF(ctx context.Context, txid string, beef []by
 	return beef, settled, height, nil
 }
 
+func (s *Service) resolveSettledAnchorHeader(ctx context.Context, beef []byte, settled bool, height int64) (string, int64, int64) {
+	if !settled || height <= 0 || len(beef) == 0 || s == nil || s.port == nil {
+		return "", 0, 0
+	}
+	_, parsedTx, _, err := guard.ParseBEEF(beef, guard.DefaultBound)
+	if err != nil || parsedTx == nil || parsedTx.MerklePath == nil {
+		return "", 0, 0
+	}
+	bumpRoot, rErr := parsedTx.MerklePath.ComputeRoot(parsedTx.TxID())
+	if rErr != nil || bumpRoot == nil {
+		return "", 0, 0
+	}
+	raw80, hdrUnix, mtpUnix, hErr := s.port.BlockHeaderForRoot(ctx, uint32(height), bumpRoot) //nolint:gosec // consensus height fits uint32
+	if hErr != nil || len(raw80) != 80 {
+		return "", 0, 0
+	}
+	return hex.EncodeToString(raw80), hdrUnix, mtpUnix
+}
+
+func (s *Service) attachAnchorBlockHeaderMeta(ctx context.Context, metaJSON, beef []byte, settled bool, height int64) []byte {
+	if len(metaJSON) == 0 {
+		return metaJSON
+	}
+	var meta store.BatchAnchorZKMeta
+	if json.Unmarshal(metaJSON, &meta) != nil {
+		return metaJSON
+	}
+	meta.BlockHeaderHex, meta.HeaderTimeUnix, meta.MedianTimePast = s.resolveSettledAnchorHeader(ctx, beef, settled, height)
+	updated, mErr := json.Marshal(meta)
+	if mErr != nil {
+		return metaJSON
+	}
+	return updated
+}
+
+func extractAnchorHeaderFields(metaJSON []byte) (headerHex string, headerTime int64) {
+	if len(metaJSON) == 0 {
+		return "", 0
+	}
+	var meta store.BatchAnchorZKMeta
+	if json.Unmarshal(metaJSON, &meta) != nil {
+		return "", 0
+	}
+	return meta.BlockHeaderHex, meta.HeaderTimeUnix
+}
+
 type anchorChainStep struct {
 	nextN      int64
 	rp         []byte
@@ -404,6 +451,7 @@ func (s *Service) AnchorShard(ctx context.Context, shard string) (retBatch *stor
 	if err != nil {
 		return nil, err
 	}
+	batchMetaJSON = s.attachAnchorBlockHeaderMeta(ctx, batchMetaJSON, beef, settled, height)
 	batch := store.BatchAnchor{
 		Shard:         shard,
 		ShardID:       shardID,
@@ -566,6 +614,7 @@ func (s *Service) ProveCompactAuthorized(ctx context.Context, shard string, seq 
 	if mh, ok := store.RecomputeBatchMetaHash(head.BatchMetaJSON); ok {
 		headMetaHex = core.ToHex(mh)
 	}
+	headHdrHex, headHdrTime := extractAnchorHeaderFields(head.BatchMetaJSON)
 	bundle := &contracts.CompactProofBundle{
 		Version:   1,
 		Shard:     head.ShardID,
@@ -577,15 +626,17 @@ func (s *Service) ProveCompactAuthorized(ctx context.Context, shard string, seq 
 		BatchPath: pathHex,
 		MMRProof:  mmrProof,
 		HeadAnchor: contracts.AnchorLink{
-			TxID:          head.TxID,
-			OutputIndex:   0,
-			N:             uint64(head.N),
-			Size:          uint64(head.Size),
-			R:             head.RootHex,
-			Rp:            head.ChainedHex,
-			StateHash:     head.StateHash,
-			BatchMetaHash: headMetaHex,
-			MmrRoot:       head.MmrRoot,
+			TxID:           head.TxID,
+			OutputIndex:    0,
+			N:              uint64(max(head.N, 0)),    //nolint:gosec // clamped >= 0
+			Size:           uint64(max(head.Size, 0)), //nolint:gosec // clamped >= 0
+			R:              head.RootHex,
+			Rp:             head.ChainedHex,
+			StateHash:      head.StateHash,
+			BatchMetaHash:  headMetaHex,
+			MmrRoot:        head.MmrRoot,
+			BlockHeaderHex: headHdrHex,
+			HeaderTimeUnix: headHdrTime,
 		},
 		HeadAnchorBEEF: head.Beef,
 	}

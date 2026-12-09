@@ -2,6 +2,7 @@
   import type { CitedSource, VerifyReceiptPayload } from '../lib/types'
   import { downloadReceiptBundle, postJSON, proveReceiptBundle } from '../lib/api'
   import { prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import { clearanceTierForLevel, evaluateFourPointTrust } from '../lib/trust'
 
   interface Props {
     data: VerifyReceiptPayload
@@ -10,6 +11,8 @@
     borderless?: boolean
     stampAnimate?: boolean
     onOpenSource?: (shard: string, seq?: number) => void
+    onOpenMemory?: (shard: string, seq?: number) => void
+    onRefresh?: () => Promise<void>
     onToast?: (msg: string, isErr?: boolean) => void
   }
 
@@ -20,6 +23,8 @@
     borderless = false,
     stampAnimate = false,
     onOpenSource,
+    onOpenMemory,
+    onRefresh,
     onToast
   }: Props = $props()
 
@@ -30,7 +35,7 @@
   let showProof = $state(false)
   let exporting = $state(false)
   let savingDerived = $state(false)
-  let savedDerivedRef = $state<{ shard: string; seq: number } | null>(null)
+  let savedDerived = $state<{ shard: string; seq: number } | null>(null)
 
   // Floating correlated-memory preview position relative to .answer-stage
   let stageEl = $state<HTMLDivElement | null>(null)
@@ -41,6 +46,14 @@
   const effectiveUrl = $derived(
     effectiveToken ? `/verify#${encodeURIComponent(effectiveToken)}` : verifyUrl || data.receipt?.verifyUrl || ''
   )
+
+  $effect(() => {
+    const _tok = effectiveToken
+    if (_tok || !_tok) savedDerived = null
+  })
+
+  const trust = $derived(data.trustReport ?? null)
+  const trustChecks = $derived(!isBox ? evaluateFourPointTrust(data) : [])
 
   const verdictColor = $derived(
     data.verdict === 'green' ? 'ok' : data.verdict === 'amber' ? 'amber' : 'bad'
@@ -67,15 +80,19 @@
       ? data.verdict === 'green'
         ? 'OK · Verified tool output'
         : 'Verification failed'
-      : zkAtt && !zkAtt.policyAllowed
-        ? 'Blocked by ZK audit gate'
-        : data.verdict === 'green'
-          ? 'OK · Verified & unaltered'
-          : data.verdict === 'amber'
-            ? hasBroadcastAnchor
-              ? 'Signed · Confirming seal'
-              : 'OK · Signed locally'
-            : 'Integrity check failed'
+      : trust?.keyStatus === 'revoked'
+        ? 'Rejected · Signing key revoked'
+        : trust?.clearanceSatisfied === false
+          ? 'Blocked · Insufficient clearance'
+          : zkAtt && !zkAtt.policyAllowed
+            ? 'Blocked by ZK audit gate'
+            : data.verdict === 'green'
+              ? 'OK · Verified & unaltered'
+              : data.verdict === 'amber'
+                ? hasBroadcastAnchor
+                  ? 'Signed · Confirming seal'
+                  : 'OK · Signed locally'
+                : 'Integrity check failed'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
@@ -130,7 +147,6 @@
     const stageRect = stageEl.getBoundingClientRect()
     const rects = el.getClientRects()
     const baseRect = el.getBoundingClientRect()
-    // Default to below the hovered phrase so the green OK bar and hero text above stay completely unobstructed
     const placeBelow = baseRect.bottom + 180 <= window.innerHeight || baseRect.top < 240
     const anchorRect =
       rects.length > 0 ? (placeBelow ? rects[rects.length - 1] : rects[0]) : baseRect
@@ -177,23 +193,21 @@
     }
   }
 
-  async function saveAsDerivedMemory() {
-    if (!effectiveToken || isBox || savingDerived || data.verdict === 'red') return
+  async function saveAsDerivedKnowledge() {
+    if (!effectiveToken || isBox || savingDerived) return
     savingDerived = true
     try {
-      const targetMem = sources[0]?.shard || 'derived'
-      const r = await postJSON<{ shard?: string; seq?: number; error?: string }>('/v1/remember', {
-        shard: targetMem,
-        fromReceipt: effectiveToken
-      })
-      if (!r.ok || r.data.error) {
+      const r = await postJSON<{ ok?: boolean; shard?: string; seq?: number; error?: string }>(
+        '/v1/remember',
+        { fromReceipt: effectiveToken }
+      )
+      if (!r.ok || !r.data.shard || !r.data.seq) {
         onToast?.(r.data.error ?? 'Could not save derived memory', true)
         return
       }
-      const sh = r.data.shard || targetMem
-      const sq = r.data.seq || 1
-      savedDerivedRef = { shard: sh, seq: sq }
-      onToast?.(`Saved derived AORG memory ${sh}#${sq}`)
+      savedDerived = { shard: r.data.shard, seq: r.data.seq }
+      onToast?.(`Saved derived memory → ${r.data.shard}#${r.data.seq}`)
+      if (onRefresh) await onRefresh()
     } finally {
       savingDerived = false
     }
@@ -201,7 +215,7 @@
 </script>
 
 <div class="xray" class:borderless>
-  <!-- Single Compact Green OK Status Header (Replaces bulky 3-node box) -->
+  <!-- Single Compact OK Status Header -->
   <div class="ok-bar {verdictColor}" class:stamp-in={stampAnimate} role="status" aria-live="polite">
     <span class="ok-glyph {verdictColor}" aria-hidden="true">
       <svg viewBox="0 0 24 24" width="15" height="15">
@@ -220,9 +234,10 @@
     <span class="ok-meta mut sm mono num">
       {#if !isBox && sources.length > 0}
         {sources.length} {sources.length === 1 ? 'memory' : 'memories'}
-        {#if (data.claimProofsVerified ?? 0) > 0}· {data.claimProofsVerified} MPE claim {data.claimProofsVerified === 1 ? 'proof' : 'proofs'}{/if}
-        {#if (data.premiseAncestorsVerified ?? 0) > 0}· {data.premiseAncestorsVerified} AORG {data.premiseAncestorsVerified === 1 ? 'ancestor' : 'ancestors'}{/if}
         {#if (data.citationsMined ?? 0) > 0}· Sealed{/if}
+        {#if trust && trust.clearanceRequired > 0}
+          · {clearanceTierForLevel(trust.clearanceRequired).label}
+        {/if}
         {#if zkAtt}
           · <span class={zkTone}>{zkAtt.zkTier === 'gear2_groth16' ? 'Gear 2 Groth16 (Exp)' : 'Gear 1 PLONK (Exp)'}</span>
         {/if}
@@ -272,7 +287,7 @@
 
       {#if segments.some((s) => s.verified)}
         <p class="hover-hint mut sm">
-          Hover any highlighted phrase to inspect its correlated memory · Click to open its Git tree
+          Hover any highlighted phrase to inspect its correlated memory · Click to open its claims &amp; lineage
         </p>
       {/if}
 
@@ -324,6 +339,31 @@
     <p class="reason">{data.reason}</p>
   {/if}
 
+  <!-- 4-Point Plain-English Trust Check (Zero Jargon on Primary Surface) -->
+  {#if trustChecks.length > 0}
+    <section class="trust-checks" aria-label="4-point trust report" data-testid="four-point-trust">
+      {#each trustChecks as item (item.id)}
+        <div class="tc-row" data-status={item.status}>
+          <span class="tc-ico {item.status === 'pass' ? 'ok' : item.status === 'warn' ? 'amber' : 'bad'}" aria-hidden="true">
+            <svg viewBox="0 0 20 20" width="15" height="15">
+              {#if item.status === 'pass'}
+                <path d="M4.5 10.5l3.6 3.6 7.4-7.6" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" />
+              {:else if item.status === 'warn'}
+                <path d="M10 4.2l6.2 11.2H3.8L10 4.2zM10 8.5v3.2M10 13.7h.01" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+              {:else}
+                <path d="M5.5 5.5l9 9M14.5 5.5l-9 9" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" />
+              {/if}
+            </svg>
+          </span>
+          <div class="tc-body">
+            <strong class="tc-title">{item.title}</strong>
+            <span class="tc-sum sm mut">{item.summary}</span>
+          </div>
+        </div>
+      {/each}
+    </section>
+  {/if}
+
   {#if zkAtt}
     <section class="zk-block {zkTone}" aria-label="Zero-Knowledge Proof attestation" data-testid="receipt-zk-attestation">
       <div class="zk-top">
@@ -354,25 +394,27 @@
       <button type="button" class="act-pri" disabled={exporting} onclick={() => void exportBundle()}>
         {exporting ? 'Exporting…' : 'Download .receipt.json'}
       </button>
-      {#if data.verdict !== 'red'}
-        {#if savedDerivedRef}
-          <button
-            type="button"
-            class="act-link"
-            onclick={() => onOpenSource?.(savedDerivedRef!.shard, savedDerivedRef!.seq)}
-          >
-            Derived {savedDerivedRef.shard}#{savedDerivedRef.seq} →
-          </button>
-        {:else}
-          <button
-            type="button"
-            class="act-link"
-            disabled={savingDerived}
-            onclick={() => void saveAsDerivedMemory()}
-          >
-            {savingDerived ? 'Saving…' : 'Save as Derived Memory'}
-          </button>
-        {/if}
+    {/if}
+    {#if effectiveToken && !isBox && data.ok !== false && data.verdict !== 'red'}
+      {#if savedDerived}
+        <button
+          type="button"
+          class="act-link ok"
+          data-testid="verify-derived-saved-link"
+          onclick={() => (onOpenMemory ?? onOpenSource)?.(savedDerived!.shard, savedDerived!.seq)}
+        >
+          Saved → {prettyMemoryName(savedDerived.shard)} #{savedDerived.seq}
+        </button>
+      {:else}
+        <button
+          type="button"
+          class="act-sec"
+          data-testid="verify-save-derived-btn"
+          disabled={savingDerived}
+          onclick={() => void saveAsDerivedKnowledge()}
+        >
+          {savingDerived ? 'Saving…' : 'Save as knowledge'}
+        </button>
       {/if}
     {/if}
     {#if !isBox && segments.some((s) => s.verified)}
@@ -440,11 +482,21 @@
       {/if}
       {#if data.citationsChecked !== undefined}
         <dt>Citations</dt>
-        <dd>
-          {data.citationsChecked} checked · {data.citationsMined ?? 0} sealed
-          {#if (data.claimProofsVerified ?? 0) > 0}· {data.claimProofsVerified} selective MPE{/if}
-          {#if (data.premiseAncestorsVerified ?? 0) > 0}· {data.premiseAncestorsVerified} AORG ancestors{/if}
-        </dd>
+        <dd>{data.citationsChecked} checked · {data.citationsMined ?? 0} sealed</dd>
+      {/if}
+      {#if trust}
+        <dt>RFC 9162</dt>
+        <dd>Checkpoint #{trust.rfc9162LogSize} · {trust.rfc9162Verified ? 'consistency verified' : 'failed'}</dd>
+        <dt>Key epoch</dt>
+        <dd>Epoch #{trust.keyEpoch} · {trust.keyStatus}</dd>
+        <dt>Clearance</dt>
+        <dd>{clearanceTierForLevel(trust.clearanceRequired).label} (L{trust.clearanceRequired}) · {trust.clearanceSatisfied ? 'respected' : 'blocked'}</dd>
+        <dt>Envelope</dt>
+        <dd>{trust.envelopeScheme}</dd>
+        {#if trust.premiseAncestorsVerified > 0}
+          <dt>Lineage</dt>
+          <dd>{trust.premiseAncestorsVerified} source {trust.premiseAncestorsVerified === 1 ? 'ancestor' : 'ancestors'} verified</dd>
+        {/if}
       {/if}
       {#if zkAtt}
         <dt>ZK Scheme</dt>
@@ -670,6 +722,42 @@
     font-size: var(--text-body);
   }
 
+  /* 4-Point Plain-English Trust Check (hairline rows, zero nested cards) */
+  .trust-checks {
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+  }
+  .tc-row {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr);
+    gap: 0.6rem;
+    align-items: start;
+    padding: 0.56rem 0.1rem;
+    border-bottom: 1px solid var(--line);
+  }
+  .tc-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    margin-top: 2px;
+  }
+  .tc-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.1rem;
+    min-width: 0;
+  }
+  .tc-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink);
+    line-height: 1.3;
+  }
+  .tc-sum {
+    line-height: 1.42;
+  }
+
   .act-bar {
     display: flex;
     align-items: center;
@@ -687,6 +775,24 @@
     cursor: pointer;
   }
   .act-pri:disabled {
+    opacity: 0.45;
+  }
+  .act-sec {
+    background: transparent;
+    color: var(--ink);
+    border: 1px solid var(--line2);
+    border-radius: 7px;
+    padding: 0.36rem 0.78rem;
+    font-size: var(--text-sm);
+    font-weight: 500;
+    cursor: pointer;
+    transition: border-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .act-sec:hover:not(:disabled) {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  .act-sec:disabled {
     opacity: 0.45;
   }
   .xray-chk {
@@ -712,6 +818,10 @@
   }
   .act-link:hover {
     color: var(--ink);
+  }
+  .act-link.ok {
+    color: var(--ok);
+    font-weight: 500;
   }
 
   .sources {

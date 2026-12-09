@@ -225,16 +225,20 @@ type AnchorPolicy = {
 
 type AORGKind = 'episode' | 'derived' | 'refinement'
 
-type FragmentClaim = {
+export type FragmentClaim = {
   index: number
   text: string
   literal?: string
-  claimHash: string
+  claimHash?: string
   startOffset?: number
   endOffset?: number
   active: boolean
+  status?: 'active' | 'superseded' | 'contradicted'
   supersededBy?: string
+  supersededByText?: string
   contradicted?: string
+  reason?: string
+  updatedAt?: number
 }
 
 type RefinementEdgeView = {
@@ -243,10 +247,61 @@ type RefinementEdgeView = {
   targetHdp?: string
   targetLeaf?: string
   targetClaim?: number
+  claimIndex?: number
   targetClaimHash?: string
   sourceClaim?: number
-  kind: 'derived_from' | 'refines' | 'supersedes' | 'qualifies' | 'contradicts' | 'corroborates' | string
+  kind: 'derived_from' | 'refines' | 'supersedes' | 'qualifies' | 'contradicts' | 'corroborates' | 'supports' | string
   reason?: string
+  note?: string
+}
+
+type AccessAuditEntry = {
+  id: string
+  at: number
+  actor: string
+  action: 'recall' | 'groundedAnswer' | 'verify' | 'decrypt' | string
+  shard: string
+  seq?: number
+  callerClearance: number
+  requiredClearance: number
+  outcome: 'allowed' | 'blocked_clearance' | 'blocked_spv' | string
+  spvVerified: boolean
+  detail?: string
+}
+
+type KeyLifecycleEvent = {
+  id: string
+  epoch: number
+  action: 'created' | 'rotated' | 'revoked' | string
+  at: number
+  pubKeyPrefix: string
+  reason: string
+  validBeforeEpoch?: number
+}
+
+type KeyLifecycleState = {
+  activeEpoch: number
+  status: 'active' | 'revoked' | string
+  scheme: string
+  activePubPrefix: string
+  rotatedCount: number
+  revokedEpochs: number[]
+  lastRotatedAt?: number
+  events: KeyLifecycleEvent[]
+}
+
+type TrustReportSummary = {
+  rfc9162LogSize: number
+  rfc9162Verified: boolean
+  keyEpoch: number
+  keyStatus: 'valid' | 'rotated_valid' | 'revoked' | 'invalid'
+  activeClaimsCount: number
+  supersededClaimsCount: number
+  contradictedClaimsCount: number
+  clearanceRequired: number
+  clearanceSatisfied: boolean
+  envelopeScheme: string
+  premiseAncestorsVerified: number
 }
 
 export type FeedFragment = {
@@ -257,6 +312,8 @@ export type FeedFragment = {
   aorgKind?: AORGKind
   claims?: FragmentClaim[]
   refines?: RefinementEdgeView[]
+  keyEpoch?: number
+  envelopeScheme?: string
   encrypted?: boolean
   borgGroup?: string
   level: number
@@ -1013,6 +1070,8 @@ export type State = {
     rt: WorkflowRuntime
   } | null
   share: { enabled: boolean; url: string }
+  accessAudit?: AccessAuditEntry[]
+  keyLifecycle?: KeyLifecycleState
   settings: {
     policies: PolicyRow[]
     hosts: { env: string[]; added: string[]; blocked: string[] }
@@ -1172,6 +1231,8 @@ export type PlaygroundRecalledFragment = {
   settled: boolean
   branch?: string
   rev?: number
+  level?: number
+  aorgKind?: AORGKind
 }
 
 export type PlaygroundTurn = {
@@ -1184,6 +1245,10 @@ export type PlaygroundTurn = {
   mode: 'local' | 'live-llm'
   modelLabel: string
   scope: 'all' | 'mine' | 'bought'
+  callerClearance?: number
+  allowUnanchored?: boolean
+  hiddenByClearance?: number
+  blockedUnanchored?: number
   mcpApp?: {
     resourceUri: string
     mimeType: string
@@ -1220,8 +1285,9 @@ export type VerifyReceiptPayload = {
   receiptToken?: string
   citationsChecked?: number
   citationsMined?: number
-  claimProofsVerified?: number
+  claimProofsVerified?: boolean | number
   premiseAncestorsVerified?: number
+  trustReport?: TrustReportSummary
   verifiedSpans?: VerifiedSpan[]
   sources?: CitedSource[]
   zkAttestation?: import('./custodyZk').ZkAttestationResult | null

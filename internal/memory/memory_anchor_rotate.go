@@ -159,7 +159,16 @@ func (s *Service) RotateShardOwner(ctx context.Context, shard string, newOwnerPu
 	// Preserve same-batch pre-rotation anchor tx(es) inside the rotated AtomicBEEF so offline
 	// verifiers can execute the post-Chronicle Script VM across every Rotate() hop back to n-1.
 	beef = mergeRotationLineageBEEF(beef, last.Beef, cRes.Tx)
-	if err := s.db.UpdateAnchorHead(shard, last.N, txid, beef, settled, height); err != nil {
+	refreshedMeta := s.attachAnchorBlockHeaderMeta(ctx, last.BatchMetaJSON, beef, settled, height)
+	if err := s.db.UpdateAnchorHeadWithOpts(store.AnchorHeadUpdate{
+		Shard:         shard,
+		N:             last.N,
+		NewTxID:       txid,
+		NewBeef:       beef,
+		BatchMetaJSON: refreshedMeta,
+		Settled:       settled,
+		BlockHeight:   height,
+	}); err != nil {
 		return nil, err
 	}
 	_, _, _ = s.CommitSystemAuditRecord(ctx, IdentityShard, "shard-owner-rotation", map[string]any{
@@ -174,6 +183,7 @@ func (s *Service) RotateShardOwner(ctx context.Context, shard string, newOwnerPu
 	updated := last
 	updated.TxID = txid
 	updated.Beef = beef
+	updated.BatchMetaJSON = refreshedMeta
 	updated.Settled = settled
 	updated.BlockHeight = height
 	return &updated, nil

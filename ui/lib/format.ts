@@ -85,5 +85,5 @@ function agoMs(ms: number | null | undefined): string {
 
 export function agoUnix(unixSec: number | null | undefined): string {
   if (!unixSec) return ''
-  return agoMs(unixSec * 1000)
+  return agoMs(unixSec > 1e11 ? unixSec : unixSec * 1000)
 }

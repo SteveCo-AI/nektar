@@ -300,11 +300,11 @@ func EncodeTransitionCBOR(tr TransitionRecord) ([]byte, error) {
 	return EncodeCBOR(body)
 }
 
-var transitionKnownKeys = func() map[uint64]bool {
+var transitionKnownKeys = func() map[uint64]struct{} {
 	m := KnownKeyRange(0, 11)
-	m[13] = true
-	m[15] = true
-	m[17] = true
+	m[13] = struct{}{}
+	m[15] = struct{}{}
+	m[17] = struct{}{}
 	return m
 }()
 

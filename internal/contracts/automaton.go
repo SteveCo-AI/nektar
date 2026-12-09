@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/bsv-blockchain/go-sdk/script"
 	"github.com/bsv-blockchain/go-sdk/transaction"
@@ -51,6 +52,9 @@ func (s AutomatonState) Validate() error {
 			return fmt.Errorf("contracts: automaton %s must be 32 bytes, got %d", name, len(b))
 		}
 	}
+	if s.StepCount > math.MaxInt64 {
+		return errors.New("contracts: automaton stepCount overflows int64")
+	}
 	return nil
 }
 
@@ -64,7 +68,7 @@ func (s AutomatonState) toStateMap() map[string]any {
 		"deltaRoot":   s.DeltaRoot,
 		"finalRoot":   s.FinalRoot,
 		"stateQ":      s.StateQ,
-		"stepCount":   int64(s.StepCount),
+		"stepCount":   int64(s.StepCount), //nolint:gosec // bounded by Validate() <= math.MaxInt64
 		"historyRoot": s.HistoryRoot,
 		"halted":      halted,
 	}
@@ -196,12 +200,16 @@ func DecodeNektarAutomaton(scriptBytes []byte) (*AutomatonState, error) {
 	if err != nil {
 		return nil, err
 	}
+	rawStep := fields["stepCount"].(int64)
+	if rawStep < 0 {
+		return nil, errors.New("contracts: negative automaton stepCount")
+	}
 	st := &AutomatonState{
 		OwnerPKH:    fields["ownerPkh"].([]byte),
 		DeltaRoot:   fields["deltaRoot"].([]byte),
 		FinalRoot:   fields["finalRoot"].([]byte),
 		StateQ:      fields["stateQ"].([]byte),
-		StepCount:   uint64(fields["stepCount"].(int64)),
+		StepCount:   uint64(rawStep), //nolint:gosec // checked rawStep >= 0 above
 		HistoryRoot: fields["historyRoot"].([]byte),
 		Halted:      fields["halted"].(int64) != 0,
 	}

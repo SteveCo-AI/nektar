@@ -45,6 +45,10 @@ export type GroundedStructuredContent = {
   truthNote?: string
   recalledFragments?: PlaygroundRecalledFragment[]
   toolTrace?: PlaygroundToolTrace[]
+  callerClearance?: number
+  allowUnanchored?: boolean
+  hiddenByClearance?: number
+  blockedUnanchored?: number
 }
 
 export type Sep1865GuestMessage =
@@ -85,17 +89,24 @@ export function buildStarterPrompts(feed: FeedFragment[] | undefined): StarterPr
       tag: 'mine'
     })
   }
+  if (clean.some((f) => f.shard.includes('security') || (f.level ?? 0) >= 50)) {
+    out.push({
+      label: 'Confidential · Project Hyperion',
+      prompt: 'What is the Project Hyperion production cutover schedule and key rotation rule?',
+      tag: 'mine'
+    })
+  }
+  if (clean.some((f) => f.shard.includes('architecture') || !f.settled)) {
+    out.push({
+      label: 'Unsealed draft · Batch anchors',
+      prompt: 'How often do batch anchors flush dirty fragments into a Merkle tree?',
+      tag: 'mine'
+    })
+  }
   if (clean.some((f) => f.shard.includes('incident'))) {
     out.push({
       label: 'EU-West failover & PgBouncer',
       prompt: 'How should we drain PgBouncer before promoting the EU-West standby?',
-      tag: 'mine'
-    })
-  }
-  if (clean.some((f) => f.shard.includes('architecture'))) {
-    out.push({
-      label: 'Architecture & anchor cadence',
-      prompt: 'How does Nektar handle local SQLite WAL and anchor batching?',
       tag: 'mine'
     })
   }
@@ -108,12 +119,12 @@ export function buildStarterPrompts(feed: FeedFragment[] | undefined): StarterPr
       tag: 'mine'
     })
   }
-  out.push({
+  const refusal: StarterPrompt = {
     label: 'Test honest ungrounded refusal',
     prompt: 'What is our Mars orbital telemetry retention cadence?',
     tag: 'test'
-  })
-  return out.slice(0, 4)
+  }
+  return [...out.slice(0, 3), refusal]
 }
 
 export function parseMcpGroundedResult(rpcResult: {

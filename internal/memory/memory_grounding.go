@@ -382,7 +382,8 @@ func (s *Service) resolveFragmentConsensusTime(shard string, batchN int64) (bloc
 	if err != nil || anc.BlockHeight <= 0 {
 		return 0, 0
 	}
-	return anc.BlockHeight, reasoning.ConsensusTimeForAnchor(anc.BlockHeight, 0)
+	_, hdrUnix := extractAnchorHeaderFields(anc.BatchMetaJSON)
+	return anc.BlockHeight, reasoning.ConsensusTimeForAnchor(anc.BlockHeight, hdrUnix)
 }
 
 func (gf *groundingFetcher) fetch(ctx context.Context, ref reasoning.FragmentRef) (bool, string, string) {
@@ -1019,6 +1020,7 @@ func (s *Service) extractRuleHashesFromFragmentAuthorized(
 func (s *Service) verifyReceiptOntologyRules(
 	ctx context.Context,
 	rcp *reasoning.Receipt,
+	maxBlockHeight int64,
 	principal policy.Principal,
 	out *ReceiptVerification,
 ) (map[reasoning.FragmentRef]map[string]bool, bool) {
@@ -1038,10 +1040,11 @@ func (s *Service) verifyReceiptOntologyRules(
 		collectDerivationRuleRefs(&rcp.Derivations[i], seenRR, &allRuleRefs)
 	}
 	openOpts := verifierOpenOpts(s, principal)
+	heightCache := make(map[string]map[int64]int64)
 	allRulesMined := len(allRuleRefs) > 0
 	for _, rr := range allRuleRefs {
 		rf, rErr := s.db.GetFragment(rr.Shard, rr.Seq)
-		if rErr != nil || rf.Forgotten || !verifyStoredFragmentLeaf(rf) {
+		if rErr != nil || rf.Forgotten || !verifyStoredFragmentLeaf(rf) || !s.isVisibleAtRequestedHeight(rf, maxBlockHeight, heightCache) {
 			out.Verdict = "red"
 			out.OK = false
 			out.Reason = fmt.Sprintf("committed ontology rule %s#%d missing or tampered", rr.Shard, rr.Seq)
@@ -1312,23 +1315,24 @@ func appendTextABoxAtoms(dst []string, txt string) []string {
 	return dst
 }
 
-func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef, principal policy.Principal) []string {
+func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef, maxBlockHeight int64, principal policy.Principal) []string {
 	seenShards := make(map[string]bool)
 	openOpts := verifierOpenOpts(s, principal)
 	isOp := isOperatorPrincipal(principal)
+	heightCache := make(map[string]map[int64]int64)
 	var facts []string
 	for _, ref := range refs {
 		if ref.Shard == "" || seenShards[ref.Shard] {
 			continue
 		}
 		seenShards[ref.Shard] = true
-		sup := s.CollectSupersededSeqs(ref.Shard)
+		sup := s.CollectSupersededSeqsAtHeight(ref.Shard, maxBlockHeight)
 		recs, err := s.db.ListFragments(ref.Shard)
 		if err != nil {
 			continue
 		}
 		for _, r := range recs {
-			if r.Forgotten || sup[r.Seq] > 0 || !verifyStoredFragmentLeaf(r) {
+			if r.Forgotten || sup[r.Seq] > 0 || !verifyStoredFragmentLeaf(r) || !s.isVisibleAtRequestedHeight(r, maxBlockHeight, heightCache) {
 				continue
 			}
 			if !isOp && !s.authorizeRecallRecord("", principal, "read", r) {
@@ -1380,6 +1384,7 @@ func (s *Service) verifyReceiptDerivations(
 	rcp *reasoning.Receipt,
 	factPlaintextByRef map[reasoning.FragmentRef]verifiedFactInfo,
 	ruleHashesByRef map[reasoning.FragmentRef]map[string]bool,
+	maxBlockHeight int64,
 	principal policy.Principal,
 	out *ReceiptVerification,
 ) bool {
@@ -1400,7 +1405,7 @@ func (s *Service) verifyReceiptDerivations(
 	negLoaded := false
 	negVer := func(positiveAtom string) error {
 		if !negLoaded {
-			negFacts = s.collectActiveABoxFactsForShards(ctx, rcp.FragmentRefs, principal)
+			negFacts = s.collectActiveABoxFactsForShards(ctx, rcp.FragmentRefs, maxBlockHeight, principal)
 			negRules = s.collectReceiptRuleTexts(ctx, rcp, principal)
 			negLoaded = true
 		}
@@ -1533,7 +1538,7 @@ func (s *Service) VerifyReceiptAuthorized(
 	if !s.verifyReceiptPolicyCommitment(ctx, rcp, out) {
 		return out, nil
 	}
-	ruleHashesByRef, ok := s.verifyReceiptOntologyRules(ctx, rcp, principal, out)
+	ruleHashesByRef, ok := s.verifyReceiptOntologyRules(ctx, rcp, maxBlockHeight, principal, out)
 	if !ok {
 		return out, nil
 	}
@@ -1547,7 +1552,7 @@ func (s *Service) VerifyReceiptAuthorized(
 	if !s.verifyReceiptShardTransitions(rcp, out) {
 		return out, nil
 	}
-	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, principal, out) {
+	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, maxBlockHeight, principal, out) {
 		return out, nil
 	}
 	if !s.verifyReceiptClaimsAndAnswer(ctx, rcp, factPlaintextByRef, principal, out) {

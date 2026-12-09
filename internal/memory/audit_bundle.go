@@ -811,12 +811,34 @@ func verifyAuditFragmentEvidenceWithPolicy(ctx context.Context, ev AuditFragment
 		txt = strings.TrimRight(txt, "\n") + "\n" + strings.Join(ev.AcceptedAtoms, "\n")
 	}
 	if ev.Proof != nil {
-		if bh := extractBlockHeightFromBEEF(ev.Proof.AnchorBEEF); bh > 0 {
+		if bh, hdrUnix := extractConsensusTimeFromProof(ev.Proof); bh > 0 {
 			ref := reasoning.FragmentRef{Shard: ev.Shard, Seq: ev.Seq}
-			txt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, 0), txt)
+			txt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, hdrUnix), txt)
 		}
 	}
 	return txt, anchorState, nil
+}
+
+func extractConsensusTimeFromProof(pb *contracts.ProofBundle) (blockHeight, headerUnix int64) {
+	if pb == nil {
+		return 0, 0
+	}
+	bh := extractBlockHeightFromBEEF(pb.AnchorBEEF)
+	if strings.TrimSpace(pb.Anchor.BlockHeaderHex) == "" {
+		return bh, pb.Anchor.HeaderTimeUnix
+	}
+	_, tx, _, err := guard.ParseBEEF(pb.AnchorBEEF, guard.DefaultBound)
+	if err != nil || tx == nil || tx.MerklePath == nil {
+		return bh, pb.Anchor.HeaderTimeUnix
+	}
+	bumpRoot, rErr := tx.MerklePath.ComputeRoot(tx.TxID())
+	if rErr != nil {
+		return bh, pb.Anchor.HeaderTimeUnix
+	}
+	if ts, hErr := contracts.VerifyBlockHeaderForMerkleRoot(pb.Anchor.BlockHeaderHex, bumpRoot); hErr == nil {
+		return bh, ts
+	}
+	return bh, pb.Anchor.HeaderTimeUnix
 }
 
 func verifyAuditEvidenceAuthorship(ev AuditFragmentEvidence) error {
@@ -913,6 +935,13 @@ func verifySingleNodePremiseEdge(nodeKey string, ev AuditFragmentEvidence, e cor
 			return fmt.Errorf("node %s edge to %s#%d TargetClaimHash mismatch", nodeKey, tKey, cIdx)
 		}
 	}
+	if ev.Proof != nil && tgt.Proof != nil {
+		conclH, conclT := extractConsensusTimeFromProof(ev.Proof)
+		premH, premT := extractConsensusTimeFromProof(tgt.Proof)
+		if err := reasoning.ValidateCausalTimeOrder(premH, premT, conclH, conclT); err != nil {
+			return fmt.Errorf("node %s -> %s: %w", nodeKey, tKey, err)
+		}
+	}
 	return nil
 }
 
@@ -925,8 +954,8 @@ func resolveOfflineCitedFactInfo(ev AuditFragmentEvidence, ref reasoning.Fragmen
 		return verifiedFactInfo{}, false
 	}
 	if ev.Proof != nil {
-		if bh := extractBlockHeightFromBEEF(ev.Proof.AnchorBEEF); bh > 0 {
-			claimTxt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, 0), claimTxt)
+		if bh, hdrUnix := extractConsensusTimeFromProof(ev.Proof); bh > 0 {
+			claimTxt = reasoning.AppendConsensusTimeAtoms(ref, bh, reasoning.ConsensusTimeForAnchor(bh, hdrUnix), claimTxt)
 		}
 	}
 	return verifiedFactInfo{text: claimTxt, hdp: ev.HDP}, true

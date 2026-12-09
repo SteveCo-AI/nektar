@@ -186,9 +186,52 @@ func (d *DB) RecordBatchAnchor(anchor BatchAnchor, seqs []int64) error {
 	return tx.Commit()
 }
 
+// AnchorHeadUpdate bundles parameters for updating a batch anchor head after NektarAnchor.Rotate().
+type AnchorHeadUpdate struct {
+	Shard         string
+	N             int64
+	NewTxID       string
+	NewBeef       []byte
+	BatchMetaJSON []byte
+	Settled       bool
+	BlockHeight   int64
+}
+
+func stripHeaderFromAnchorMetaTx(tx *sql.Tx, shard string, n int64) []byte {
+	var curMeta []byte
+	if qErr := tx.QueryRowContext(context.Background(), `SELECT batch_meta_json FROM anchors WHERE shard = ? AND n = ?`, shard, n).Scan(&curMeta); qErr != nil || len(curMeta) == 0 {
+		return nil
+	}
+	var meta BatchAnchorZKMeta
+	if json.Unmarshal(curMeta, &meta) != nil || meta.BlockHeaderHex == "" {
+		return nil
+	}
+	meta.BlockHeaderHex = ""
+	meta.HeaderTimeUnix = 0
+	meta.MedianTimePast = 0
+	cleaned, mErr := json.Marshal(meta)
+	if mErr != nil {
+		return nil
+	}
+	return cleaned
+}
+
 // UpdateAnchorHead updates the latest batch anchor's txid, beef, settled status, and height
 // after an on-chain NektarAnchor.Rotate() spend (which preserves n, R, Rp, size while rotating ownerPkh).
 func (d *DB) UpdateAnchorHead(shard string, n int64, newTxID string, newBeef []byte, settled bool, blockHeight int64) error {
+	return d.UpdateAnchorHeadWithOpts(AnchorHeadUpdate{
+		Shard:       shard,
+		N:           n,
+		NewTxID:     newTxID,
+		NewBeef:     newBeef,
+		Settled:     settled,
+		BlockHeight: blockHeight,
+	})
+}
+
+// UpdateAnchorHeadWithOpts updates the latest batch anchor's txid, beef, optional refreshed batchMetaJSON,
+// settled status, and height after an on-chain NektarAnchor.Rotate() spend.
+func (d *DB) UpdateAnchorHeadWithOpts(upd AnchorHeadUpdate) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	tx, err := d.sql.BeginTx(context.Background(), nil)
@@ -197,27 +240,41 @@ func (d *DB) UpdateAnchorHead(shard string, n int64, newTxID string, newBeef []b
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(context.Background(), `
-		UPDATE anchors SET txid = ?, beef = ?, settled = ?, block_height = ?
-		WHERE shard = ? AND n = ?`,
-		newTxID, newBeef, boolToInt(settled), blockHeight, shard, n,
-	)
+	metaJSON := upd.BatchMetaJSON
+	if len(metaJSON) == 0 {
+		metaJSON = stripHeaderFromAnchorMetaTx(tx, upd.Shard, upd.N)
+	}
+
+	var res sql.Result
+	if len(metaJSON) > 0 {
+		res, err = tx.ExecContext(context.Background(), `
+			UPDATE anchors SET txid = ?, beef = ?, batch_meta_json = ?, settled = ?, block_height = ?
+			WHERE shard = ? AND n = ?`,
+			upd.NewTxID, upd.NewBeef, metaJSON, boolToInt(upd.Settled), upd.BlockHeight, upd.Shard, upd.N,
+		)
+	} else {
+		res, err = tx.ExecContext(context.Background(), `
+			UPDATE anchors SET txid = ?, beef = ?, settled = ?, block_height = ?
+			WHERE shard = ? AND n = ?`,
+			upd.NewTxID, upd.NewBeef, boolToInt(upd.Settled), upd.BlockHeight, upd.Shard, upd.N,
+		)
+	}
 	if err != nil {
 		return err
 	}
 	if rows, _ := res.RowsAffected(); rows == 0 {
-		return fmt.Errorf("store: anchor (%s, n=%d) not found for head update", shard, n)
+		return fmt.Errorf("store: anchor (%s, n=%d) not found for head update", upd.Shard, upd.N)
 	}
-	if _, err := tx.ExecContext(context.Background(), `UPDATE fragments SET anchor_txid = ? WHERE shard = ? AND batch_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE fragments SET anchor_txid = ? WHERE shard = ? AND batch_n = ?`, upd.NewTxID, upd.Shard, upd.N); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_commits SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_commits SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, upd.NewTxID, upd.Shard, upd.N); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_tags SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, newTxID, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `UPDATE mem_tags SET anchor_txid = ? WHERE repo = ? AND anchor_n = ?`, upd.NewTxID, upd.Shard, upd.N); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(context.Background(), `DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, shard, n); err != nil {
+	if _, err := tx.ExecContext(context.Background(), `DELETE FROM pending_anchors WHERE shard = ? AND n = ?`, upd.Shard, upd.N); err != nil {
 		return err
 	}
 	return tx.Commit()

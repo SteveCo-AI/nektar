@@ -259,10 +259,11 @@
             {/if}
           </div>
           <div class="row-acts">
-            {#if c.docked && !warn}
+            {#if c.docked}
               <button
                 type="button"
                 class="btn-ghost btn-sm"
+                data-testid={`apps-copy-prompt-${c.id}`}
                 title={`Copy a quick prompt to test Nektar inside ${c.label}`}
                 onclick={() => void copy(quickPromptFor(c.label), `${c.label} test prompt`)}
               >
@@ -424,8 +425,19 @@
   .row-acts {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 0.4rem;
     flex-shrink: 0;
+  }
+  @media (max-width: 520px) {
+    .row {
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0.55rem;
+    }
+    .row-acts {
+      justify-content: flex-start;
+    }
   }
   .pill {
     display: inline-flex;

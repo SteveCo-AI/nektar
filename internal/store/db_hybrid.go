@@ -720,7 +720,7 @@ func queryEdgesByEntities(rdb *sql.DB, shard string, entities []string, limit in
 	for _, e := range entities {
 		args = append(args, e)
 	}
-	shardFilter := `me.shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__revocations__')`
+	shardFilter := `me.shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__decisions__', '__revocations__')`
 	if shard != "" {
 		shardFilter = `me.shard = ?`
 		args = append(args, shard)

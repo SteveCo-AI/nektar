@@ -630,7 +630,7 @@
     try {
       const r = await fetch('/v1/verify/bundle', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'X-Nektar-CSRF': '1' },
         body: JSON.stringify(bundle)
       })
       const j = (await r.json().catch(() => ({}))) as {
@@ -760,12 +760,13 @@
       } else if (citations && typeof citations === 'object') {
         const entries = Object.values(citations as Record<string, Record<string, unknown>>)
         if (entries.length > 0 && entries[0]) {
-          if (typeof entries[0].data === 'string' && entries[0].data.length > 0) {
+          const rawData = entries[0].data
+          if (typeof rawData === 'string' && rawData.length > 0) {
             try {
-              const decoded = atob(entries[0].data)
+              const decoded = atob(rawData)
               entries[0].data = btoa(`${decoded} [tampered]`)
             } catch {
-              entries[0].data = `${entries[0].data.slice(0, -1)}${entries[0].data.endsWith('A') ? 'B' : 'A'}`
+              entries[0].data = `${rawData.slice(0, -1)}${rawData.endsWith('A') ? 'B' : 'A'}`
             }
           }
           if (typeof entries[0].hdp === 'string' && entries[0].hdp.length > 2) {

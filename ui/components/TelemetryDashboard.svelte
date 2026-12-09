@@ -329,7 +329,7 @@
         </div>
 
         <div class="table-wrap">
-          <table class="data-tbl">
+          <table class="data-tbl hubs-tbl">
             <thead>
               <tr>
                 <th>Hub &amp; Provider</th>
@@ -586,7 +586,7 @@
         </div>
 
         <div class="table-wrap">
-          <table class="data-tbl">
+          <table class="data-tbl alerts-tbl">
             <thead>
               <tr>
                 <th>Rule Name</th>
@@ -1253,6 +1253,23 @@
     .in-sm {
       min-width: 0;
       width: 100%;
+    }
+    .hubs-tbl th:nth-child(n + 3):nth-child(-n + 7),
+    .hubs-tbl td:nth-child(n + 3):nth-child(-n + 7) {
+      display: none;
+    }
+    .alerts-tbl th:nth-child(2),
+    .alerts-tbl td:nth-child(2),
+    .alerts-tbl th:nth-child(n + 5),
+    .alerts-tbl td:nth-child(n + 5) {
+      display: none;
+    }
+    .data-tbl th,
+    .data-tbl td {
+      padding: 0.52rem 0.6rem;
+    }
+    .hub-meta {
+      word-break: break-word;
     }
   }
 </style>

@@ -274,7 +274,19 @@
   @media (max-width: 720px) {
     .agent-strip {
       padding: 0.5rem 1rem;
-      gap: 0.6rem;
+      gap: 0.55rem;
+      flex-wrap: wrap;
+    }
+    .as-left {
+      flex: 1 1 100%;
+    }
+    .as-items {
+      flex-wrap: wrap;
+      overflow-x: visible;
+    }
+    .as-right {
+      width: 100%;
+      justify-content: flex-end;
     }
     .as-label,
     .as-verify {

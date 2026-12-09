@@ -1400,7 +1400,7 @@ export type HubTelemetryEntry = {
 
 export type TelemetrySnapshot = {
   collectedAt: number
-  network: 'testnet' | 'main'
+  network: 'testnet' | 'main' | 'memory' | 'regtest'
   marketEnabled: boolean
   uptimeSeconds: number
   metrics: {

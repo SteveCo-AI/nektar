@@ -187,10 +187,11 @@
       await onRefreshDock()
       if (clientId === 'all') {
         const sum = r.data.summary
+        const liveCount = Math.max(sum?.verified ?? 0, dockSummary.live)
         const detail = sum
-          ? `Verified ${sum.total} app(s): ${sum.verified} live, ${sum.ready} ready${sum.needsRepair > 0 ? `, ${sum.needsRepair} need repair` : ''}`
+          ? `Verified ${sum.total} app(s): ${liveCount} live, ${sum.ready} ready${sum.needsRepair > 0 ? `, ${sum.needsRepair} need repair` : ''}`
           : 'Dock verification complete'
-        onToast(detail, (sum?.needsRepair ?? 0) > 0)
+        onToast(detail, (sum?.needsRepair ?? 0) > 0 && liveCount === 0)
       } else {
         const rep = (r.data.reports ?? [])[0]
         if (rep) {
@@ -281,19 +282,6 @@
         Tools &amp; Hooks
       </button>
     </div>
-
-    {#if activeTab === 'docks'}
-      <div class="pg-status">
-        <button
-          type="button"
-          class="verify-quick-btn"
-          disabled={verifyingTarget !== ''}
-          onclick={() => void runDockVerify('all')}
-        >
-          {verifyingTarget === 'all' ? 'Verifying…' : 'Verify all docks'}
-        </button>
-      </div>
-    {/if}
   </div>
 
   <!-- Active Tab Surface -->
@@ -440,34 +428,6 @@
   .tab-badge.warn {
     background: var(--amber-soft);
     color: var(--amber);
-  }
-  .pg-status {
-    display: flex;
-    align-items: center;
-    gap: 0.55rem;
-    flex-wrap: wrap;
-  }
-  .verify-quick-btn {
-    background: var(--surf);
-    border: 1px solid var(--line2);
-    border-radius: 6px;
-    padding: 0.32rem 0.7rem;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--ink2);
-    cursor: pointer;
-    transition: border-color 150ms var(--ease), color 150ms var(--ease), transform 110ms var(--ease);
-  }
-  .verify-quick-btn:hover:not(:disabled) {
-    color: var(--ink);
-    border-color: var(--amber);
-  }
-  .verify-quick-btn:active:not(:disabled) {
-    transform: scale(0.97);
-  }
-  .verify-quick-btn:disabled {
-    opacity: 0.55;
-    cursor: default;
   }
   @media (max-width: 720px) {
     .pg-workbench {

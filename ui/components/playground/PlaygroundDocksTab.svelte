@@ -225,7 +225,7 @@
           <span class={`cell mono xs ${tr.cls}`} title={tr.tip}>{tr.text}</span>
           <span class={`cell mono xs ${hk.cls}`} title={hk.tip}>{hk.text}</span>
           <span class={`cell mono xs ${lv.cls}`} title={lv.tip}>
-            {lv.text}{#if (c.calls ?? 0) > 0} ({c.calls}){/if}
+            {lv.text}{#if (c.calls ?? 0) > 0} · {c.calls}{/if}
           </span>
 
           <div class="dk-row-acts">

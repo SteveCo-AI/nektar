@@ -9,9 +9,12 @@ const repoRoot = path.resolve(__dirname, '..', '..')
 const port = process.env.NEKTAR_E2E_PORT || '19530'
 const listenAddr = `127.0.0.1:${port}`
 
-const binCandidates = process.platform === 'win32'
-  ? [path.join(repoRoot, 'nektar.exe'), path.join(repoRoot, 'nektar')]
-  : [path.join(repoRoot, 'nektar'), path.join(repoRoot, 'nektar.exe')]
+const binCandidates = [
+  ...(process.env.NEKTAR_BIN ? [path.resolve(process.env.NEKTAR_BIN)] : []),
+  ...(process.platform === 'win32'
+    ? [path.join(repoRoot, 'nektar.exe'), path.join(repoRoot, 'nektar')]
+    : [path.join(repoRoot, 'nektar'), path.join(repoRoot, 'nektar.exe')])
+]
 
 const binPath = binCandidates.find((p) => fs.existsSync(p))
 if (!binPath) {
@@ -21,6 +24,8 @@ if (!binPath) {
 }
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nektar-e2e-'))
+const backupDir = path.join(dataDir, 'backups')
+fs.mkdirSync(backupDir, { recursive: true })
 const child = spawn(
   binPath,
   [
@@ -37,7 +42,8 @@ const child = spawn(
     env: {
       ...process.env,
       NEKTAR_ISOLATED_DAEMON: '1',
-      NEKTAR_NO_AUTO_WATCH: '1'
+      NEKTAR_NO_AUTO_WATCH: '1',
+      NEKTAR_BACKUP_DIR: backupDir
     }
   }
 )

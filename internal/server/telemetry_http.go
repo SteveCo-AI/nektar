@@ -137,7 +137,9 @@ func (a *App) handleHubSync(w http.ResponseWriter, r *http.Request) {
 func (a *App) buildTelemetrySnapshot(ctx context.Context, forceProbe bool) telemetrySnapshotResponse {
 	now := time.Now().Unix()
 	netName := a.currentNetworkName()
-	if netName != "main" {
+	switch netName {
+	case "main", "memory", "regtest":
+	default:
 		netName = "testnet"
 	}
 	m, arcEps := a.collectTelemetryMetricsAndArc(ctx)

@@ -291,7 +291,7 @@ func (d *DB) SearchFTSRanked(shard, query string, limit int) ([]FTSHit, error) {
 		rows, err = rdb.QueryContext(context.Background(), `
 			SELECT shard, seq, bm25(fragments_fts, 0.0, 0.0, 2.0, 1.5, 1.0) AS score
 			FROM fragments_fts
-			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND fragments_fts MATCH ?
+			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__decisions__', '__revocations__') AND fragments_fts MATCH ?
 			ORDER BY score ASC LIMIT ?`, ftsQ, limit)
 	}
 	if err != nil {
@@ -462,7 +462,7 @@ func (d *DB) ListRecentFragments(limit int) ([]FragmentRecord, error) {
 	rdb, release := d.rdb()
 	defer release()
 	rows, err := rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
-		WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND forgotten = 0
+		WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__decisions__', '__revocations__') AND forgotten = 0
 		ORDER BY created_at DESC, seq DESC
 		LIMIT ?`, limit)
 	if err != nil {
@@ -546,7 +546,7 @@ func (d *DB) SearchFragmentsMeta(shard, query string, limit int) ([]FragmentReco
 			LIMIT ?`, shard, like, like, like, like, seqStr, limit)
 	} else {
 		rows, err = rdb.QueryContext(context.Background(), `SELECT `+fragmentSelectCols+` FROM fragments
-			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__') AND forgotten = 0
+			WHERE shard NOT IN ('__receipts__', '__deals__', '__policies__', '__ontology__', '__identity__', '__access__', '__decisions__', '__revocations__') AND forgotten = 0
 			  AND (lower(commit_hash) LIKE ? OR lower(anchor_txid) LIKE ? OR lower(hdp) LIKE ? OR lower(path) LIKE ? OR lower(shard) LIKE ? OR CAST(seq AS TEXT) = ?)
 			ORDER BY created_at DESC, seq DESC
 			LIMIT ?`, like, like, like, like, like, seqStr, limit)

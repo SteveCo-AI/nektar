@@ -19,10 +19,22 @@
 
   let actionFilter = $state<'all' | 'recall' | 'remember' | 'ground' | 'proxy'>('all')
   let clientFilter = $state<string>('all')
+  let clearedAfterTs = $state<number>(0)
+  let copiedWire = $state(false)
 
   const liveApps = $derived(dockedApps.filter((c) => isDockLiveState(c)))
-  const events = $derived(s.xray ?? [])
+  const events = $derived((s.xray ?? []).filter((ev) => (ev.at ?? 0) >= clearedAfterTs))
   const decisionChain = $derived(s.decisionChain ?? [])
+
+  async function copyWireJson() {
+    await navigator.clipboard.writeText(JSON.stringify(filteredEvents, null, 2)).catch(() => {})
+    copiedWire = true
+    setTimeout(() => (copiedWire = false), 1500)
+  }
+
+  function clearWireView() {
+    clearedAfterTs = Date.now()
+  }
 
   const clientNames = $derived.by(() => {
     const names = new Set<string>()
@@ -67,6 +79,25 @@
           </button>
         {/each}
       </div>
+
+      <button
+        type="button"
+        class="btn-ghost wr-btn"
+        disabled={filteredEvents.length === 0}
+        data-testid="wire-copy-btn"
+        onclick={() => void copyWireJson()}
+      >
+        {copiedWire ? 'Copied' : 'Copy JSON'}
+      </button>
+      {#if events.length > 0}
+        <button type="button" class="btn-ghost wr-btn" data-testid="wire-clear-btn" onclick={clearWireView}>
+          Clear
+        </button>
+      {:else if clearedAfterTs > 0}
+        <button type="button" class="btn-ghost wr-btn" onclick={() => (clearedAfterTs = 0)}>
+          Show all
+        </button>
+      {/if}
     </div>
   </header>
 
@@ -239,6 +270,15 @@
   }
   .wr-select:focus {
     border-color: var(--amber);
+  }
+  .wr-btn {
+    padding: 0.24rem 0.6rem;
+    font-size: 11.5px;
+    border-radius: 5px;
+  }
+  .wr-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
   }
   .seg {
     display: inline-flex;

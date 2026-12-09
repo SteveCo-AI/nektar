@@ -14,7 +14,6 @@
     brcBusy?: boolean
     theme: ResolvedTheme
     onToggleTheme: () => void
-    onToggleBrc100: () => void
     onSelectLens: (next: StageLens) => void
     onToggleSheet: (next: UtilitySheet) => void
     onOpenPalette: () => void
@@ -31,7 +30,6 @@
     brcBusy = false,
     theme,
     onToggleTheme,
-    onToggleBrc100,
     onSelectLens,
     onToggleSheet,
     onOpenPalette
@@ -42,12 +40,12 @@
   const readOnlySats = $derived(brc100?.readOnlySats ?? 0)
   const brcTitle = $derived.by(() => {
     if (walletConnected && networkMatched) {
-      return `Wallet connected (${brc100?.provider ?? 'BSV Desktop'} · ${fmtCompactSats(readOnlySats)}s). Click to disconnect`
+      return `Wallet connected (${brc100?.provider ?? 'BSV Desktop'} · ${fmtCompactSats(readOnlySats)}s) · Open wallet & limits`
     }
     if (walletConnected) {
-      return 'Wallet network mismatch. Click to disconnect'
+      return 'Wallet network mismatch · Open wallet & limits'
     }
-    return 'Wallet disconnected. Click to connect for paid packs and sealing'
+    return 'Wallet disconnected · Open wallet & limits'
   })
 
   const tabs = $derived.by<Array<{ id: StageLens; label: string }>>(() => {
@@ -100,14 +98,16 @@
       <button
         type="button"
         class="brc-orb-btn"
+        class:on={sheet === 'wallet'}
         class:connected={walletConnected && networkMatched}
         class:mismatch={walletConnected && !networkMatched}
         class:busy={brcBusy}
         disabled={brcBusy}
-        onclick={onToggleBrc100}
-        aria-pressed={walletConnected}
+        onclick={() => onToggleSheet(sheet === 'wallet' ? 'none' : 'wallet')}
+        aria-pressed={sheet === 'wallet'}
         aria-label={brcTitle}
         title={brcTitle}
+        data-testid="header-wallet-btn"
       >
         <span class="brc-orb" aria-hidden="true"></span>
       </button>
@@ -325,9 +325,13 @@
     border-color: var(--ok);
     box-shadow: 0 0 0 3px var(--ok-soft);
   }
+  .brc-orb-btn.on {
+    border-color: var(--amber);
+    background: var(--surf);
+  }
   .brc-orb-btn.connected:hover .brc-orb {
-    box-shadow: 0 0 0 4px var(--bad-soft);
-    transform: scale(0.92);
+    box-shadow: 0 0 0 4px var(--ok-soft);
+    transform: scale(1.06);
   }
   .brc-orb-btn.mismatch .brc-orb {
     background: var(--bad);

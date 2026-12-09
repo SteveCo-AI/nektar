@@ -935,7 +935,7 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
     out.style.display = 'block';
     out.innerHTML = '<p class="meta">Verifying receipt…</p>';
     try {
-      const resp = await fetch('/v1/verify', { headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, method: 'POST', body: JSON.stringify({ token: tok }) });
+      const resp = await fetch('/v1/verify', { headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'X-Nektar-CSRF': '1' }, method: 'POST', body: JSON.stringify({ token: tok }) });
       const data = resp.ok ? await resp.json() : await (await fetch('/v1/verify?r=' + encodeURIComponent(tok), { headers: { 'Accept': 'application/json' } })).json();
       const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
       if (data.kind === 'box' || tok.startsWith('nektarx1.')) {
@@ -979,7 +979,7 @@ code{color:var(--amber);font-family:'JetBrains Mono',ui-monospace,monospace;font
     out.innerHTML = '<p class="meta">Verifying standalone receipt bundle <code>' + esc(file.name) + '</code>…</p>';
     try {
       const text = await file.text();
-      const resp = await fetch('/v1/verify/bundle', { method: 'POST', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' }, body: text });
+      const resp = await fetch('/v1/verify/bundle', { method: 'POST', headers: { 'Accept': 'application/json', 'Content-Type': 'application/json', 'X-Nektar-CSRF': '1' }, body: text });
       const data = await resp.json();
       const v = data.verdict === 'green' ? 'green' : (data.verdict === 'amber' ? 'amber' : 'red');
       const isMemoryNet = String(data.network || '').toLowerCase() === 'memory';

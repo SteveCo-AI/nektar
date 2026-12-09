@@ -24,7 +24,8 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 30_000,
     env: {
-      NEKTAR_E2E_PORT: port
+      NEKTAR_E2E_PORT: port,
+      ...(process.env.NEKTAR_BIN ? { NEKTAR_BIN: process.env.NEKTAR_BIN } : {})
     }
   }
 })

@@ -92,6 +92,7 @@
   let addHubOpen = $state(false)
   let newHubUrl = $state('')
   let addHubBusy = $state(false)
+  let addHubErr = $state('')
 
   // Bounties inline fulfillment state
   let activeClaimId = $state<string | null>(null)
@@ -111,8 +112,8 @@
   let editQueryPrice = $state('15')
   let editRights = $state<'inference_only' | 'distill_resellable'>('inference_only')
   let editFreshness = $state<'ephemeral' | 'versioned' | 'evergreen'>('versioned')
-  let editJurisdiction = $state<JurisdictionId>('eu_gdpr')
-  let editClearance = $state<number>(25)
+  let editJurisdiction = $state<JurisdictionId>('global')
+  let editClearance = $state<number>(0)
   let editDomains = $state('')
   let editDescription = $state('')
   let editPreviewSample = $state('')
@@ -138,20 +139,21 @@
   )
   const governance = $derived<GovernanceRuntimeConfig>(
     s.governance ?? {
-      activeJurisdictions: ['global', 'eu_gdpr'],
-      deprecationHorizonDays: 30,
-      quorumRequired: 2,
-      quorumTotal: 3,
+      activeJurisdictions: ['global'],
+      deprecationHorizonDays: 90,
+      quorumRequired: 1,
+      quorumTotal: 1,
       quorumCoSigners: [],
       recursiveZkRoot: 'zkroot:genesis',
       privateZkDefault: false,
       pinnedSnapshotRoot: 'snap:894127',
-      pinnedEmbedderId: 'bge-small-en-v1.5',
+      pinnedEmbedderId: 'local-fts5+neural',
       deterministicRetrieval: true,
-      strictGroundedProxy: true,
+      strictGroundedProxy: false,
       combinedPolicyHash: 'dag:default'
     }
   )
+  const connectedHubCount = $derived((s.hubs ?? []).filter((h) => h.connected).length)
   const policyConflicts = $derived(detectPolicyConflicts(activePolicy, governance))
 
   const mutedSet = $derived(new Set(s.marketBook?.mutedSellers ?? []))
@@ -469,15 +471,28 @@
   async function addHub(e: Event) {
     e.preventDefault()
     const url = newHubUrl.trim()
+    addHubErr = ''
     if (!url || addHubBusy) return
+    try {
+      const parsed = new URL(url)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('protocol')
+      }
+    } catch {
+      addHubErr = 'Enter a valid http:// or https:// hub URL.'
+      onToast(addHubErr, true)
+      return
+    }
     addHubBusy = true
     try {
       const r = await operatorJSON<{ ok?: boolean; error?: string }>('POST', '/v1/hubs', { url }, 'Connect hub')
       if (!r || !r.ok || r.data.error) {
-        onToast(r?.data.error ?? 'Could not join hub', true)
+        addHubErr = r?.data.error ?? 'Could not join hub'
+        onToast(addHubErr, true)
         return
       }
       newHubUrl = ''
+      addHubErr = ''
       addHubOpen = false
       onToast(`Joined hub ${url}`)
       await onRefresh()
@@ -558,7 +573,7 @@
     editRights = normalizeRightsOption(listing?.usageRights)
     editFreshness = normalizeFreshnessOption(listing?.freshnessClass)
     editJurisdiction = listing?.jurisdiction ?? 'global'
-    editClearance = listing?.clearanceLevel ?? latest?.level ?? 25
+    editClearance = listing?.clearanceLevel ?? latest?.level ?? 0
     editDomains = (listing?.domains ?? [shard]).join(', ')
     editDescription = listing?.description ?? firstLine(latest?.text ?? '', 120)
     editPreviewSample = listing?.previewSample ?? ''
@@ -604,10 +619,10 @@
         )
         if (r && r.ok) {
           editingShard = null
-          onToast(`Published ${prettyMemoryName(shard)} on Market`)
+          onToast(`Updated ${prettyMemoryName(shard)} on Market`)
           await onRefresh()
         } else {
-          onToast('Could not publish listing', true)
+          onToast('Could not update listing', true)
         }
       } else {
         const r = await postJSON<{ ok?: boolean; error?: string }>('/v1/tools/sellCapsule', {
@@ -723,7 +738,21 @@
   </header>
 
   {#if postReqOpen}
-    <form class="inline-drawer" onsubmit={postBounty}>
+    <form class="inline-drawer" onsubmit={postBounty} data-testid="ask-network-form">
+      {#if connectedHubCount === 0}
+        <span class="xs amber" data-testid="ask-network-no-hub">Connect a discovery hub first to broadcast requests.</span>
+        <button
+          type="button"
+          class="hdr-btn"
+          onclick={() => {
+            postReqOpen = false
+            addHubOpen = true
+            addHubErr = ''
+          }}
+        >
+          + Add hub
+        </button>
+      {/if}
       <input
         type="text"
         class="in-text"
@@ -739,7 +768,7 @@
         aria-label="Max bounty sats"
       />
       <span class="xs mut">max sats</span>
-      <button type="submit" class="btn-pri sm-btn" disabled={reqBusy || !reqQuery.trim()}>
+      <button type="submit" class="btn-pri sm-btn" disabled={reqBusy || !reqQuery.trim() || connectedHubCount === 0}>
         {reqBusy ? 'Posting…' : 'Post bounty'}
       </button>
       <button type="button" class="hdr-btn" onclick={() => (postReqOpen = false)}>Cancel</button>
@@ -747,18 +776,31 @@
   {/if}
 
   {#if addHubOpen}
-    <form class="inline-drawer" onsubmit={addHub}>
+    <form class="inline-drawer" novalidate onsubmit={addHub} data-testid="add-hub-form">
       <input
         type="url"
         class="in-text"
         bind:value={newHubUrl}
+        oninput={() => (addHubErr = '')}
         placeholder="https://hub.example.org"
         aria-label="Overlay hub URL"
       />
       <button type="submit" class="btn-pri sm-btn" disabled={addHubBusy || !newHubUrl.trim()}>
         {addHubBusy ? 'Joining…' : 'Join hub'}
       </button>
-      <button type="button" class="hdr-btn" onclick={() => (addHubOpen = false)}>Cancel</button>
+      <button
+        type="button"
+        class="hdr-btn"
+        onclick={() => {
+          addHubOpen = false
+          addHubErr = ''
+        }}
+      >
+        Cancel
+      </button>
+      {#if addHubErr}
+        <span class="xs bad" role="alert" data-testid="add-hub-error">{addHubErr}</span>
+      {/if}
     </form>
   {/if}
 
@@ -775,9 +817,9 @@
             aria-label="Filter market offers"
           />
           <div class="seg" role="group" aria-label="Filter asset type">
-            <button type="button" class:on={discoverKind === 'all'} onclick={() => (discoverKind = 'all')}>All</button>
-            <button type="button" class:on={discoverKind === 'capsules'} onclick={() => (discoverKind = 'capsules')}>Packs</button>
-            <button type="button" class:on={discoverKind === 'boxes'} onclick={() => (discoverKind = 'boxes')}>Tools</button>
+            <button type="button" class:on={discoverKind === 'all'} aria-pressed={discoverKind === 'all'} onclick={() => (discoverKind = 'all')}>All</button>
+            <button type="button" class:on={discoverKind === 'capsules'} aria-pressed={discoverKind === 'capsules'} onclick={() => (discoverKind = 'capsules')}>Packs</button>
+            <button type="button" class:on={discoverKind === 'boxes'} aria-pressed={discoverKind === 'boxes'} onclick={() => (discoverKind = 'boxes')}>Tools</button>
           </div>
           <label class="chk xs">
             <input type="checkbox" bind:checked={compliantOnly} />
@@ -853,7 +895,7 @@
 
           {#if filteredOffers.length === 0 && filteredBoxes.length === 0}
             <div class="empty-box xs mut">
-              No capsules or WASM boxes match your current filter.
+              No memory packs or WASM tools match your current filter.
             </div>
           {/if}
         </div>

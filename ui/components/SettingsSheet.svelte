@@ -199,7 +199,8 @@
     sortPreference,
     piiScrubMode,
     requireAnchored,
-    killSwitch
+    killSwitch,
+    activeJurisdictions
   })
   const liveCedarDsl = $derived(generateCedarDsl(draftCedarConfig))
   const policyConflicts = $derived(
@@ -313,11 +314,16 @@
     try {
       const r = await operatorFetch('POST', '/v1/policies', body, 'Commit AWS Cedar policy')
       if (r && r.ok) {
-        onToast('AWS Cedar policy saved & committed')
+        await postJSON('/v1/governance', {
+          deterministicRetrieval,
+          strictGroundedProxy,
+          activeJurisdictions
+        })
+        onToast('Agent guardrails saved & active')
         await onRefresh()
       } else if (r) {
         const j = (await r.json().catch(() => ({}))) as { error?: string }
-        onToast(j.error ?? 'Could not save Cedar policy', true)
+        onToast(j.error ?? 'Could not save guardrails', true)
       }
     } finally {
       policyBusy = false
@@ -1331,11 +1337,25 @@
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 0.5rem;
+    align-items: end;
+  }
+  .cap-grid .fld {
+    height: 100%;
+    justify-content: space-between;
   }
   .cap-grid .in {
     min-width: 0;
     width: 100%;
     padding: 0.36rem 0.5rem;
+  }
+  .zk-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.55rem 0.65rem;
+    background: var(--surf);
+    border: 1px solid var(--line);
+    border-radius: 7px;
   }
   .fld {
     display: flex;

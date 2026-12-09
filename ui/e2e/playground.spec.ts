@@ -119,7 +119,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await page.goto('/')
 
     // Verify AppsSheet -> "Verify in Playground ->" opens Active AI Docks directly
-    await page.getByRole('button', { name: /AI apps/i }).click()
+    await page.getByTestId('header-agents-btn').click()
     await page.getByTestId('apps-verify-in-playground').click()
     await expect(page.getByTestId('pg-tab-docks')).toHaveAttribute('aria-selected', 'true')
 
@@ -192,11 +192,15 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/')
 
-    // Open Settings sheet
+    // Open Settings sheet and expand Advanced Compliance drawer
     await page.getByRole('button', { name: 'Settings' }).click()
+    await page.getByTestId('advanced-compliance-toggle').click()
+    const zkSection = page.getByTestId('zk-determinism-controls')
+    await expect(zkSection).toBeVisible()
+    await expect(zkSection).toContainText('Off (Standard SPV)')
+
     const optInBox = page.getByTestId('zk-experimental-optin')
     await expect(optInBox).toBeVisible()
-    await expect(optInBox).toContainText('Experimental · Off')
 
     const checkbox = optInBox.locator('input[type="checkbox"]')
     await expect(checkbox).not.toBeChecked()
@@ -210,7 +214,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await checkbox.check()
     expect((await enableResp).status()).toBe(200)
 
-    await expect(optInBox).toContainText('Experimental · On')
+    await expect(zkSection).toContainText('Experimental · On')
     await expect(page.getByTestId('zk-gear1-card')).toBeVisible()
     await expect(page.getByTestId('zk-gear1-card')).toContainText('(Experimental)')
     await expect(page.getByTestId('zk-gear2-card')).toBeVisible()
@@ -223,7 +227,7 @@ test.describe('Nektar 4-Tab Interactive Playground', () => {
     await checkbox.uncheck()
     expect((await disableResp).status()).toBe(200)
 
-    await expect(optInBox).toContainText('Experimental · Off')
+    await expect(zkSection).toContainText('Off (Standard SPV)')
     await expect(page.getByTestId('zk-gear1-card')).toHaveCount(0)
     await expect(page.getByTestId('zk-gear2-card')).toHaveCount(0)
   })

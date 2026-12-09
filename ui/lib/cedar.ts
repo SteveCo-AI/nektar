@@ -111,6 +111,48 @@ export function generateCedarDsl(cfg: CedarPolicyConfig): string {
     )
   }
 
+  if (jurisdictions.includes('eu_gdpr')) {
+    lines.push(
+      '',
+      '@id("nektar-jurisdiction-eu-gdpr")',
+      'forbid(',
+      '  principal == Nektar::Agent::"local",',
+      '  action in [Nektar::Action::"sell_capsule", Nektar::Action::"fill_bid"],',
+      '  resource is Nektar::Memory',
+      ') when {',
+      '  context.piiRedactions > 0 || resource.clearanceLevel > 25',
+      '};'
+    )
+  }
+
+  if (jurisdictions.includes('ch_finma')) {
+    lines.push(
+      '',
+      '@id("nektar-jurisdiction-ch-finma")',
+      'forbid(',
+      '  principal == Nektar::Agent::"local",',
+      '  action in [Nektar::Action::"buy_capsule", Nektar::Action::"invoke_box"],',
+      '  resource is Nektar::Offer',
+      ') when {',
+      '  resource.sealed == false || context.priceSats >= 200 && context.quorumSigned == false',
+      '};'
+    )
+  }
+
+  if (jurisdictions.includes('us_soc2')) {
+    lines.push(
+      '',
+      '@id("nektar-jurisdiction-us-soc2")',
+      'forbid(',
+      '  principal == Nektar::Agent::"local",',
+      '  action in [Nektar::Action::"buy_capsule", Nektar::Action::"sell_capsule"],',
+      '  resource',
+      ') when {',
+      '  context.auditTrailEnabled == false',
+      '};'
+    )
+  }
+
   if (!canBuy && !canSell) {
     lines.push(
       '',

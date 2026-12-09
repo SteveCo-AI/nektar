@@ -106,12 +106,19 @@ func (rt *RepoTx) NextTransitionSeq(shard string) (int64, error) {
 
 // LatestStateQ returns the latest automaton state hash (hex) for shard inside an active RepoTx, or "" at genesis.
 func (rt *RepoTx) LatestStateQ(shard string) (string, error) {
-	var q string
-	err := rt.tx.QueryRowContext(context.Background(), `SELECT next_q FROM transitions WHERE shard = ? ORDER BY seq DESC LIMIT 1`, shard).Scan(&q)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+	q, _, err := rt.LatestTransitionState(shard)
 	return q, err
+}
+
+// LatestTransitionState returns the latest (next_q, body_cbor) for shard inside an active RepoTx, or ("", nil) at genesis.
+func (rt *RepoTx) LatestTransitionState(shard string) (string, []byte, error) {
+	var q string
+	var body []byte
+	err := rt.tx.QueryRowContext(context.Background(), `SELECT next_q, body_cbor FROM transitions WHERE shard = ? ORDER BY seq DESC LIMIT 1`, shard).Scan(&q, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil, nil
+	}
+	return q, body, err
 }
 
 // SaveTransition inserts an immutable automaton transition row inside an active RepoTx.

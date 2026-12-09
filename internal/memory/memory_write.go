@@ -987,13 +987,25 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 	if sErr != nil {
 		return rememberTxOutcome{}, sErr
 	}
-	prevQHex, qErr := rtx.LatestStateQ(p.in.Shard)
+	prevQHex, prevTrBody, qErr := rtx.LatestTransitionState(p.in.Shard)
 	if qErr != nil {
 		return rememberTxOutcome{}, qErr
 	}
 	prevQBytes := core.Zero32Bytes()
 	if qb := decodeHex32(prevQHex); qb != nil {
 		prevQBytes = qb
+	}
+	remSym := core.AutomatonSymRemember
+	if p.in.Supersedes > 0 || len(p.in.Refines) > 0 {
+		for _, re := range p.in.Refines {
+			if re.Kind == core.RefinementSupersedes || re.Kind == core.RefinementContradicts {
+				remSym = core.AutomatonSymRevise
+				break
+			}
+		}
+		if p.in.Supersedes > 0 {
+			remSym = core.AutomatonSymRevise
+		}
 	}
 
 	relPath := p.normPath
@@ -1034,6 +1046,8 @@ func (s *Service) persistRememberTx(ctx context.Context, rtx *store.RepoTx, p re
 		shard:        p.in.Shard,
 		nextTrSeq:    nextTrSeq,
 		prevQBytes:   prevQBytes,
+		fromPhase:    resolvePrevAutomatonPhase(prevTrBody),
+		symbol:       remSym,
 		inputDigest:  p.hdp,
 		commitHash:   cObj.CommitHash,
 		treeHash:     cObj.TreeHash,

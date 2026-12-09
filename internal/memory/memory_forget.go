@@ -291,7 +291,7 @@ func appendTombstoneTransitionTx(rtx *store.RepoTx, p tombstoneParams, commitHas
 	if sErr != nil {
 		return sErr
 	}
-	prevQHex, qErr := rtx.LatestStateQ(p.shard)
+	prevQHex, prevTrBody, qErr := rtx.LatestTransitionState(p.shard)
 	if qErr != nil {
 		return qErr
 	}
@@ -305,54 +305,23 @@ func appendTombstoneTransitionTx(rtx *store.RepoTx, p tombstoneParams, commitHas
 		core.Field([]byte(strconv.FormatInt(p.seq, 10))),
 		core.Field([]byte(p.recHDP)),
 	))
-	commitHashBytes, _ := hex.DecodeString(commitHash)
-	treeHashBytes, _ := hex.DecodeString(treeHash)
-	var polBytes, ontBytes []byte
-	if p.policyHashHex != "" {
-		polBytes, _ = hex.DecodeString(p.policyHashHex)
-	}
-	if p.ontologyHashHex != "" {
-		ontBytes, _ = hex.DecodeString(p.ontologyHashHex)
-	}
-	nextQBytes, qnErr := core.NextStepStateQ(prevQBytes, tombInput, commitHashBytes, treeHashBytes, polBytes, ontBytes, p.now)
-	if qnErr != nil {
-		return fmt.Errorf("memory: compute tombstone stateQ: %w", qnErr)
-	}
-	trRec := core.TransitionRecord{
-		Version:      1,
-		Shard:        p.shard,
-		Seq:          nextTrSeq,
-		PrevStateQ:   prevQBytes,
-		InputDigest:  tombInput,
-		NextStateQ:   nextQBytes,
-		CommitHash:   commitHashBytes,
-		TreeHash:     treeHashBytes,
-		PolicyHash:   polBytes,
-		OntologyHash: ontBytes,
-		Timestamp:    p.now,
-	}
-	trHashBytes, trErr := core.ComputeTransitionHash(trRec)
-	if trErr != nil {
-		return fmt.Errorf("memory: compute tombstone transition hash: %w", trErr)
-	}
-	trRec.Hash = trHashBytes
-	trCBOR, trErr := core.EncodeTransitionCBOR(trRec)
-	if trErr != nil {
-		return fmt.Errorf("memory: encode tombstone transition CBOR: %w", trErr)
-	}
-	return rtx.SaveTransition(store.TransitionRow{
-		Shard:        p.shard,
-		Seq:          nextTrSeq,
-		Hash:         core.ToHex(trHashBytes),
-		PrevQ:        core.ToHex(prevQBytes),
-		NextQ:        core.ToHex(nextQBytes),
-		CommitHash:   commitHash,
-		TreeHash:     treeHash,
-		PolicyHash:   p.policyHashHex,
-		OntologyHash: p.ontologyHashHex,
-		BodyCBOR:     trCBOR,
-		CreatedAt:    p.now,
+	trRow, _, trErr := buildStepTransition(stepTransitionSpec{
+		shard:        p.shard,
+		nextTrSeq:    nextTrSeq,
+		prevQBytes:   prevQBytes,
+		fromPhase:    resolvePrevAutomatonPhase(prevTrBody),
+		symbol:       core.AutomatonSymForget,
+		inputDigest:  tombInput,
+		commitHash:   commitHash,
+		treeHash:     treeHash,
+		policyHash:   p.policyHashHex,
+		ontologyHash: p.ontologyHashHex,
+		now:          p.now,
 	})
+	if trErr != nil {
+		return trErr
+	}
+	return rtx.SaveTransition(trRow)
 }
 
 // Forget performs append-only cryptographic erasure of (shard, seq): shreds local plaintext/ciphertext/FTS5/CHIRP,

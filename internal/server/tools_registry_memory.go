@@ -577,6 +577,18 @@ func (tb *Toolbox) ExecAuthorize(ctx context.Context, in AuthorizeToolInput) (ma
 			return nil, fmt.Errorf("authorize: sign decision receipt: %w", sErr)
 		}
 	}
+	rawIn, _ := json.Marshal(in)
+	var shards []string
+	if in.Resource.Shard != "" {
+		shards = []string{in.Resource.Shard}
+	}
+	if dt, dErr := tb.mem.RecordDecision(ctx, memory.DecisionInput{
+		Action:     "authorize:" + in.Action,
+		Shards:     shards,
+		InputBytes: rawIn,
+	}); dErr == nil && dt != nil {
+		return map[string]any{"decision": dec, "receipt": rcp, "decisionHash": dt.DecisionHash}, nil
+	}
 	return map[string]any{"decision": dec, "receipt": rcp}, nil
 }
 

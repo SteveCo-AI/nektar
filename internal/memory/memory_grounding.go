@@ -654,6 +654,9 @@ func (s *Service) GroundedAnswer(ctx context.Context, in GroundedAnswerInput) (*
 		}
 		refs = nil // do not emit public citation edges for redacted private citations
 	}
+	if decTuple := s.recordGroundedAnswerDecision(ctx, &rcp, refs, in.AutoAnchor); decTuple != nil {
+		rcp.DecisionHash = decTuple.DecisionHash
+	}
 	rcpHash, tok, anchorTxID, err := s.signAndCommitReceipt(ctx, &rcp, refs, in.AutoAnchor)
 	if err != nil {
 		return nil, err
@@ -1150,6 +1153,46 @@ func (s *Service) recordCitationRefValidity(
 	}
 }
 
+func (s *Service) isVisibleAtRequestedHeight(
+	f store.FragmentRecord,
+	maxBlockHeight int64,
+	heightCache map[string]map[int64]int64,
+) bool {
+	if maxBlockHeight <= 0 {
+		return true
+	}
+	hm, ok := heightCache[f.Shard]
+	if !ok {
+		hm = s.anchorHeightMap(f.Shard)
+		heightCache[f.Shard] = hm
+	}
+	return visibleAtBlockHeight(f, hm, maxBlockHeight)
+}
+
+func tallyCitationSPVOutcome(
+	ref reasoning.FragmentRef,
+	vr *contracts.VerifyResult,
+	pErr error,
+	settledByRef map[reasoning.FragmentRef]bool,
+	out *ReceiptVerification,
+) {
+	switch {
+	case pErr != nil || vr == nil:
+		out.CitationsInvalid++
+	case vr.OK && vr.Settled:
+		out.CitationsMined++
+		settledByRef[ref] = true
+	case !vr.OK:
+		switch vr.Reason {
+		case "Unsettled", "InsufficientDepth":
+		case "TrackerUnavailable":
+			out.CitationsUnavailable++
+		default:
+			out.CitationsInvalid++
+		}
+	}
+}
+
 func (s *Service) verifyReceiptCitationsAtHeight(
 	ctx context.Context,
 	rcp *reasoning.Receipt,
@@ -1169,20 +1212,9 @@ func (s *Service) verifyReceiptCitationsAtHeight(
 	for _, ref := range rcp.FragmentRefs {
 		out.CitationsChecked++
 		f, fErr := s.db.GetFragment(ref.Shard, ref.Seq)
-		if fErr != nil || f.Forgotten {
+		if fErr != nil || f.Forgotten || !s.isVisibleAtRequestedHeight(f, maxBlockHeight, heightCache) {
 			out.CitationsMissing++
 			continue
-		}
-		if maxBlockHeight > 0 {
-			hm, okH := heightCache[ref.Shard]
-			if !okH {
-				hm = s.anchorHeightMap(ref.Shard)
-				heightCache[ref.Shard] = hm
-			}
-			if !visibleAtBlockHeight(f, hm, maxBlockHeight) {
-				out.CitationsMissing++
-				continue
-			}
 		}
 		if !verifyStoredFragmentLeaf(f) {
 			out.CitationsInvalid++
@@ -1213,21 +1245,7 @@ func (s *Service) verifyReceiptCitationsAtHeight(
 		if nextMemo != nil {
 			spvMemos[bk] = nextMemo
 		}
-		switch {
-		case pErr != nil || vr == nil:
-			out.CitationsInvalid++
-		case vr.OK && vr.Settled:
-			out.CitationsMined++
-			settledByRef[ref] = true
-		case !vr.OK:
-			switch vr.Reason {
-			case "Unsettled", "InsufficientDepth":
-			case "TrackerUnavailable":
-				out.CitationsUnavailable++
-			default:
-				out.CitationsInvalid++
-			}
-		}
+		tallyCitationSPVOutcome(ref, vr, pErr, settledByRef, out)
 	}
 	verifyURL := formatVerifyURL(s.verifyBaseURL, out.ReceiptToken)
 	sources := s.buildCitedSources(ctx, rcp.FragmentRefs, plaintexts, verifyURL, rcp.ZKAttestation != nil, supCache, settledByRef)
@@ -1281,6 +1299,19 @@ func (s *Service) verifyDerivationFactAtom(
 	return fmt.Errorf("atom %s not found in fragment %s#%d", wantAtom.String(), ref.Shard, ref.Seq)
 }
 
+func appendTextABoxAtoms(dst []string, txt string) []string {
+	for line := range strings.SplitSeq(txt, "\n") {
+		if atom, okA := reasoning.ParseGroundFact(line); okA {
+			dst = append(dst, atom.String())
+		} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
+			if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
+				dst = append(dst, atoms...)
+			}
+		}
+	}
+	return dst
+}
+
 func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []reasoning.FragmentRef, principal policy.Principal) []string {
 	seenShards := make(map[string]bool)
 	openOpts := verifierOpenOpts(s, principal)
@@ -1303,19 +1334,8 @@ func (s *Service) collectActiveABoxFactsForShards(ctx context.Context, refs []re
 			if !isOp && !s.authorizeRecallRecord("", principal, "read", r) {
 				continue
 			}
-			pt, ok := s.openFragmentPlaintext(ctx, r, openOpts)
-			if !ok {
-				continue
-			}
-			txt := s.appendAcceptedEdgeAtoms(r.Shard, r.Seq, string(pt))
-			for line := range strings.SplitSeq(txt, "\n") {
-				if atom, okA := reasoning.ParseGroundFact(line); okA {
-					facts = append(facts, atom.String())
-				} else if tr, okT := reasoning.ParseNTripleLine(line); okT {
-					if atoms, aErr := tr.ToMangleAtoms(); aErr == nil {
-						facts = append(facts, atoms...)
-					}
-				}
+			if pt, ok := s.openFragmentPlaintext(ctx, r, openOpts); ok {
+				facts = appendTextABoxAtoms(facts, s.appendAcceptedEdgeAtoms(r.Shard, r.Seq, string(pt)))
 			}
 		}
 	}
@@ -1444,6 +1464,41 @@ func (s *Service) verifyReceiptClaimsAndAnswer(
 
 // VerifyReceipt validates a nektarr1.* token or 64-hex hash at current consensus tip (failing closed if
 // any cited fragment was superseded, contradicted, retracted, or failed SPV verification per Paper §§8, 15).
+func (s *Service) verifyReceiptShardTransitions(rcp *reasoning.Receipt, out *ReceiptVerification) bool {
+	if s == nil || s.db == nil || rcp == nil {
+		return true
+	}
+	seenShards := make(map[string]bool)
+	for _, ref := range rcp.FragmentRefs {
+		if ref.Shard == "" || IsSystemShard(ref.Shard) || seenShards[ref.Shard] {
+			continue
+		}
+		seenShards[ref.Shard] = true
+		rows, err := s.db.ListAllTransitions(ref.Shard)
+		if err != nil || len(rows) == 0 {
+			continue
+		}
+		records := make([]core.TransitionRecord, 0, len(rows))
+		for _, r := range rows {
+			dec, dErr := core.DecodeTransitionCBOR(r.BodyCBOR)
+			if dErr != nil {
+				out.Verdict = "red"
+				out.OK = false
+				out.Reason = fmt.Sprintf("corrupt transition CBOR in shard %s#%d: %v", ref.Shard, r.Seq, dErr)
+				return false
+			}
+			records = append(records, dec)
+		}
+		if _, err := core.VerifyTransitionChain(core.Zero32Bytes(), records); err != nil {
+			out.Verdict = "red"
+			out.OK = false
+			out.Reason = fmt.Sprintf("shard %s automaton transition chain invalid: %v", ref.Shard, err)
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Service) VerifyReceipt(ctx context.Context, tokenOrHash string) (*ReceiptVerification, error) {
 	return s.VerifyReceiptAtHeight(ctx, tokenOrHash, 0)
 }
@@ -1489,6 +1544,9 @@ func (s *Service) VerifyReceiptAuthorized(
 		return out, nil
 	}
 	factPlaintextByRef := s.verifyReceiptCitationsAtHeight(ctx, rcp, maxBlockHeight, principal, out)
+	if !s.verifyReceiptShardTransitions(rcp, out) {
+		return out, nil
+	}
 	if !s.verifyReceiptDerivations(ctx, rcp, factPlaintextByRef, ruleHashesByRef, principal, out) {
 		return out, nil
 	}

@@ -571,6 +571,7 @@ type Receipt struct {
 	ZKAttestation       *ZKAttestation   `json:"zkAttestation,omitempty"`
 	ZKAttestations      []ZKAttestation  `json:"zkAttestations,omitempty"`
 	ConsensusTime       int64                     `json:"consensusTime,omitempty"`
+	DecisionHash        string                    `json:"decisionHash,omitempty"`
 	Network             string                    `json:"network,omitempty"`
 	IssuerPub           string                    `json:"issuerPub,omitempty"`
 	IssuerSig           string                    `json:"issuerSig,omitempty"`

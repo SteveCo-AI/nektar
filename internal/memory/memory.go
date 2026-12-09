@@ -62,12 +62,13 @@ const (
 	RevocationsShard = "__revocations__"
 	IdentityShard    = "__identity__"
 	AccessLogShard   = "__access__"
+	DecisionsShard   = "__decisions__"
 )
 
 // IsSystemShard reports whether shard is a reserved internal Memory-as-Law shard anchored by NektarAnchor.
 func IsSystemShard(shard string) bool {
 	switch strings.TrimSpace(shard) {
-	case ReceiptsShard, PoliciesShard, OntologyShard, RevocationsShard, IdentityShard, AccessLogShard:
+	case ReceiptsShard, PoliciesShard, OntologyShard, RevocationsShard, IdentityShard, AccessLogShard, DecisionsShard:
 		return true
 	default:
 		return false
@@ -172,6 +173,7 @@ type OntologyCommitResult struct {
 type Service struct {
 	mu               sync.RWMutex
 	keyMu            sync.Mutex
+	decisionMu       sync.Mutex
 	hookWG           sync.WaitGroup
 	shardLocks       [64]sync.Mutex
 	publicChirpMu    sync.RWMutex

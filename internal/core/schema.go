@@ -128,6 +128,73 @@ type Provenance struct {
 	SignerEpoch uint64           `json:"signerEpoch,omitempty"` // §19 key rotation epoch e_i (0 = genesis)
 }
 
+// AutomatonPhase enumerates the finite control states Q of the Nektar Merkle Automaton (Paper §3).
+type AutomatonPhase string
+
+const (
+	AutomatonPhaseGenesis  AutomatonPhase = "genesis"
+	AutomatonPhaseIngested AutomatonPhase = "ingested"
+	AutomatonPhaseAnchored AutomatonPhase = "anchored"
+	AutomatonPhaseGrounded AutomatonPhase = "grounded"
+	AutomatonPhaseRevised  AutomatonPhase = "revised"
+	AutomatonPhaseHalted   AutomatonPhase = "halted"
+)
+
+// AutomatonSymbol enumerates the finite transition alphabet Sigma of the Nektar Merkle Automaton (Paper §3).
+type AutomatonSymbol string
+
+const (
+	AutomatonSymRemember AutomatonSymbol = "remember"
+	AutomatonSymSnapshot AutomatonSymbol = "snapshot"
+	AutomatonSymAnchor   AutomatonSymbol = "anchor"
+	AutomatonSymGround   AutomatonSymbol = "ground"
+	AutomatonSymRevise   AutomatonSymbol = "revise"
+	AutomatonSymForget   AutomatonSymbol = "forget"
+	AutomatonSymHalt     AutomatonSymbol = "halt"
+)
+
+// IsAcceptingAutomatonPhase reports whether phase p belongs to the accepting final state set F subseteq Q.
+func IsAcceptingAutomatonPhase(p AutomatonPhase) bool {
+	switch p {
+	case AutomatonPhaseAnchored, AutomatonPhaseGrounded, AutomatonPhaseHalted:
+		return true
+	default:
+		return false
+	}
+}
+
+// EvalAutomatonPhase evaluates the deterministic finite control transition delta(cur, sym) -> (next, ok).
+func EvalAutomatonPhase(cur AutomatonPhase, sym AutomatonSymbol) (AutomatonPhase, bool) {
+	if cur == "" {
+		cur = AutomatonPhaseGenesis
+	}
+	if cur == AutomatonPhaseHalted {
+		return "", false
+	}
+	switch cur {
+	case AutomatonPhaseGenesis, AutomatonPhaseIngested, AutomatonPhaseAnchored, AutomatonPhaseGrounded, AutomatonPhaseRevised:
+	default:
+		return "", false
+	}
+	switch sym {
+	case AutomatonSymRemember, AutomatonSymSnapshot:
+		return AutomatonPhaseIngested, true
+	case AutomatonSymAnchor:
+		return AutomatonPhaseAnchored, true
+	case AutomatonSymGround:
+		return AutomatonPhaseGrounded, true
+	case AutomatonSymRevise, AutomatonSymForget:
+		return AutomatonPhaseRevised, true
+	case AutomatonSymHalt:
+		if cur == AutomatonPhaseAnchored || cur == AutomatonPhaseGrounded {
+			return AutomatonPhaseHalted, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
 // TransitionRecord encodes one deterministic step (q_i, sigma, q_j, t, h_i) of the extended
 // Merkle Automaton A' = (Q, Sigma, delta, q_0, F, T) in canonical RFC 8949 CBOR (Paper §2–§3).
 type TransitionRecord struct {
@@ -142,8 +209,11 @@ type TransitionRecord struct {
 	PolicyHash   []byte      `json:"policyHash,omitempty"`   // 32B active Cedar PolicyCommitment hash
 	OntologyHash []byte      `json:"ontologyHash,omitempty"` // 32B active __ontology__ head chain hash
 	Timestamp    int64       `json:"t"`
-	Hash         []byte      `json:"h,omitempty"` // 32B DSHA256(TagTransitionV1 || CBOR(body))
-	Extra        []cbor.Pair `json:"-"`           // preserved non-critical odd CBOR extension keys
+	FromPhase    string      `json:"fromPhase,omitempty"` // finite control state q_i in Q (v2+)
+	Symbol       string      `json:"symbol,omitempty"`    // finite input symbol sigma in Sigma (v2+)
+	ToPhase      string      `json:"toPhase,omitempty"`   // finite control target state q_j in Q (v2+)
+	Hash         []byte      `json:"h,omitempty"`         // 32B DSHA256(TagTransitionV1 || CBOR(body))
+	Extra        []cbor.Pair `json:"-"`                   // preserved non-critical odd CBOR extension keys
 }
 
 func (tr TransitionRecord) cborBody() (cbor.Map, error) {
@@ -164,6 +234,13 @@ func (tr TransitionRecord) cborBody() (cbor.Map, error) {
 		{Key: uint64(9), Val: pad32(tr.OntologyHash)},
 		{Key: uint64(10), Val: tr.Timestamp},
 	}
+	if v >= 2 || tr.FromPhase != "" || tr.Symbol != "" || tr.ToPhase != "" {
+		m = append(m,
+			cbor.Pair{Key: uint64(13), Val: tr.FromPhase},
+			cbor.Pair{Key: uint64(15), Val: tr.Symbol},
+			cbor.Pair{Key: uint64(17), Val: tr.ToPhase},
+		)
+	}
 	return AppendExtraPairs(m, transitionKnownKeys, tr.Extra)
 }
 
@@ -176,7 +253,22 @@ func ComputeTransitionHash(tr TransitionRecord) ([]byte, error) {
 	return HashCBOR(TagTransitionV1, body)
 }
 
-// NextStepStateQ computes the deterministic per-transition automaton state q_j from q_i and inputs.
+// NextStepStateQDeterministic computes the pure wall-clock-free automaton state q_j = delta(q_i, sigma)
+// for TransitionRecord v2+ (Timestamp stays strictly on the outer TransitionRecord, Paper §3).
+//
+//nolint:revive // exported API signature
+func NextStepStateQDeterministic(prevQ, inputDigest, commitHash, treeHash, policyHash, ontologyHash []byte) ([]byte, error) {
+	return HashCBOR(TagStateQ, cbor.Map{
+		{Key: uint64(0), Val: pad32(prevQ)},
+		{Key: uint64(1), Val: pad32(inputDigest)},
+		{Key: uint64(2), Val: pad32(commitHash)},
+		{Key: uint64(3), Val: pad32(treeHash)},
+		{Key: uint64(4), Val: pad32(policyHash)},
+		{Key: uint64(5), Val: pad32(ontologyHash)},
+	})
+}
+
+// NextStepStateQ computes the legacy v1 per-transition automaton state q_j from q_i and inputs.
 //
 //nolint:revive // exported API signature
 func NextStepStateQ(prevQ, inputDigest, commitHash, treeHash, policyHash, ontologyHash []byte, timestamp int64) ([]byte, error) {
@@ -208,7 +300,26 @@ func EncodeTransitionCBOR(tr TransitionRecord) ([]byte, error) {
 	return EncodeCBOR(body)
 }
 
-var transitionKnownKeys = KnownKeyRange(0, 11)
+var transitionKnownKeys = func() map[uint64]bool {
+	m := KnownKeyRange(0, 11)
+	m[13] = true
+	m[15] = true
+	m[17] = true
+	return m
+}()
+
+func cborOptionalText(m map[uint64]cbor.Value, key uint64) (string, error) {
+	val, ok := m[key]
+	if !ok {
+		return "", nil
+	}
+	var raw any = val
+	s, ok := raw.(string)
+	if !ok {
+		return "", fmt.Errorf("cbor field %d expected string, got %T", key, val)
+	}
+	return s, nil
+}
 
 // DecodeTransitionCBOR strictly decodes and verifies a canonical CBOR TransitionRecord,
 // enforcing Nektar's critical (even) / non-critical (odd) unknown-key evolution rule.
@@ -259,6 +370,15 @@ func DecodeTransitionCBOR(raw []byte) (TransitionRecord, error) {
 	if tr.Hash, err = cborBytes(m, 11); err != nil {
 		return TransitionRecord{}, err
 	}
+	if tr.FromPhase, err = cborOptionalText(m, 13); err != nil {
+		return TransitionRecord{}, err
+	}
+	if tr.Symbol, err = cborOptionalText(m, 15); err != nil {
+		return TransitionRecord{}, err
+	}
+	if tr.ToPhase, err = cborOptionalText(m, 17); err != nil {
+		return TransitionRecord{}, err
+	}
 	want, err := ComputeTransitionHash(tr)
 	if err != nil {
 		return TransitionRecord{}, err
@@ -269,30 +389,63 @@ func DecodeTransitionCBOR(raw []byte) (TransitionRecord, error) {
 	return tr, nil
 }
 
+func verifySingleTransitionStep(i int, tr TransitionRecord, curQ []byte, curPhase AutomatonPhase, phaseTracked bool) ([]byte, AutomatonPhase, bool, error) {
+	if len(tr.PrevStateQ) != 32 || !EqualBytes(tr.PrevStateQ, curQ) {
+		return nil, "", false, fmt.Errorf("transition[%d] seq=%d: prevStateQ link broken", i, tr.Seq)
+	}
+	var (
+		wantNextQ []byte
+		err       error
+	)
+	if tr.Version >= 2 {
+		wantNextQ, err = NextStepStateQDeterministic(tr.PrevStateQ, tr.InputDigest, tr.CommitHash, tr.TreeHash, tr.PolicyHash, tr.OntologyHash)
+	} else {
+		wantNextQ, err = NextStepStateQ(tr.PrevStateQ, tr.InputDigest, tr.CommitHash, tr.TreeHash, tr.PolicyHash, tr.OntologyHash, tr.Timestamp)
+	}
+	if err != nil {
+		return nil, "", false, fmt.Errorf("transition[%d] seq=%d: compute nextQ: %w", i, tr.Seq, err)
+	}
+	if len(tr.NextStateQ) != 32 || !EqualBytes(tr.NextStateQ, wantNextQ) {
+		return nil, "", false, fmt.Errorf("transition[%d] seq=%d: nextStateQ mismatch", i, tr.Seq)
+	}
+	if tr.Version >= 2 {
+		fromP := AutomatonPhase(tr.FromPhase)
+		sym := AutomatonSymbol(tr.Symbol)
+		toP := AutomatonPhase(tr.ToPhase)
+		if phaseTracked && fromP != curPhase {
+			return nil, "", false, fmt.Errorf("transition[%d] seq=%d: phase continuity broken (got %q want %q)", i, tr.Seq, fromP, curPhase)
+		}
+		wantPhase, okP := EvalAutomatonPhase(fromP, sym)
+		if !okP || wantPhase != toP {
+			return nil, "", false, fmt.Errorf("transition[%d] seq=%d: invalid finite automaton delta(%q, %q) -> %q", i, tr.Seq, fromP, sym, toP)
+		}
+		curPhase = toP
+		phaseTracked = true
+	}
+	wantHash, err := ComputeTransitionHash(tr)
+	if err != nil {
+		return nil, "", false, fmt.Errorf("transition[%d] seq=%d: compute hash: %w", i, tr.Seq, err)
+	}
+	if len(tr.Hash) != 32 || !EqualBytes(tr.Hash, wantHash) {
+		return nil, "", false, fmt.Errorf("transition[%d] seq=%d: hash mismatch", i, tr.Seq)
+	}
+	return wantNextQ, curPhase, phaseTracked, nil
+}
+
 // VerifyTransitionChain replays an ordered slice of TransitionRecords starting from baseQ
 // (Zero32Bytes() when baseQ is empty), verifying each record's CBOR commitment hash, PrevStateQ
-// continuity, and deterministic NextStepStateQ transition (Paper §2-§3 Merkle Automaton).
+// continuity, finite control delta(FromPhase, Symbol) = ToPhase (v2+), and deterministic NextStepStateQ transition (Paper §2-§3).
 func VerifyTransitionChain(baseQ []byte, records []TransitionRecord) ([]byte, error) {
 	curQ := pad32(baseQ)
+	isGenesis := EqualBytes(curQ, Zero32Bytes())
+	curPhase := AutomatonPhaseGenesis
+	phaseTracked := isGenesis
 	for i, tr := range records {
-		if len(tr.PrevStateQ) != 32 || !EqualBytes(tr.PrevStateQ, curQ) {
-			return nil, fmt.Errorf("transition[%d] seq=%d: prevStateQ link broken", i, tr.Seq)
-		}
-		wantNextQ, err := NextStepStateQ(tr.PrevStateQ, tr.InputDigest, tr.CommitHash, tr.TreeHash, tr.PolicyHash, tr.OntologyHash, tr.Timestamp)
+		var err error
+		curQ, curPhase, phaseTracked, err = verifySingleTransitionStep(i, tr, curQ, curPhase, phaseTracked)
 		if err != nil {
-			return nil, fmt.Errorf("transition[%d] seq=%d: compute nextQ: %w", i, tr.Seq, err)
+			return nil, err
 		}
-		if len(tr.NextStateQ) != 32 || !EqualBytes(tr.NextStateQ, wantNextQ) {
-			return nil, fmt.Errorf("transition[%d] seq=%d: nextStateQ mismatch", i, tr.Seq)
-		}
-		wantHash, err := ComputeTransitionHash(tr)
-		if err != nil {
-			return nil, fmt.Errorf("transition[%d] seq=%d: compute hash: %w", i, tr.Seq, err)
-		}
-		if len(tr.Hash) != 32 || !EqualBytes(tr.Hash, wantHash) {
-			return nil, fmt.Errorf("transition[%d] seq=%d: hash mismatch", i, tr.Seq)
-		}
-		curQ = wantNextQ
 	}
 	return curQ, nil
 }

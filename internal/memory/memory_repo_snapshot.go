@@ -296,12 +296,24 @@ type stepTransitionSpec struct {
 	shard        string
 	nextTrSeq    int64
 	prevQBytes   []byte
+	fromPhase    core.AutomatonPhase
+	symbol       core.AutomatonSymbol
 	inputDigest  []byte
 	commitHash   string
 	treeHash     string
 	policyHash   string
 	ontologyHash string
 	now          int64
+}
+
+func resolvePrevAutomatonPhase(bodyCBOR []byte) core.AutomatonPhase {
+	if len(bodyCBOR) == 0 {
+		return core.AutomatonPhaseGenesis
+	}
+	if dec, err := core.DecodeTransitionCBOR(bodyCBOR); err == nil && dec.ToPhase != "" {
+		return core.AutomatonPhase(dec.ToPhase)
+	}
+	return core.AutomatonPhaseIngested
 }
 
 func buildStepTransition(spec stepTransitionSpec) (store.TransitionRow, []byte, error) {
@@ -314,12 +326,24 @@ func buildStepTransition(spec stepTransitionSpec) (store.TransitionRow, []byte, 
 	if spec.ontologyHash != "" {
 		ontBytes, _ = hex.DecodeString(spec.ontologyHash)
 	}
-	nextQBytes, qnErr := core.NextStepStateQ(spec.prevQBytes, spec.inputDigest, commitHashBytes, treeHashBytes, polBytes, ontBytes, spec.now)
+	fromPhase := spec.fromPhase
+	if fromPhase == "" {
+		fromPhase = core.AutomatonPhaseGenesis
+	}
+	sym := spec.symbol
+	if sym == "" {
+		sym = core.AutomatonSymRemember
+	}
+	toPhase, okP := core.EvalAutomatonPhase(fromPhase, sym)
+	if !okP {
+		return store.TransitionRow{}, nil, fmt.Errorf("memory: invalid automaton transition delta(%q, %q)", fromPhase, sym)
+	}
+	nextQBytes, qnErr := core.NextStepStateQDeterministic(spec.prevQBytes, spec.inputDigest, commitHashBytes, treeHashBytes, polBytes, ontBytes)
 	if qnErr != nil {
 		return store.TransitionRow{}, nil, fmt.Errorf("memory: compute commit stateQ: %w", qnErr)
 	}
 	trRec := core.TransitionRecord{
-		Version:      1,
+		Version:      2,
 		Shard:        spec.shard,
 		Seq:          spec.nextTrSeq,
 		PrevStateQ:   spec.prevQBytes,
@@ -330,6 +354,9 @@ func buildStepTransition(spec stepTransitionSpec) (store.TransitionRow, []byte, 
 		PolicyHash:   polBytes,
 		OntologyHash: ontBytes,
 		Timestamp:    spec.now,
+		FromPhase:    string(fromPhase),
+		Symbol:       string(sym),
+		ToPhase:      string(toPhase),
 	}
 	trHashBytes, trErr := core.ComputeTransitionHash(trRec)
 	if trErr != nil {
@@ -360,6 +387,7 @@ type snapshotTxState struct {
 	commitSeq    int64
 	nextTrSeq    int64
 	prevQBytes   []byte
+	fromPhase    core.AutomatonPhase
 }
 
 func resolveSnapshotTxState(rtx *store.RepoTx, repo, branch string, opts *commitSnapshotOpts) (snapshotTxState, error) {
@@ -380,7 +408,7 @@ func resolveSnapshotTxState(rtx *store.RepoTx, repo, branch string, opts *commit
 	if err != nil {
 		return snapshotTxState{}, err
 	}
-	prevQHex, qErr := rtx.LatestStateQ(repo)
+	prevQHex, prevBody, qErr := rtx.LatestTransitionState(repo)
 	if qErr != nil {
 		return snapshotTxState{}, qErr
 	}
@@ -388,6 +416,7 @@ func resolveSnapshotTxState(rtx *store.RepoTx, repo, branch string, opts *commit
 	if qb := decodeHex32(prevQHex); qb != nil {
 		st.prevQBytes = qb
 	}
+	st.fromPhase = resolvePrevAutomatonPhase(prevBody)
 	return st, nil
 }
 
@@ -439,6 +468,8 @@ func (s *Service) commitFileSnapshotTx(
 		shard:        repo,
 		nextTrSeq:    txState.nextTrSeq,
 		prevQBytes:   txState.prevQBytes,
+		fromPhase:    txState.fromPhase,
+		symbol:       core.AutomatonSymSnapshot,
 		inputDigest:  prep.hdp,
 		commitHash:   finalized.CommitHash,
 		treeHash:     prep.rootTree.TreeHash,

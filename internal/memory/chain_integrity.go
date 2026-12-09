@@ -140,14 +140,8 @@ func verifyShardTransitions(transitions []store.TransitionRow, rep *ShardChainRe
 		return true
 	}
 	rep.TransitionCount = len(transitions)
-	expectedPrevQ := core.ToHex(core.Zero32Bytes())
+	decoded := make([]core.TransitionRecord, 0, len(transitions))
 	for _, tr := range transitions {
-		if !strings.EqualFold(tr.PrevQ, expectedPrevQ) {
-			rep.OK = false
-			rep.BrokenSeq = tr.Seq
-			rep.Reason = fmt.Sprintf("automaton transition prev_q broken at seq %d", tr.Seq)
-			return false
-		}
 		dec, dErr := core.DecodeTransitionCBOR(tr.BodyCBOR)
 		if dErr != nil {
 			rep.OK = false
@@ -155,15 +149,23 @@ func verifyShardTransitions(transitions []store.TransitionRow, rep *ShardChainRe
 			rep.Reason = fmt.Sprintf("corrupt transition CBOR at seq %d: %v", tr.Seq, dErr)
 			return false
 		}
-		if !strings.EqualFold(core.ToHex(dec.Hash), tr.Hash) {
+		if !strings.EqualFold(core.ToHex(dec.Hash), tr.Hash) ||
+			!strings.EqualFold(core.ToHex(dec.PrevStateQ), tr.PrevQ) ||
+			!strings.EqualFold(core.ToHex(dec.NextStateQ), tr.NextQ) {
 			rep.OK = false
 			rep.BrokenSeq = tr.Seq
-			rep.Reason = fmt.Sprintf("transition hash mismatch at seq %d", tr.Seq)
+			rep.Reason = fmt.Sprintf("transition column/CBOR mismatch at seq %d", tr.Seq)
 			return false
 		}
-		expectedPrevQ = tr.NextQ
+		decoded = append(decoded, dec)
 	}
-	rep.HeadStateQ = expectedPrevQ
+	finalQ, err := core.VerifyTransitionChain(core.Zero32Bytes(), decoded)
+	if err != nil {
+		rep.OK = false
+		rep.Reason = fmt.Sprintf("automaton transition chain invalid: %v", err)
+		return false
+	}
+	rep.HeadStateQ = core.ToHex(finalQ)
 	return true
 }
 

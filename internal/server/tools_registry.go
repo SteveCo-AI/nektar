@@ -329,5 +329,20 @@ func (tb *Toolbox) Call(ctx context.Context, name string, rawArgs json.RawMessag
 	if !ok {
 		return nil, fmt.Errorf("unknown tool %q", name)
 	}
-	return fn(ctx, rawArgs)
+	out, err := fn(ctx, rawArgs)
+	if err == nil && tb.mem != nil {
+		switch name {
+		case "box", "callBox", "runBox", "runPipeline":
+			_, _ = tb.mem.RecordDecision(ctx, memory.DecisionInput{
+				Action:     "box:" + name,
+				InputBytes: rawArgs,
+			})
+		case "market", "buyCapsule", "sellCapsule", "want", "sell":
+			_, _ = tb.mem.RecordDecision(ctx, memory.DecisionInput{
+				Action:     "market:" + name,
+				InputBytes: rawArgs,
+			})
+		}
+	}
+	return out, err
 }

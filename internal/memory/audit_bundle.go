@@ -75,10 +75,11 @@ type AuditBundle struct {
 	PolicyPrincipal  policy.Principal                 `json:"policyPrincipal,omitempty"`
 	PolicyDAGProofs  map[string]*policy.PolicyDAGProof `json:"policyDagProofs,omitempty"`
 	GenesisIssuerPub string                           `json:"genesisIssuerPub,omitempty"`
-	RotationChain    []contracts.RotationCert         `json:"rotationChain,omitempty"`
-	RotationProofs   []*contracts.ProofBundle         `json:"rotationProofs,omitempty"`
-	RevocationProofs []AuditRevocationProof           `json:"revocationProofs,omitempty"`
-	TruthNote        string                           `json:"truthNote"`
+	RotationChain    []contracts.RotationCert           `json:"rotationChain,omitempty"`
+	RotationProofs   []*contracts.ProofBundle           `json:"rotationProofs,omitempty"`
+	RevocationProofs []AuditRevocationProof             `json:"revocationProofs,omitempty"`
+	ShardTransitions map[string][]core.TransitionRecord `json:"shardTransitions,omitempty"`
+	TruthNote        string                             `json:"truthNote"`
 }
 
 // AuditVerifyOptions configures standalone offline VerifyAuditBundle (§16).
@@ -118,6 +119,7 @@ type AuditBundleVerification struct {
 	RevocationsVerified      int    `json:"revocationsVerified"`
 	PremiseAncestorsVerified int    `json:"premiseAncestorsVerified,omitempty"`
 	ClaimProofsVerified      int    `json:"claimProofsVerified,omitempty"`
+	TransitionsVerified      int    `json:"transitionsVerified,omitempty"`
 	RotationVerified         bool   `json:"rotationVerified,omitempty"`
 	TruthNote           string `json:"truthNote"`
 }
@@ -433,12 +435,69 @@ func (s *Service) ExportAuditBundleWithOpts(ctx context.Context, tokenOrHash str
 		}
 	}
 	bundle.RevocationProofs = append(bundle.RevocationProofs, revProof)
+	s.populateAuditShardTransitions(&bundle)
 	bh, err := computeAuditBundleHash(bundle)
 	if err != nil {
 		return nil, err
 	}
 	bundle.BundleHash = bh
 	return &bundle, nil
+}
+
+func (s *Service) populateAuditShardTransitions(bundle *AuditBundle) {
+	if s == nil || s.db == nil || bundle == nil {
+		return
+	}
+	seen := make(map[string]bool)
+	for _, ev := range bundle.Citations {
+		if ev.Shard == "" || IsSystemShard(ev.Shard) || seen[ev.Shard] {
+			continue
+		}
+		seen[ev.Shard] = true
+		rows, err := s.db.ListAllTransitions(ev.Shard)
+		if err != nil || len(rows) == 0 {
+			continue
+		}
+		recs := make([]core.TransitionRecord, 0, len(rows))
+		for _, r := range rows {
+			dec, dErr := core.DecodeTransitionCBOR(r.BodyCBOR)
+			if dErr != nil {
+				return
+			}
+			recs = append(recs, dec)
+		}
+		if bundle.ShardTransitions == nil {
+			bundle.ShardTransitions = make(map[string][]core.TransitionRecord)
+		}
+		bundle.ShardTransitions[ev.Shard] = recs
+	}
+}
+
+func verifyAuditShardTransitionsOffline(bundle *AuditBundle, out *AuditBundleVerification) error {
+	if bundle == nil || len(bundle.ShardTransitions) == 0 {
+		return nil
+	}
+	hashSets := make(map[string]map[string]bool, len(bundle.ShardTransitions))
+	for shard, trs := range bundle.ShardTransitions {
+		if _, err := core.VerifyTransitionChain(core.Zero32Bytes(), trs); err != nil {
+			return fmt.Errorf("shard %q automaton transition chain invalid: %w", shard, err)
+		}
+		hset := make(map[string]bool, len(trs))
+		for _, tr := range trs {
+			hset[strings.ToLower(core.ToHex(tr.Hash))] = true
+		}
+		hashSets[shard] = hset
+		out.TransitionsVerified += len(trs)
+	}
+	for _, ev := range bundle.Citations {
+		if ev.TransitionHash == "" {
+			continue
+		}
+		if hset, ok := hashSets[ev.Shard]; ok && !hset[strings.ToLower(strings.TrimSpace(ev.TransitionHash))] {
+			return fmt.Errorf("citation %s#%d transitionHash %s missing from verified shard transition chain", ev.Shard, ev.Seq, ev.TransitionHash)
+		}
+	}
+	return nil
 }
 
 func (s *Service) buildAuditNonRevocationProof(keyID string) AuditRevocationProof {
@@ -1185,6 +1244,9 @@ func verifyAuditCitationsRulesAndClaims(
 		factsByRef[ref] = resolvedInfo
 	}
 	if err := verifyAuditPremiseAncestryOffline(ctx, bundle, opts, out); err != nil {
+		return fail(err.Error())
+	}
+	if err := verifyAuditShardTransitionsOffline(bundle, out); err != nil {
 		return fail(err.Error())
 	}
 

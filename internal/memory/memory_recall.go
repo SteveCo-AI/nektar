@@ -451,6 +451,7 @@ func (s *Service) Recall(ctx context.Context, in RecallInput) ([]RecalledFragmen
 		anchorSettled:        anchorSettled,
 		verifySPV:            in.VerifySPV,
 		allowUnanchoredDraft: in.AllowUnanchoredDraft,
+		includeSuperseded:    in.IncludeSuperseded,
 		spvMemos:             make(map[recallBatchKey]*contracts.AnchorBatchMemo),
 	}
 	openOpts := openPlaintextOpts{
@@ -639,9 +640,10 @@ type recallQueryCtx struct {
 }
 
 type authorizedRecallRecord struct {
-	rec    store.FragmentRecord
-	text   string
-	preSPV *contracts.VerifyResult
+	rec       store.FragmentRecord
+	rawText   string
+	matchText string
+	preSPV    *contracts.VerifyResult
 }
 
 func (s *Service) authorizeRecallRecord(_ string, principal policy.Principal, action string, r store.FragmentRecord) bool {
@@ -654,6 +656,41 @@ func (s *Service) authorizeRecallRecord(_ string, principal policy.Principal, ac
 		Distilled: r.Distilled,
 	})
 	return err == nil && dec.Allow
+}
+
+func hasBM25TermOverlap(query, text string) bool {
+	qTerms := tokenizeBM25(query)
+	if len(qTerms) == 0 {
+		return false
+	}
+	dTerms := tokenizeBM25(text)
+	if len(dTerms) == 0 {
+		return false
+	}
+	dSet := make(map[string]bool, len(dTerms))
+	for _, t := range dTerms {
+		dSet[t] = true
+	}
+	for _, qt := range qTerms {
+		if dSet[qt] {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) projectQueryMatchText(r store.FragmentRecord, plaintext []byte, includeSuperseded bool, query string) (string, bool) {
+	rawText := string(plaintext)
+	if includeSuperseded {
+		return rawText, true
+	}
+	val := s.EvaluateFragmentValidity(r.Shard, r.Seq)
+	if !val.HasPartialClaimInvalidation() {
+		return rawText, true
+	}
+	rc := s.buildRecalledClaims(r, plaintext, val)
+	activeText := projectActiveRecalledText(rawText, rc, val, false)
+	return activeText, hasBM25TermOverlap(query, activeText)
 }
 
 func tokenizeBM25(s string) []string {
@@ -780,11 +817,16 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 		if !ok {
 			continue
 		}
-		text := string(plaintext)
-		subHit := strings.Contains(strings.ToLower(text), qctx.qLower) ||
+		rawText := string(plaintext)
+		matchText, keepFTS := s.projectQueryMatchText(r, plaintext, in.IncludeSuperseded, in.Query)
+		if ftsHit && !keepFTS {
+			ftsHit = false
+			delete(ftsCoords, coord)
+		}
+		subHit := strings.Contains(strings.ToLower(matchText), qctx.qLower) ||
 			strings.Contains(strings.ToLower(r.Path), qctx.qLower)
 		if ftsHit || subHit || vecHit || graphHit || isPrivate {
-			ar := authorizedRecallRecord{rec: r, text: text, preSPV: preSPV}
+			ar := authorizedRecallRecord{rec: r, rawText: rawText, matchText: matchText, preSPV: preSPV}
 			matched = append(matched, ar)
 			byCoord[coord] = ar
 		}
@@ -799,8 +841,8 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 	for i, m := range matched {
 		c := store.FragmentCoord{Shard: m.rec.Shard, Seq: m.rec.Seq}
 		coords[i] = c
-		texts[i] = composeEmbeddingText(m.rec.Path, m.rec.Class, m.text)
-		if strings.Contains(strings.ToLower(m.text), qctx.qLower) ||
+		texts[i] = composeEmbeddingText(m.rec.Path, m.rec.Class, m.matchText)
+		if strings.Contains(strings.ToLower(m.matchText), qctx.qLower) ||
 			strings.Contains(strings.ToLower(m.rec.Path), qctx.qLower) {
 			subHits[c] = true
 		}
@@ -826,7 +868,7 @@ func (s *Service) recallKeywordQuery(ctx context.Context, in RecallInput, qctx r
 	items := make([]RecalledFragment, 0, len(fused))
 	for _, f := range fused {
 		ar := byCoord[f.Coord]
-		it := s.buildRecalledFragment(ctx, ar.rec, ar.text, &noSPVState)
+		it := s.buildRecalledFragment(ctx, ar.rec, ar.rawText, &noSPVState)
 		it.Score = f.Score
 		it.MatchMode = f.MatchMode
 		if ar.preSPV != nil {

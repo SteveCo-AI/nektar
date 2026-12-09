@@ -266,17 +266,37 @@ func recordPremiseInvalidation(sourceClaim *int, supReason, contraReason string,
 	}
 }
 
+func (vc *validityEvalCtx) resolveOutgoingPremiseCoord(shard string, e core.RefinementEdge) (string, int64) {
+	tShard := strings.TrimSpace(e.TargetShard)
+	if tShard == "" {
+		tShard = shard
+	}
+	wantHDP := strings.ToLower(strings.TrimSpace(e.TargetHDP))
+	if rec, err := vc.svc.db.GetFragment(tShard, e.TargetSeq); err == nil {
+		if wantHDP == "" || strings.EqualFold(rec.HDP, wantHDP) {
+			return tShard, e.TargetSeq
+		}
+	}
+	// Imported/merged .nkt capsules preserve original signed Provenance (TargetShard / TargetSeq),
+	// while locally storing the premise inside shard at a new seq bound by identical TargetHDP.
+	if wantHDP != "" {
+		if localRec, lErr := vc.svc.db.GetFragmentByHDP(shard, wantHDP); lErr == nil {
+			return shard, localRec.Seq
+		}
+	}
+	return tShard, e.TargetSeq
+}
+
 func (vc *validityEvalCtx) applyOutgoingPremiseEdges(shard string, outgoing []core.RefinementEdge, res *FragmentValidity) {
 	for _, e := range outgoing {
 		if e.Kind == core.RefinementSupersedes || e.Kind == core.RefinementContradicts || e.TargetSeq <= 0 {
 			continue
 		}
-		tShard := strings.TrimSpace(e.TargetShard)
-		if tShard == "" {
-			tShard = shard
-		}
-		parentVal := vc.eval(tShard, e.TargetSeq)
-		supReason, contraReason := evaluateOutgoingPremiseReasons(tShard, e, parentVal)
+		tShard, tSeq := vc.resolveOutgoingPremiseCoord(shard, e)
+		resolvedEdge := e
+		resolvedEdge.TargetSeq = tSeq
+		parentVal := vc.eval(tShard, tSeq)
+		supReason, contraReason := evaluateOutgoingPremiseReasons(tShard, resolvedEdge, parentVal)
 		recordPremiseInvalidation(e.SourceClaim, supReason, contraReason, res)
 	}
 }
@@ -392,6 +412,42 @@ func (s *Service) buildRecalledClaims(r store.FragmentRecord, plain []byte, val 
 			Active:       !isSup && !isCon,
 			SupersededBy: supBy,
 			Contradicted: conBy,
+		}
+	}
+	return out
+}
+
+func projectActiveRecalledText(rawText string, claims []RecalledClaim, val FragmentValidity, includeSuperseded bool) string {
+	if includeSuperseded || !val.HasPartialClaimInvalidation() || len(claims) == 0 {
+		return rawText
+	}
+	var active []string
+	for _, cl := range claims {
+		if cl.Active && strings.TrimSpace(cl.Text) != "" {
+			active = append(active, strings.TrimSpace(cl.Text))
+		}
+	}
+	if len(active) == 0 {
+		return rawText
+	}
+	return strings.Join(active, " ")
+}
+
+func buildHistoricalRecalledClaims(text string) []RecalledClaim {
+	atomic := core.SegmentAtomicClaims(text)
+	if len(atomic) == 0 {
+		return nil
+	}
+	out := make([]RecalledClaim, len(atomic))
+	for i, c := range atomic {
+		out[i] = RecalledClaim{
+			Index:       c.Index,
+			Text:        c.Text,
+			Literal:     c.Literal,
+			ClaimHash:   c.ClaimHash,
+			StartOffset: c.StartOffset,
+			EndOffset:   c.EndOffset,
+			Active:      true,
 		}
 	}
 	return out

@@ -228,6 +228,46 @@ func indexFragmentAORGEdgesTx(tx *sql.Tx, rec FragmentRecord) error {
 	return nil
 }
 
+// RebindImportedAORGEdges updates intra-capsule AORG edges on newly imported fragments when
+// imported under a new Memory name (targetShard != originRepo) or merged at shifted sequence numbers.
+func (rt *RepoTx) RebindImportedAORGEdges(targetShard, originRepo string, importedSeqs []int64, seqMap map[int64]int64) error {
+	if len(importedSeqs) == 0 {
+		return nil
+	}
+	ctx := context.Background()
+	orig := strings.TrimSpace(originRepo)
+	for _, fromSeq := range importedSeqs {
+		// 1. Rebind by exact committed target_hdp when the target fragment also lives in targetShard.
+		if _, err := rt.tx.ExecContext(ctx, `
+			UPDATE OR REPLACE aorg_edges
+			SET to_shard = ?,
+			    to_seq = COALESCE((SELECT tf.seq FROM fragments tf WHERE tf.shard = ? AND lower(tf.hdp) = aorg_edges.target_hdp LIMIT 1), to_seq)
+			WHERE from_shard = ? AND from_seq = ? AND target_hdp != ''
+			  AND (to_shard = ? OR (? != '' AND to_shard = ?))
+			  AND EXISTS (SELECT 1 FROM fragments tf WHERE tf.shard = ? AND lower(tf.hdp) = aorg_edges.target_hdp)`,
+			targetShard, targetShard, targetShard, fromSeq, targetShard, orig, orig, targetShard,
+		); err != nil {
+			return err
+		}
+		// 2. Fallback sequence remapping for intra-capsule edges without target_hdp.
+		for oldSeq, newSeq := range seqMap {
+			if oldSeq == newSeq && (orig == "" || orig == targetShard) {
+				continue
+			}
+			if _, err := rt.tx.ExecContext(ctx, `
+				UPDATE OR REPLACE aorg_edges
+				SET to_shard = ?, to_seq = ?
+				WHERE from_shard = ? AND from_seq = ? AND target_hdp = '' AND to_seq = ?
+				  AND (to_shard = ? OR (? != '' AND to_shard = ?))`,
+				targetShard, newSeq, targetShard, fromSeq, oldSeq, targetShard, orig, orig,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // SaveFragmentClaims persists per-claim index metadata inside an active RepoTx.
 // Enforces Zero-Plaintext-at-Rest: whenever encrypted is true (CLKA or Borg), text and literal are stored empty ('').
 func (rt *RepoTx) SaveFragmentClaims(shard string, seq int64, claims []core.AtomicClaim, encrypted bool, createdAt int64) error {

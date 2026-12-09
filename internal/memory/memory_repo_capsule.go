@@ -1056,6 +1056,11 @@ func persistCapsuleFragmentsAndCommitsTx(
 			importedFrags++
 			importedSeqs = append(importedSeqs, storedF.Seq)
 			if storedF.BorgGroup == "" && storedF.LatticeEpoch == 0 && len(f.Data) > 0 && !IsSystemShard(storedF.Shard) {
+				if claims := core.SegmentAtomicClaims(string(f.Data)); len(claims) > 0 {
+					if cErr := rtx.SaveFragmentClaims(storedF.Shard, storedF.Seq, claims, false, now); cErr != nil {
+						return 0, 0, nil, fmt.Errorf("memory: index imported fragment claims seq=%d: %w", storedF.Seq, cErr)
+					}
+				}
 				if !policy.ScanInboundKnowledge(string(f.Data)).Quarantined {
 					edges := ExtractLocalMemoryEdges(storedF.Shard, storedF.Seq, storedF.Path, storedF.Class, string(f.Data), nil, nil, now)
 					if len(edges) > 0 {
@@ -1065,6 +1070,11 @@ func persistCapsuleFragmentsAndCommitsTx(
 					}
 				}
 			}
+		}
+	}
+	if importedFrags > 0 {
+		if rbErr := rtx.RebindImportedAORGEdges(targetRepo, capObj.Repo, importedSeqs, localSeqByOriginSeq); rbErr != nil {
+			return 0, 0, nil, fmt.Errorf("memory: rebind imported aorg edges: %w", rbErr)
 		}
 	}
 	for _, c := range capObj.Commits {

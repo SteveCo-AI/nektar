@@ -262,16 +262,35 @@ func playgroundFragmentMatchesTerms(terms []string, item memory.RecalledFragment
 	return false
 }
 
+func appendOverrideFragmentCitations(h memory.RecalledFragment, overrideAnswer string, cites *[]reasoning.FragmentRef, quotes *[]reasoning.QuoteCite) {
+	matchedAnyClaim := false
+	for _, cl := range h.Claims {
+		if !cl.Active || strings.TrimSpace(cl.Text) == "" {
+			continue
+		}
+		q := firstClauseQuote(cl.Text, overrideAnswer)
+		if q != "" && strings.Contains(strings.ToLower(overrideAnswer), strings.ToLower(q)) {
+			sel := reasoning.ClaimAt(cl.Index)
+			*cites = append(*cites, reasoning.FragmentRef{Shard: h.Shard, Seq: h.Seq, Claim: sel, ClaimHash: cl.ClaimHash})
+			*quotes = append(*quotes, reasoning.QuoteCite{Shard: h.Shard, Seq: h.Seq, Claim: sel, Quote: q})
+			matchedAnyClaim = true
+		}
+	}
+	if matchedAnyClaim {
+		return
+	}
+	*cites = append(*cites, reasoning.FragmentRef{Shard: h.Shard, Seq: h.Seq})
+	if q := firstClauseQuote(h.Text, overrideAnswer); q != "" {
+		*quotes = append(*quotes, reasoning.QuoteCite{Shard: h.Shard, Seq: h.Seq, Quote: q})
+	}
+}
+
 func buildPlaygroundClaimsFromFragments(top []memory.RecalledFragment, overrideAnswer string) []reasoning.Claim {
 	if strings.TrimSpace(overrideAnswer) != "" {
 		cites := make([]reasoning.FragmentRef, 0, len(top))
 		quotes := make([]reasoning.QuoteCite, 0, len(top))
 		for _, h := range top {
-			cites = append(cites, reasoning.FragmentRef{Shard: h.Shard, Seq: h.Seq})
-			q := firstClauseQuote(h.Text, overrideAnswer)
-			if q != "" {
-				quotes = append(quotes, reasoning.QuoteCite{Shard: h.Shard, Seq: h.Seq, Quote: q})
-			}
+			appendOverrideFragmentCitations(h, overrideAnswer, &cites, &quotes)
 		}
 		return []reasoning.Claim{{
 			Text:   strings.TrimSpace(overrideAnswer),
@@ -279,8 +298,31 @@ func buildPlaygroundClaimsFromFragments(top []memory.RecalledFragment, overrideA
 			Quotes: quotes,
 		}}
 	}
-	claims := make([]reasoning.Claim, 0, len(top))
+	const maxPlaygroundAtomicClaims = 16
+	claims := make([]reasoning.Claim, 0, len(top)*2)
 	for _, h := range top {
+		if len(h.Claims) > 0 {
+			for _, cl := range h.Claims {
+				if !cl.Active {
+					continue
+				}
+				ct := strings.TrimSpace(cl.Text)
+				if ct == "" {
+					continue
+				}
+				sel := reasoning.ClaimAt(cl.Index)
+				claims = append(claims, reasoning.Claim{
+					Text:    ct,
+					Literal: cl.Literal,
+					Cites:   []reasoning.FragmentRef{{Shard: h.Shard, Seq: h.Seq, Claim: sel, ClaimHash: cl.ClaimHash}},
+					Quotes:  []reasoning.QuoteCite{{Shard: h.Shard, Seq: h.Seq, Claim: sel, Quote: shortStr(ct, 160)}},
+				})
+				if len(claims) >= maxPlaygroundAtomicClaims {
+					return claims
+				}
+			}
+			continue
+		}
 		txt := strings.TrimSpace(h.Text)
 		if txt == "" {
 			continue
@@ -291,6 +333,9 @@ func buildPlaygroundClaimsFromFragments(top []memory.RecalledFragment, overrideA
 			Cites:  []reasoning.FragmentRef{{Shard: h.Shard, Seq: h.Seq}},
 			Quotes: []reasoning.QuoteCite{{Shard: h.Shard, Seq: h.Seq, Quote: quote}},
 		})
+		if len(claims) >= maxPlaygroundAtomicClaims {
+			return claims
+		}
 	}
 	return claims
 }

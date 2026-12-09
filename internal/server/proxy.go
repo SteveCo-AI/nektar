@@ -27,7 +27,7 @@ import (
 
 var (
 	proxyReceiptRe = regexp.MustCompile(`nektarr1\.[a-zA-Z0-9_-]{20,}`)
-	proxyCiteRe    = regexp.MustCompile(`\[([a-zA-Z0-9_./-]+):(\d+)\]`)
+	proxyCiteRe    = regexp.MustCompile(`\[([a-zA-Z0-9_./-]+)[:#](\d+)(?:[:#](\d+))?\]`)
 	proxyNumCiteRe = regexp.MustCompile(`\[\[(\d+)\]\]`)
 )
 
@@ -1097,6 +1097,58 @@ func (a *App) applyProxyGroundingGateWithRefs(
 	return rewriteProxyAssistantResponse(provider, rawBody, finalText, reasoningTrace), ga.ReceiptToken, ga.VerifyURL, true
 }
 
+func parseProxyCitations(seg string, refs []reasoning.FragmentRef) []reasoning.FragmentRef {
+	matches := proxyCiteRe.FindAllStringSubmatch(seg, -1)
+	numMatches := proxyNumCiteRe.FindAllStringSubmatch(seg, -1)
+	var cites []reasoning.FragmentRef
+	seen := make(map[reasoning.FragmentRef]bool)
+	for _, m := range matches {
+		if len(m) < 3 {
+			continue
+		}
+		seq, err := strconv.ParseInt(m[2], 10, 64)
+		if err != nil || seq <= 0 {
+			continue
+		}
+		ref := reasoning.FragmentRef{Shard: m[1], Seq: seq}
+		if len(m) >= 4 && m[3] != "" {
+			if cIdx, cErr := strconv.Atoi(m[3]); cErr == nil && cIdx >= 0 {
+				ref.Claim = reasoning.ClaimAt(cIdx)
+			}
+		}
+		if !seen[ref] {
+			seen[ref] = true
+			cites = append(cites, ref)
+		}
+	}
+	for _, nm := range numMatches {
+		if len(nm) != 2 {
+			continue
+		}
+		idx, err := strconv.Atoi(nm[1])
+		if err != nil || idx <= 0 || idx > len(refs) {
+			continue
+		}
+		ref := refs[idx-1]
+		if !seen[ref] {
+			seen[ref] = true
+			cites = append(cites, ref)
+		}
+	}
+	return cites
+}
+
+func splitProxyLineIntoSegments(line string) []string {
+	ready, tail := splitCompleteProxySentences(line)
+	if strings.TrimSpace(tail) != "" {
+		ready = append(ready, tail)
+	}
+	if len(ready) == 0 {
+		return []string{line}
+	}
+	return ready
+}
+
 func extractProxyClaimsWithRefs(text string, refs []reasoning.FragmentRef) []reasoning.Claim {
 	trimmed := strings.TrimSpace(text)
 	if trimmed == "" {
@@ -1117,46 +1169,21 @@ func extractProxyClaimsWithRefs(text string, refs []reasoning.FragmentRef) []rea
 		if line == "" {
 			continue
 		}
-		matches := proxyCiteRe.FindAllStringSubmatch(line, -1)
-		numMatches := proxyNumCiteRe.FindAllStringSubmatch(line, -1)
-		var cites []reasoning.FragmentRef
-		seen := make(map[reasoning.FragmentRef]bool)
-		for _, m := range matches {
-			if len(m) != 3 {
+		lineCites := parseProxyCitations(line, refs)
+		for _, seg := range splitProxyLineIntoSegments(line) {
+			segCites := parseProxyCitations(seg, refs)
+			if len(segCites) == 0 {
+				segCites = lineCites
+			}
+			clean := strings.TrimSpace(proxyNumCiteRe.ReplaceAllString(proxyCiteRe.ReplaceAllString(seg, ""), ""))
+			if clean == "" {
 				continue
 			}
-			seq, err := strconv.ParseInt(m[2], 10, 64)
-			if err != nil || seq <= 0 {
-				continue
-			}
-			ref := reasoning.FragmentRef{Shard: m[1], Seq: seq}
-			if !seen[ref] {
-				seen[ref] = true
-				cites = append(cites, ref)
-			}
+			claims = append(claims, reasoning.Claim{
+				Text:  clean,
+				Cites: segCites,
+			})
 		}
-		for _, nm := range numMatches {
-			if len(nm) != 2 {
-				continue
-			}
-			idx, err := strconv.Atoi(nm[1])
-			if err != nil || idx <= 0 || idx > len(refs) {
-				continue
-			}
-			ref := refs[idx-1]
-			if !seen[ref] {
-				seen[ref] = true
-				cites = append(cites, ref)
-			}
-		}
-		clean := strings.TrimSpace(proxyNumCiteRe.ReplaceAllString(proxyCiteRe.ReplaceAllString(line, ""), ""))
-		if clean == "" {
-			continue
-		}
-		claims = append(claims, reasoning.Claim{
-			Text:  clean,
-			Cites: cites,
-		})
 	}
 	return claims
 }

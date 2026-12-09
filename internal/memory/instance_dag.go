@@ -16,17 +16,18 @@ import (
 // InstanceDAGVertex is one predicate-selected vertex in an anchored InstanceDAG (§17)
 // together with its Merkle batch inclusion proof and MMR batch-accumulator inclusion proof.
 type InstanceDAGVertex struct {
-	Shard          string                 `json:"shard"`
-	Seq            int64                  `json:"seq"`
-	HDP            string                 `json:"hdp"`
-	Leaf           string                 `json:"leaf"`
-	BatchN         int64                  `json:"batchN"`
-	BatchSize      int                    `json:"batchSize"`
-	BatchRoot      string                 `json:"batchRoot"`
-	AnchorTxID     string                 `json:"anchorTxid"`
-	MatchedAtoms   []string               `json:"matchedAtoms,omitempty"`
-	Refines        []core.RefinementEdge  `json:"refines,omitempty"`
-	BatchProof     *core.MerkleProof      `json:"batchProof"`
+	Shard          string                  `json:"shard"`
+	Seq            int64                   `json:"seq"`
+	AORGKind       core.AORGKind           `json:"aorgKind,omitempty"`
+	HDP            string                  `json:"hdp"`
+	Leaf           string                  `json:"leaf"`
+	BatchN         int64                   `json:"batchN"`
+	BatchSize      int                     `json:"batchSize"`
+	BatchRoot      string                  `json:"batchRoot"`
+	AnchorTxID     string                  `json:"anchorTxid"`
+	MatchedAtoms   []string                `json:"matchedAtoms,omitempty"`
+	Refines        []core.RefinementEdge   `json:"refines,omitempty"`
+	BatchProof     *core.MerkleProof       `json:"batchProof"`
 	BatchMMRProof  *core.MMRInclusionProof `json:"batchMmrProof,omitempty"`
 }
 
@@ -275,21 +276,25 @@ func (s *Service) buildInstanceDAGVertex(
 		}
 		if tShard == shard && selected[e.TargetSeq] {
 			vEdges = append(vEdges, LineageGraphEdge{
-				FromShard:  shard,
-				FromSeq:    r.Seq,
-				ToShard:    tShard,
-				ToSeq:      e.TargetSeq,
-				Kind:       e.Kind,
-				Reason:     e.Reason,
-				TargetHDP:  e.TargetHDP,
-				TargetLeaf: e.TargetLeaf,
-				Verified:   true,
+				FromShard:       shard,
+				FromSeq:         r.Seq,
+				SourceClaim:     e.SourceClaim,
+				ToShard:         tShard,
+				ToSeq:           e.TargetSeq,
+				TargetClaim:     e.TargetClaim,
+				Kind:            e.Kind,
+				Reason:          e.Reason,
+				TargetHDP:       e.TargetHDP,
+				TargetLeaf:      e.TargetLeaf,
+				TargetClaimHash: e.TargetClaimHash,
+				Verified:        true,
 			})
 		}
 	}
 	return InstanceDAGVertex{
 		Shard:         shard,
 		Seq:           r.Seq,
+		AORGKind:      core.ClassifyAORGKind(refines),
 		HDP:           r.HDP,
 		Leaf:          r.Leaf,
 		BatchN:        r.BatchN,

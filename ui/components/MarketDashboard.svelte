@@ -7,8 +7,10 @@
     HubCatalogEntry,
     MarketQuoteEntry,
     NetworkOffer,
+    OfferProbeResult,
     PolicySortPreference,
     RealDealPoint,
+    RecentBuyAudit,
     State
   } from '../lib/types'
   import { evaluateCedarPolicy } from '../lib/cedar'
@@ -22,7 +24,7 @@
     normalizeFreshnessOption,
     normalizeRightsOption
   } from '../lib/diff'
-  import { agoMs, agoUnix, firstLine, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
+  import { firstLine, fmtSats, prettyMemoryName, shortHash, shortSha } from '../lib/format'
   import MarketOfferTrustDrawer from './MarketOfferTrustDrawer.svelte'
 
   interface Props {
@@ -72,45 +74,34 @@
     return false
   }
 
-  // Full-Width Order Book view state
-  let bookTab = $state<'quotes' | 'deals'>('quotes')
+  // Primary Market view state (Offers Master-Detail | Buyer Bids | Real Deals)
+  let bookTab = $state<'offers' | 'bids' | 'deals'>('offers')
   let policyFilterOn = $state(true)
+  let includeMyAsks = $state(false)
   let bookSearch = $state('')
   let hoveredDealId = $state<string | null>(null)
-  let recentBuy = $state<{
-    title: string
-    shard: string
-    seq?: number
-    dealId?: string
-    paymentTxid?: string
-    priceSats: number
-    sellerHandle: string
-    sellerPub?: string
-    spvVerified?: boolean
-    nmuGrade?: string
-    previewText?: string
-    truthNote?: string
-    ratedOutcome?: 'useful' | 'misleading'
-  } | null>(null)
+  let recentBuy = $state<RecentBuyAudit | null>(null)
+  let probedByOfferId = $state<Record<string, OfferProbeResult>>({})
+  let mobileInspectorOpen = $state(false)
   let showMutedSellers = $state(false)
   let ratingBusyId = $state<string | null>(null)
   let ratedDeals = $state<Record<string, 'useful' | 'misleading'>>({})
 
-  // On-demand Cedar Policy tuner (collapsed by default so Order Book stays in focus)
+  // On-demand Cedar Policy tuner (collapsed by default so Market stays in focus)
   let policyDrawerOpen = $state(false)
   let polMaxDeal = $state('250')
   let polDomains = $state('postgres, sre, compliance')
   let polBusy = $state(false)
 
-  // Order Book inline row drawers (Inspect, Cedar Override, Fill, Offer)
+  // Offer Inspector & Bid fulfillment state
   let inspectedOfferId = $state<string | null>(null)
   let pendingOverrideOfferId = $state<string | null>(null)
   let pendingOverrideDecision = $state<CedarDecision | null>(null)
   let pendingOverrideWantId = $state<string | null>(null)
   let pendingOverrideClaimId = $state<string | null>(null)
 
-  // Lower Workspace Dock state
-  let dockTab = $state<'shelf' | 'standing' | 'tools' | 'deals'>('shelf')
+  // Lower Workspace Dock state (My Shelf · Standing Bids · Tools)
+  let dockTab = $state<'shelf' | 'standing' | 'tools'>('shelf')
   let shelfFilter = $state<'all' | 'live' | 'local'>('all')
 
   // Top action drawers (+ Add hub, + Post bid)
@@ -273,8 +264,45 @@
       selectedHub: 'all',
       policyFilterOn,
       searchQuery: bookSearch,
-      limit: 12
+      includeMyAsks,
+      extraSearchText: (q) => {
+        const o = offerById.get(q.id)
+        return o ? `${o.summary} ${o.previewSample ?? ''}` : ''
+      },
+      limit: 24
     })
+  )
+
+  const selectedOffer = $derived.by<NetworkOffer | null>(() => {
+    if (inspectedOfferId) {
+      const exact = offerById.get(inspectedOfferId)
+      if (exact && orderBookView.visibleOffers.some((q) => q.id === exact.id)) return exact
+      if (exact && recentBuy?.offerId === exact.id) return exact
+    }
+    for (const q of orderBookView.visibleOffers) {
+      if (q.side !== 'my_ask') {
+        const found = offerById.get(q.id)
+        if (found) return found
+      }
+    }
+    return null
+  })
+
+  const selectedOfferCedar = $derived(selectedOffer ? evalOfferCedar(selectedOffer) : null)
+  const selectedOfferQuote = $derived(
+    selectedOffer ? orderBookView.visibleOffers.find((q) => q.id === selectedOffer.id) ?? null : null
+  )
+  const selectedOfferOutOfPolicy = $derived(
+    Boolean(
+      selectedOffer &&
+        (selectedOfferCedar?.decision === 'DENY' || (selectedOfferQuote && !selectedOfferQuote.policyMatch))
+    )
+  )
+  const selectedOfferNeedsOverride = $derived(
+    Boolean(selectedOffer && pendingOverrideOfferId === selectedOffer.id)
+  )
+  const selectedOfferUnlocked = $derived(
+    selectedOffer && recentBuy?.offerId === selectedOffer.id ? recentBuy : null
   )
 
   const activeDeal = $derived<RealDealPoint | null>(
@@ -328,7 +356,6 @@
 
   const standingOrders = $derived(s.automation?.standingOrders ?? [])
   const scopedBoxes = $derived(boxes)
-  const settledDeals = $derived(s.automation?.deals ?? [])
 
   function openPolicyDrawer() {
     if (!policyDrawerOpen) {
@@ -703,9 +730,10 @@
       }
       pendingOverrideOfferId = null
       pendingOverrideDecision = null
-      inspectedOfferId = null
+      inspectedOfferId = o.id
       const paid = r.data.priceSats ?? o.priceSats
       recentBuy = {
+        offerId: o.id,
         title: o.title,
         shard: r.data.shard || `bought-${o.domain}`,
         seq: r.data.seq,
@@ -774,6 +802,7 @@
       return
     }
     inspectedOfferId = null
+    mobileInspectorOpen = false
     onToast(`Muted ${sellerHandle} locally`)
     await onRefresh()
   }
@@ -1016,13 +1045,20 @@
   <header class="kpi-strip" aria-label="Market overview">
     <div class="kpi-group">
       <div class="kpi">
-        <span class="kpi-lbl">SHELF SPREAD</span>
+        <span class="kpi-lbl">BOOK SPREAD</span>
         <span class="kpi-val mono num">
-          {#if summary.shelfMaxAsk > 0}
+          {#if orderBookView.bestBidPrice > 0 || orderBookView.bestAskPrice > 0}
+            <span class="ok">{orderBookView.bestBidPrice > 0 ? `≤${fmtSats(orderBookView.bestBidPrice)}s` : '—'}</span>
+            <span class="mut2">/</span>
+            <span class="amber">{orderBookView.bestAskPrice > 0 ? `${fmtSats(orderBookView.bestAskPrice)}s` : '—'}</span>
+            {#if orderBookView.spreadLabel !== '—'}
+              <span class="xs" class:ok={orderBookView.spreadCrossed} class:mut={!orderBookView.spreadCrossed}>
+                · {orderBookView.spreadLabel}
+              </span>
+            {/if}
+          {:else if summary.shelfMaxAsk > 0}
             {fmtSats(summary.shelfMinAsk)}–{fmtSats(summary.shelfMaxAsk)} <small>sats</small>
-            <span class="mut xs">· med {fmtSats(summary.shelfMedianAsk)}s</span>
-          {:else if summary.allMaxAsk > 0}
-            {fmtSats(summary.allMinAsk)}–{fmtSats(summary.allMaxAsk)} <small>sats</small>
+            <span class="mut xs">· shelf med {fmtSats(summary.shelfMedianAsk)}s</span>
           {:else}
             <span class="mut">—</span>
           {/if}
@@ -1082,7 +1118,7 @@
     </div>
   </header>
 
-  {#if brc100Prompt && !brc100Gate.allowed}
+  {#if brc100Prompt && !brc100Gate.allowed && !(bookTab === 'offers' && selectedOffer)}
     <div class="brc-banner" role="status" aria-live="polite" data-testid="market-brc100-gate">
       <span class="brc-dot" aria-hidden="true"></span>
       <span class="bb-txt">
@@ -1105,7 +1141,7 @@
     </div>
   {/if}
 
-  {#if recentBuy}
+  {#if recentBuy && !(bookTab === 'offers' && selectedOfferUnlocked)}
     <div class="audit-buy-card" role="status" aria-live="polite" data-testid="post-buy-audit-card">
       <div class="abc-top">
         <span class="bb-dot" aria-hidden="true"></span>
@@ -1209,28 +1245,38 @@
     </form>
   {/if}
 
-  <!-- PRIMARY FOCAL ANCHOR: FULL-WIDTH VIS-À-VIS ORDER BOOK -->
-  <section class="orderbook-hero" aria-label="Live LightBSV Order Book">
+  <!-- PRIMARY FOCAL ANCHOR: MARKET WORKSPACE (OFFERS MASTER-DETAIL | BUYER BIDS | REAL DEALS) -->
+  <section class="orderbook-hero" aria-label="Live LightBSV Market">
     <!-- Single Compact Toolbar Row -->
     <div class="ob-toolbar">
       <div class="ob-tb-left">
-        <span class="sec-kicker">
-          {bookTab === 'quotes' ? 'ORDER BOOK · LS_NEKTAR' : 'MY REAL SETTLED DEALS'}
-        </span>
-
-        <div class="tf-seg" role="group" aria-label="Order book view mode">
+        <div class="tf-seg" role="tablist" aria-label="Market view mode">
           <button
             type="button"
-            class:on={bookTab === 'quotes'}
-            aria-pressed={bookTab === 'quotes'}
-            onclick={() => (bookTab = 'quotes')}
+            role="tab"
+            class:on={bookTab === 'offers'}
+            aria-selected={bookTab === 'offers'}
+            onclick={() => {
+              bookTab = 'offers'
+              mobileInspectorOpen = false
+            }}
           >
-            Order Book
+            Offers · Encrypted ({orderBookView.externalOffersCount})
           </button>
           <button
             type="button"
+            role="tab"
+            class:on={bookTab === 'bids'}
+            aria-selected={bookTab === 'bids'}
+            onclick={() => (bookTab = 'bids')}
+          >
+            Buyer Bids ({orderBookView.visibleBids.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
             class:on={bookTab === 'deals'}
-            aria-pressed={bookTab === 'deals'}
+            aria-selected={bookTab === 'deals'}
             onclick={() => (bookTab = 'deals')}
           >
             Real Deals ({myDeals.length})
@@ -1249,16 +1295,16 @@
         {/if}
       </div>
 
-      {#if bookTab === 'quotes'}
+      {#if bookTab !== 'deals'}
         <div class="ob-tb-right">
-          <label class="sr-only" for="orderbook-search">Filter order book</label>
+          <label class="sr-only" for="orderbook-search">Filter market</label>
           <input
             id="orderbook-search"
             type="search"
             class="ob-search"
             bind:value={bookSearch}
-            placeholder="Filter book…"
-            aria-label="Filter order book"
+            placeholder={bookTab === 'offers' ? 'Filter offers or preview…' : 'Filter buyer bids…'}
+            aria-label="Filter market"
           />
 
           <div class="tf-seg" role="group" aria-label="Cedar policy filter">
@@ -1280,11 +1326,24 @@
             </button>
           </div>
 
-          <label class="sr-only" for="orderbook-sort">Sort order book</label>
+          {#if bookTab === 'offers' && orderBookView.myAsksCount > 0}
+            <button
+              type="button"
+              class="row-act xs"
+              class:accent={includeMyAsks}
+              aria-pressed={includeMyAsks}
+              onclick={() => (includeMyAsks = !includeMyAsks)}
+              title="Include your own live My Shelf listings in the Offers list"
+            >
+              {includeMyAsks ? '✓ ' : ''}My asks ({orderBookView.myAsksCount})
+            </button>
+          {/if}
+
+          <label class="sr-only" for="orderbook-sort">Sort market</label>
           <select
             id="orderbook-sort"
             class="ob-select"
-            aria-label="Sort order book"
+            aria-label="Sort market"
             value={activePolicy.sortPreference}
             disabled={polBusy}
             onchange={(e) =>
@@ -1330,8 +1389,8 @@
       </div>
     {/if}
 
-    <!-- On-Demand Cedar Policy Strip (hidden by default to keep Order Book in focus) -->
-    {#if bookTab === 'quotes' && policyDrawerOpen}
+    <!-- On-Demand Cedar Policy Strip (hidden by default to keep Market in focus) -->
+    {#if bookTab !== 'deals' && policyDrawerOpen}
       <div class="pol-drawer-wrap" data-testid="orderbook-policy-drawer">
         <div class="pol-meta xs mono">
           <span class="amber">CEDAR POLICY</span>
@@ -1375,471 +1434,531 @@
       </div>
     {/if}
 
-    <!-- Order Book Body -->
+    <!-- Market Body -->
     <div class="ob-body">
-      {#if bookTab === 'quotes'}
-        <!-- Slender Spread Strip -->
-        <div class="spread-strip mono num xs" aria-label="Best bid, spread, and best ask">
-          <span class="sp-side">
-            <span class="mut2">BEST BID</span>
-            <strong class="ok">
-              {orderBookView.bestBidPrice > 0 ? `≤${fmtSats(orderBookView.bestBidPrice)}s` : '—'}
-            </strong>
-          </span>
-          <span class="sp-mid">
-            <span class="mut2">SPREAD</span>
-            <strong class:ok={orderBookView.spreadCrossed}>{orderBookView.spreadLabel}</strong>
-          </span>
-          <span class="sp-side right">
-            <span class="mut2">BEST ASK</span>
-            <strong class="amber">
-              {orderBookView.bestAskPrice > 0 ? `${fmtSats(orderBookView.bestAskPrice)}s` : '—'}
-            </strong>
-          </span>
-        </div>
-
-        <!-- Vis-à-Vis Two-Column Full-Width Order Book -->
+      {#if bookTab === 'offers'}
+        <!-- MASTER-DETAIL SPLIT: ENCRYPTED OFFERS LIST (LEFT) + STICKY CAPSULE INSPECTOR (RIGHT) -->
         <div
-          class="visavis-book"
+          class="offers-split"
+          class:mobile-detail={mobileInspectorOpen && Boolean(selectedOffer)}
           role="region"
-          aria-label="Vis-à-vis Buyer Bids and Seller Offers Order Book"
-          data-testid="orderbook-grid"
+          aria-label="Encrypted capsule offers and trust inspector"
+          data-testid="offers-master-detail"
         >
-          <!-- LEFT HALF: BUYER BIDS (Claimable Matches + Open Wants) -->
-          <div class="vb-col bids-col">
-            <div class="vb-head mono xs">
-              <span class="ok">BIDS · BUYERS ({orderBookView.visibleBids.length})</span>
-              <span class="mut2">FIT · MAX BID · ACTION</span>
-            </div>
+          <!-- LEFT PANE: SCANNABLE ENCRYPTED OFFER LIST (starts directly below toolbar) -->
+          <div class="offers-list-pane">
+            <div class="offers-list">
+              {#each orderBookView.visibleOffers as q (q.id)}
+                {@const offer = offerById.get(q.id)}
+                {@const isMine = q.side === 'my_ask'}
+                {@const offerCedar = offer ? evalOfferCedar(offer) : null}
+                {@const outOfPolicy = !isMine && (offerCedar?.decision === 'DENY' || !q.policyMatch)}
+                {@const isSelected = Boolean(offer && selectedOffer?.id === offer.id)}
+                {@const probeResult = offer ? probedByOfferId[offer.id] : undefined}
+                {@const isProbed = Boolean(probeResult)}
+                {@const isUnlocked = Boolean(offer && recentBuy?.offerId === offer.id)}
+                {@const previewLine = offer?.previewSample || (offer?.summary && offer.summary !== q.title ? offer.summary : '')}
+                {@const probedText = probeResult?.item?.text || ''}
 
-            <div class="vb-list">
-              {#each orderBookView.visibleBids as q (q.id)}
-                {@const claim = claimById.get(q.id)}
-                {@const want = wantById.get(q.id)}
-                {@const pct = computeDepthWidthPct(q.priceSats, orderBookView.maxBookPrice)}
-                {@const claimOpen = Boolean(claim && activeClaimId === q.id)}
-                {@const wantOpen = Boolean(want && activeWantId === q.id)}
-                {@const claimNeedsOverride = Boolean(claim && pendingOverrideClaimId === q.id)}
-                {@const wantNeedsOverride = Boolean(want && pendingOverrideWantId === q.id)}
-                {@const bidCedar = evalBidCedar(q.domain || 'general', q.priceSats)}
-                {@const bidDenied = bidCedar.decision === 'DENY' || !q.policyMatch}
-                {@const rowExpanded = claimOpen || wantOpen || claimNeedsOverride || wantNeedsOverride}
-
-                <div class="ob-entry" class:expanded={rowExpanded} class:out-policy={bidDenied}>
-                  <div class="ob-row bid">
+                <button
+                  type="button"
+                  class="offer-card"
+                  class:selected={isSelected}
+                  class:mine={isMine}
+                  class:out-policy={outOfPolicy}
+                  data-testid={`offer-row-${q.id}`}
+                  aria-current={isSelected ? 'true' : undefined}
+                  onclick={() => {
+                    if (isMine && q.shard) {
+                      jumpToShelfTerms(q.shard)
+                    } else if (offer) {
+                      if (pendingOverrideOfferId && pendingOverrideOfferId !== offer.id) {
+                        pendingOverrideOfferId = null
+                        pendingOverrideDecision = null
+                      }
+                      inspectedOfferId = offer.id
+                      mobileInspectorOpen = true
+                    }
+                  }}
+                >
+                  <div class="oc-top">
                     <span
-                      class="ob-depth"
-                      class:bid={!bidDenied}
-                      class:over-bid={bidDenied}
-                      style={`width: ${pct}%`}
+                      class="oc-state"
+                      class:unlocked={isUnlocked}
+                      class:probed={!isUnlocked && isProbed}
+                      class:mine-ico={isMine}
+                      class:locked={!isMine && !isUnlocked && !isProbed}
                       aria-hidden="true"
-                    ></span>
-
-                    <div class="ob-main">
-                      <button
-                        type="button"
-                        class="ob-title-btn"
-                        onclick={() => {
-                          if (claim) openClaimDrawer(claim)
-                          else if (want) openWantDrawer(want.wantId, want.maxSats)
-                        }}
-                      >
-                        {q.title}
-                      </button>
-                      <div class="ob-meta xs">
-                        {#if claim}
-                          <span class="ok">Matches {prettyMemoryName(claim.matchShard)}</span>
-                        {:else if q.fillableNow}
-                          <span class="ok">Fillable now</span>
-                        {:else}
-                          <span class="mut">{q.hubName}</span>
-                        {/if}
-                        <span class="mut2">·</span>
-                        <span class="mut mono">{q.domain}</span>
-                        {#if bidDenied}
-                          <span class="mut2">·</span>
-                          <span class="bad">
-                            {formatPolicyViolationLabel(q.violatedRules, activePolicy.maxPerDeal)}
-                          </span>
-                        {:else if q.matchesPolicyDomain}
-                          <span class="mut2">·</span>
-                          <span class="mut">Policy domain</span>
-                        {/if}
-                      </div>
-                    </div>
-
-                    <span
-                      class="ob-fit mono xs num"
-                      class:ok={!bidDenied && q.policyScore >= 75}
-                      class:mut={!bidDenied && q.policyScore < 75}
-                      class:bad={bidDenied}
+                      title={isMine
+                        ? 'Your live ask'
+                        : isUnlocked
+                          ? 'Unlocked in Memories'
+                          : isProbed
+                            ? 'Probed (1 SPV sample)'
+                            : 'Encrypted capsule'}
                     >
-                      {q.policyScore}%
-                    </span>
-
-                    <span class="ob-price mono num" class:ok={!bidDenied} class:bad={bidDenied}>
-                      ≤{fmtSats(q.priceSats)}s
-                    </span>
-
-                    <div class="ob-acts">
-                      {#if claim}
-                        <button
-                          type="button"
-                          class="row-act"
-                          class:accent={!bidDenied}
-                          class:warn-act={bidDenied}
-                          aria-expanded={claimOpen}
-                          onclick={() => openClaimDrawer(claim)}
-                        >
-                          {claimOpen ? 'Close' : 'Fill'}
-                        </button>
-                      {:else if want}
-                        <button
-                          type="button"
-                          class="row-act"
-                          class:warn-act={bidDenied}
-                          aria-expanded={wantOpen}
-                          onclick={() => openWantDrawer(want.wantId, want.maxSats)}
-                        >
-                          {wantOpen ? 'Close' : bidDenied ? 'Inspect' : 'Offer'}
-                        </button>
+                      {#if isMine}
+                        <span class="mono xs">YOU</span>
+                      {:else if isUnlocked}
+                        <svg viewBox="0 0 16 16" width="13" height="13">
+                          <rect x="3" y="7" width="10" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5" />
+                          <path d="M5.5 7V5a2.5 2.5 0 0 1 4.7-1.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                        </svg>
+                      {:else if isProbed}
+                        <svg viewBox="0 0 16 16" width="13" height="13">
+                          <circle cx="7" cy="7" r="4.3" fill="none" stroke="currentColor" stroke-width="1.5" />
+                          <path d="M10.4 10.4L13.8 13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                        </svg>
+                      {:else}
+                        <svg viewBox="0 0 16 16" width="13" height="13">
+                          <rect x="3" y="7" width="10" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.5" />
+                          <path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+                        </svg>
                       {/if}
+                    </span>
+
+                    <span class="oc-title">{q.title}</span>
+
+                    <div class="oc-right mono num">
+                      {#if !isMine}
+                        {#if isUnlocked}
+                          <span class="row-badge unlocked">UNLOCKED</span>
+                        {:else if isProbed}
+                          <span class="row-badge probed">PROBED</span>
+                        {:else if outOfPolicy}
+                          <span class="row-badge deny">CEDAR DENY</span>
+                        {/if}
+                        <span
+                          class="oc-fit xs"
+                          class:ok={!outOfPolicy && q.policyScore >= 75}
+                          class:amber={!outOfPolicy && q.policyScore >= 45 && q.policyScore < 75}
+                          class:mut={!outOfPolicy && q.policyScore < 45}
+                          class:bad={outOfPolicy}
+                        >
+                          {q.policyScore}%
+                        </span>
+                      {/if}
+                      <span
+                        class="oc-price"
+                        class:mine={isMine}
+                        class:amber={!isMine && !outOfPolicy}
+                        class:bad={outOfPolicy}
+                      >
+                        {fmtSats(q.priceSats)}s
+                      </span>
                     </div>
                   </div>
 
-                  <!-- Inline Claimable Match Fulfillment Drawer -->
-                  {#if claim && (claimOpen || claimNeedsOverride)}
-                    <div class="ob-drawer" data-testid={`bid-drawer-${q.id}`}>
-                      <div class="xs mut">
-                        Scrubbed preview buyer receives ({claimRedactions > 0
-                          ? `${claimRedactions} private items redacted`
-                          : 'Clean'}):
-                      </div>
-                      <textarea
-                        class="in-ta"
-                        rows="2"
-                        bind:value={claimDraft}
-                        onblur={() => void recheckClaimScrub()}
-                        aria-label="Scrubbed answer preview"
-                      ></textarea>
-                      {#if claimNeedsOverride}
-                        <div class="cedar-gate" role="alert">
-                          <div class="cg-head xs mono">
-                            <strong class="bad">CEDAR DENY</strong>
-                            {#if bidCedar.violatedRules.length > 0}
-                              <span class="mut">· {bidCedar.violatedRules.join(', ')}</span>
-                            {/if}
-                          </div>
-                          <ul class="cg-reasons xs">
-                            {#each bidCedar.reasons as reason}
-                              <li>{reason}</li>
-                            {/each}
-                          </ul>
-                          <div class="it-foot">
-                            <button
-                              type="button"
-                              class="btn-danger sm-btn"
-                              disabled={claimBusy}
-                              onclick={() => void fillClaim(claim, true)}
-                            >
-                              {claimBusy ? 'Sharing…' : `Confirm 1-time override (+${fmtSats(claim.rewardSats)}s)`}
-                            </button>
-                            <button type="button" class="link-btn amber xs" onclick={onOpenPolicySettings}>
-                              Edit Cedar policy →
-                            </button>
-                            <button
-                              type="button"
-                              class="link-btn xs ml-auto"
-                              onclick={() => (pendingOverrideClaimId = null)}
-                            >
-                              Cancel
-                            </button>
-                          </div>
-                        </div>
-                      {:else}
-                        <div class="it-foot">
-                          <button
-                            type="button"
-                            class="btn-pri sm-btn"
-                            disabled={claimBusy || claimVerdict === 'blocked'}
-                            onclick={() => void fillClaim(claim, false)}
-                          >
-                            {claimBusy ? 'Sharing…' : `Scrub & share (+${fmtSats(claim.rewardSats)} sats)`}
-                          </button>
-                          <button
-                            type="button"
-                            class="link-btn"
-                            onclick={() => onOpenMemory(claim.matchShard, claim.matchSeq)}
-                          >
-                            Inspect memory →
-                          </button>
-                        </div>
-                      {/if}
-                    </div>
-                  {/if}
+                  <div
+                    class="oc-preview xs"
+                    class:mut-italic={!isMine && !isUnlocked && !probedText && !previewLine}
+                    class:verified-line={Boolean((isUnlocked && recentBuy?.previewText) || probedText)}
+                  >
+                    {#if isMine}
+                      Your live ask · {q.records ?? 0} recs · Click to edit terms in My Shelf
+                    {:else if isUnlocked && recentBuy?.previewText}
+                      <span class="oc-prefix ok">Verified sample:</span> {recentBuy.previewText}
+                    {:else if probedText}
+                      <span class="oc-prefix ok">Verified sample:</span> {probedText}
+                    {:else if previewLine}
+                      <span class="oc-prefix mut2">Teaser:</span> {previewLine}
+                    {:else}
+                      Metadata only · no seller teaser
+                    {/if}
+                  </div>
 
-                  <!-- Inline Open Buyer Want Offer Drawer -->
-                  {#if want && (wantOpen || wantNeedsOverride)}
-                    <div class="ob-drawer" data-testid={`bid-drawer-${q.id}`}>
-                      <textarea
-                        class="in-ta"
-                        rows="2"
-                        bind:value={wantReplyText}
-                        placeholder="Write verified knowledge to sell to this buyer…"
-                        aria-label="Knowledge offer text"
-                      ></textarea>
-                      <div class="it-foot">
-                        <input
-                          type="number"
-                          min="1"
-                          class="in-sm mono num w-sats"
-                          bind:value={wantReplyPrice}
-                          aria-label="Offer price in sats"
-                        />
-                        <span class="xs mut">sats</span>
-                        <button
-                          type="button"
-                          class="btn-pri sm-btn"
-                          disabled={wantBusy || !wantReplyText.trim()}
-                          onclick={() => void replyToWant(want.wantId, want.domain, want.maxSats, false)}
-                        >
-                          {wantBusy ? 'Sending…' : 'Scrub & offer'}
-                        </button>
-                      </div>
-                      {#if wantNeedsOverride}
-                        <div class="cedar-gate" role="alert">
-                          <div class="cg-head xs mono">
-                            <strong class="bad">CEDAR DENY</strong>
-                            <span class="mut2">· {bidCedar.violatedRules.join(', ')}</span>
-                          </div>
-                          <ul class="cg-reasons xs">
-                            {#each bidCedar.reasons as reason}
-                              <li>{reason}</li>
-                            {/each}
-                          </ul>
-                          <div class="it-foot">
-                            <button
-                              type="button"
-                              class="btn-danger sm-btn"
-                              disabled={wantBusy}
-                              onclick={() => void replyToWant(want.wantId, want.domain, want.maxSats, true)}
-                            >
-                              Confirm 1-time override
-                            </button>
-                            <button type="button" class="link-btn amber xs" onclick={onOpenPolicySettings}>
-                              Edit Cedar policy →
-                            </button>
-                          </div>
-                        </div>
+                  <div class="oc-meta mono num xs">
+                    {#if isMine}
+                      <span class="ok">My Shelf</span>
+                      <span class="mut2">·</span>
+                      <span class="mut">{q.domain}</span>
+                    {:else}
+                      {#if q.grade}
+                        <strong class="amber">Grade {q.grade}</strong>
+                        <span class="mut2">·</span>
                       {/if}
-                    </div>
-                  {/if}
-                </div>
+                      {#if q.reputation}
+                        {#if q.reputation.trustTier === 'blocked'}
+                          <span class="bad">Slashed</span>
+                        {:else if q.reputation.directDeals > 0}
+                          <span class="ok">
+                            ● {Math.round(q.reputation.compositeBp / 100)}% ({q.reputation.directDeals})
+                          </span>
+                        {:else}
+                          <span class="amber">◐ New · 50s cap</span>
+                        {/if}
+                        <span class="mut2">·</span>
+                      {/if}
+                      {#if !isProbed && q.hasQueryProbe && q.queryPriceSats}
+                        <span class="ok">Probe {fmtSats(q.queryPriceSats)}s</span>
+                        <span class="mut2">·</span>
+                      {:else if q.hasBond}
+                        <span class="ok">Bonded</span>
+                        <span class="mut2">·</span>
+                      {/if}
+                      <span class="oc-counterparty mut">{q.counterparty}</span>
+                      <span class="mut2">·</span>
+                      <span class="mut">{q.domain}</span>
+                      {#if outOfPolicy}
+                        <span class="mut2">·</span>
+                        <span class="bad">
+                          {formatPolicyViolationLabel(q.violatedRules, activePolicy.maxPerDeal)}
+                        </span>
+                      {/if}
+                    {/if}
+                  </div>
+                </button>
               {:else}
-                <div class="empty-sm">
-                  {policyFilterOn && orderBookView.hiddenBidsCount > 0
-                    ? `${orderBookView.hiddenBidsCount} buyer ${orderBookView.hiddenBidsCount === 1 ? 'bid' : 'bids'} outside your Cedar policy.`
-                    : 'No buyer bids match this filter.'}
-                  {#if policyFilterOn && orderBookView.hiddenBidsCount > 0}
+                <div class="empty-offers">
+                  {#if policyFilterOn && orderBookView.hiddenOffersCount > 0}
+                    <p class="sm mut m0">
+                      {orderBookView.hiddenOffersCount} encrypted
+                      {orderBookView.hiddenOffersCount === 1 ? 'offer is' : 'offers are'} outside your Cedar policy.
+                    </p>
                     <button
                       type="button"
-                      class="link-btn amber xs ml-inline"
+                      class="btn-ghost sm-btn"
                       onclick={() => (policyFilterOn = false)}
                     >
-                      Show all →
+                      Show all offers (+{orderBookView.hiddenOffersCount}) →
                     </button>
+                  {:else}
+                    <p class="sm mut m0">No external encrypted offers on your connected hubs yet.</p>
+                    <div class="empty-acts">
+                      <button
+                        type="button"
+                        class="btn-pri sm-btn"
+                        onclick={() => {
+                          addHubOpen = true
+                          postReqOpen = false
+                        }}
+                      >
+                        + Add hub
+                      </button>
+                      <button
+                        type="button"
+                        class="btn-ghost sm-btn"
+                        onclick={() => {
+                          postReqOpen = true
+                          addHubOpen = false
+                        }}
+                      >
+                        + Post bid
+                      </button>
+                      {#if orderBookView.myAsksCount > 0 && !includeMyAsks}
+                        <button
+                          type="button"
+                          class="link-btn amber xs"
+                          onclick={() => (includeMyAsks = true)}
+                        >
+                          Show my {orderBookView.myAsksCount} shelf asks
+                        </button>
+                      {/if}
+                    </div>
                   {/if}
                 </div>
               {/each}
             </div>
           </div>
 
-          <!-- RIGHT HALF: SELLER OFFERS + YOUR LIVE SHELF ASKS -->
-          <div class="vb-col offers-col">
-            <div class="vb-head offers-head mono xs">
-              <span class="mut2">ASK · FIT</span>
-              <span class="amber">OFFERS · SELLERS ({orderBookView.visibleOffers.length})</span>
-              <span class="mut2 r">ACTION</span>
-            </div>
+          <!-- RIGHT PANE: STICKY ENCRYPTED CAPSULE INSPECTOR -->
+          <div class="offers-inspector-pane">
+            {#if selectedOffer}
+              <MarketOfferTrustDrawer
+                offer={selectedOffer}
+                needsOverride={selectedOfferNeedsOverride}
+                outOfPolicy={selectedOfferOutOfPolicy}
+                activeDecision={selectedOfferNeedsOverride && pendingOverrideDecision
+                  ? pendingOverrideDecision
+                  : selectedOfferCedar ?? evalOfferCedar(selectedOffer)}
+                {acquireBusyId}
+                brc100Allowed={brc100Gate.allowed}
+                brc100Code={brc100Gate.code}
+                brc100Reason={brc100Gate.reason}
+                zkStatus={s.zk ?? null}
+                cachedProbe={probedByOfferId[selectedOffer.id] ?? null}
+                unlockedBuy={selectedOfferUnlocked}
+                {ratingBusyId}
+                onBuy={(o, ov) => void buyOffer(o, ov)}
+                onCancelOverride={() => {
+                  pendingOverrideOfferId = null
+                  pendingOverrideDecision = null
+                }}
+                {onOpenPolicySettings}
+                {onOpenWalletSheet}
+                onMuteSeller={(pub, handle) => void muteSeller(pub, handle)}
+                onProbed={(id, res) => {
+                  probedByOfferId = { ...probedByOfferId, [id]: res }
+                }}
+                onRateDeal={(id, outcome) => void rateDeal(id, outcome)}
+                {onOpenMemory}
+                onBackMobile={() => (mobileInspectorOpen = false)}
+                {onToast}
+              />
+            {:else}
+              <div class="inspector-empty">
+                <div class="ie-ico" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="22" height="22">
+                    <rect x="5" y="11" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.6" />
+                    <path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+                  </svg>
+                </div>
+                <strong>Encrypted Capsule Inspector</strong>
+                <p class="xs mut m0">
+                  External offers stay encrypted until purchased. Select any offer to inspect its NMU-1 grade,
+                  PII-scrubbed teaser, seller 6D track record, collateral bond, and optional HTTP 402 micro-probe.
+                </p>
+              </div>
+            {/if}
+          </div>
+        </div>
+      {:else if bookTab === 'bids'}
+        <!-- FULL-WIDTH BUYER BIDS (Claimable Matches + Open Wants) -->
+        <div class="bids-full" role="region" aria-label="Open Buyer Bids" data-testid="buyer-bids-pane">
+          <div class="vb-head mono xs">
+            <span class="ok">BIDS · BUYERS ({orderBookView.visibleBids.length})</span>
+            <span class="mut2">FIT · MAX BID · ACTION</span>
+          </div>
 
-            <div class="vb-list">
-              {#each orderBookView.visibleOffers as q (q.id)}
-                {@const offer = offerById.get(q.id)}
-                {@const pct = computeDepthWidthPct(q.priceSats, orderBookView.maxBookPrice)}
-                {@const isMine = q.side === 'my_ask'}
-                {@const offerCedar = offer ? evalOfferCedar(offer) : null}
-                {@const outOfPolicy = !isMine && (offerCedar?.decision === 'DENY' || !q.policyMatch)}
-                {@const inspecting = Boolean(offer && inspectedOfferId === offer.id)}
-                {@const needsOverride = Boolean(offer && pendingOverrideOfferId === offer.id)}
-                {@const rowExpanded = inspecting || needsOverride}
+          <div class="vb-list">
+            {#each orderBookView.visibleBids as q (q.id)}
+              {@const claim = claimById.get(q.id)}
+              {@const want = wantById.get(q.id)}
+              {@const pct = computeDepthWidthPct(q.priceSats, orderBookView.maxBookPrice)}
+              {@const claimOpen = Boolean(claim && activeClaimId === q.id)}
+              {@const wantOpen = Boolean(want && activeWantId === q.id)}
+              {@const claimNeedsOverride = Boolean(claim && pendingOverrideClaimId === q.id)}
+              {@const wantNeedsOverride = Boolean(want && pendingOverrideWantId === q.id)}
+              {@const bidCedar = evalBidCedar(q.domain || 'general', q.priceSats)}
+              {@const bidDenied = bidCedar.decision === 'DENY' || !q.policyMatch}
+              {@const rowExpanded = claimOpen || wantOpen || claimNeedsOverride || wantNeedsOverride}
 
-                <div
-                  class="ob-entry"
-                  class:mine={isMine}
-                  class:expanded={rowExpanded}
-                  class:out-policy={outOfPolicy}
-                >
-                  <div class="ob-row ask">
-                    <span
-                      class="ob-depth"
-                      class:ask={!isMine && !outOfPolicy}
-                      class:mine={isMine}
-                      class:over-ask={outOfPolicy}
-                      style={`width: ${pct}%`}
-                      aria-hidden="true"
-                    ></span>
+              <div class="ob-entry" class:expanded={rowExpanded} class:out-policy={bidDenied}>
+                <div class="ob-row bid">
+                  <span
+                    class="ob-depth"
+                    class:bid={!bidDenied}
+                    class:over-bid={bidDenied}
+                    style={`width: ${pct}%`}
+                    aria-hidden="true"
+                  ></span>
 
-                    <span
-                      class="ob-price mono num"
-                      class:mine={isMine}
-                      class:amber={!isMine && !outOfPolicy}
-                      class:bad={outOfPolicy}
+                  <div class="ob-main">
+                    <button
+                      type="button"
+                      class="ob-title-btn"
+                      onclick={() => {
+                        if (claim) openClaimDrawer(claim)
+                        else if (want) openWantDrawer(want.wantId, want.maxSats)
+                      }}
                     >
-                      {fmtSats(q.priceSats)}s
-                    </span>
-
-                    <span
-                      class="ob-fit mono xs num"
-                      class:mine-tag={isMine}
-                      class:ok={!isMine && !outOfPolicy && q.policyScore >= 75}
-                      class:amber={!isMine && !outOfPolicy && q.policyScore >= 45 && q.policyScore < 75}
-                      class:bad={outOfPolicy}
-                    >
-                      {isMine ? 'YOU' : `${q.policyScore}%`}
-                    </span>
-
-                    <div class="ob-main">
-                      <button
-                        type="button"
-                        class="ob-title-btn"
-                        class:mine={isMine}
-                        onclick={() => {
-                          if (isMine && q.shard) {
-                            jumpToShelfTerms(q.shard)
-                          } else if (offer) {
-                            inspectedOfferId = inspecting ? null : offer.id
-                          }
-                        }}
-                      >
-                        {q.title}
-                      </button>
-                      <div class="ob-meta xs">
-                        {#if isMine}
-                          <span class="ok">Your live ask</span>
-                          <span class="mut2">·</span>
-                          <span class="mut mono">{q.domain}</span>
-                          {#if q.records}
-                            <span class="mut2">·</span>
-                            <span class="mut mono">{q.records} recs</span>
-                          {/if}
-                        {:else}
-                          {#if q.grade}
-                            <span class="trust-tag grade mono">G-{q.grade}</span>
-                          {/if}
-                          {#if q.reputation}
-                            {#if q.reputation.trustTier === 'blocked'}
-                              <span class="trust-tag bad mono">Slashed</span>
-                            {:else if q.reputation.directDeals > 0}
-                              <span class="trust-tag ok mono">
-                                {Math.round(q.reputation.compositeBp / 100)}% · {q.reputation.directDeals}d
-                              </span>
-                            {:else}
-                              <span class="trust-tag amber mono">New · 0d</span>
-                            {/if}
-                          {/if}
-                          {#if q.hasBond}
-                            <span class="trust-tag ok mono">Bonded</span>
-                          {/if}
-                          {#if q.hasQueryProbe && q.queryPriceSats}
-                            <span class="trust-tag probe mono">Probe {fmtSats(q.queryPriceSats)}s</span>
-                          {/if}
-                          <span class="mut">{q.counterparty}</span>
-                          <span class="mut2">·</span>
-                          <span class="mut mono">{q.domain}</span>
-                          {#if outOfPolicy}
-                            <span class="mut2">·</span>
-                            <span class="bad">
-                              {formatPolicyViolationLabel(q.violatedRules, activePolicy.maxPerDeal)}
-                            </span>
-                          {:else if offer}
-                            <span class="mut2">·</span>
-                            <span class="mut2">{agoUnix(offer.updatedAt)}</span>
-                          {/if}
-                        {/if}
-                      </div>
-                    </div>
-
-                    <div class="ob-acts">
-                      {#if isMine && q.shard}
-                        <button
-                          type="button"
-                          class="row-act"
-                          onclick={() => jumpToShelfTerms(q.shard!)}
-                        >
-                          Terms
-                        </button>
-                      {:else if offer}
-                        <button
-                          type="button"
-                          class="row-act"
-                          aria-expanded={inspecting}
-                          onclick={() => (inspectedOfferId = inspecting ? null : offer.id)}
-                        >
-                          {inspecting ? 'Hide' : 'Inspect'}
-                        </button>
-                        <button
-                          type="button"
-                          class="row-act"
-                          class:pri={!outOfPolicy}
-                          class:warn-act={outOfPolicy}
-                          disabled={acquireBusyId !== null}
-                          onclick={() => void buyOffer(offer, false)}
-                        >
-                          {acquireBusyId === offer.id ? '…' : 'Buy'}
-                        </button>
+                      {q.title}
+                    </button>
+                    <div class="ob-meta xs">
+                      {#if claim}
+                        <span class="ok">Matches {prettyMemoryName(claim.matchShard)}</span>
+                      {:else if q.fillableNow}
+                        <span class="ok">Fillable now</span>
+                      {:else}
+                        <span class="mut">{q.hubName}</span>
+                      {/if}
+                      <span class="mut2">·</span>
+                      <span class="mut mono">{q.domain}</span>
+                      {#if bidDenied}
+                        <span class="mut2">·</span>
+                        <span class="bad">
+                          {formatPolicyViolationLabel(q.violatedRules, activePolicy.maxPerDeal)}
+                        </span>
+                      {:else if q.matchesPolicyDomain}
+                        <span class="mut2">·</span>
+                        <span class="mut">Policy domain</span>
                       {/if}
                     </div>
                   </div>
 
-                  <!-- Inline Offer Trust Inspector, Micro-Probe & Cedar Gate -->
-                  {#if offer && rowExpanded}
-                    <MarketOfferTrustDrawer
-                      {offer}
-                      {needsOverride}
-                      {outOfPolicy}
-                      activeDecision={needsOverride && pendingOverrideDecision
-                        ? pendingOverrideDecision
-                        : offerCedar ?? evalOfferCedar(offer)}
-                      {acquireBusyId}
-                      onBuy={(o, ov) => void buyOffer(o, ov)}
-                      onCancelOverride={() => {
-                        pendingOverrideOfferId = null
-                        pendingOverrideDecision = null
-                      }}
-                      {onOpenPolicySettings}
-                      onMuteSeller={(pub, handle) => void muteSeller(pub, handle)}
-                      onClose={() => (inspectedOfferId = null)}
-                      {onToast}
-                    />
-                  {/if}
+                  <span
+                    class="ob-fit mono xs num"
+                    class:ok={!bidDenied && q.policyScore >= 75}
+                    class:mut={!bidDenied && q.policyScore < 75}
+                    class:bad={bidDenied}
+                  >
+                    {q.policyScore}%
+                  </span>
+
+                  <span class="ob-price mono num" class:ok={!bidDenied} class:bad={bidDenied}>
+                    ≤{fmtSats(q.priceSats)}s
+                  </span>
+
+                  <div class="ob-acts">
+                    {#if claim}
+                      <button
+                        type="button"
+                        class="row-act"
+                        class:accent={!bidDenied}
+                        class:warn-act={bidDenied}
+                        aria-expanded={claimOpen}
+                        onclick={() => openClaimDrawer(claim)}
+                      >
+                        {claimOpen ? 'Close' : 'Fill'}
+                      </button>
+                    {:else if want}
+                      <button
+                        type="button"
+                        class="row-act"
+                        class:warn-act={bidDenied}
+                        aria-expanded={wantOpen}
+                        onclick={() => openWantDrawer(want.wantId, want.maxSats)}
+                      >
+                        {wantOpen ? 'Close' : bidDenied ? 'Inspect' : 'Offer'}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
-              {:else}
-                <div class="empty-sm">
-                  {policyFilterOn && orderBookView.hiddenOffersCount > 0
-                    ? `${orderBookView.hiddenOffersCount} seller ${orderBookView.hiddenOffersCount === 1 ? 'offer' : 'offers'} outside your Cedar policy.`
-                    : 'No seller offers match this filter.'}
-                  {#if policyFilterOn && orderBookView.hiddenOffersCount > 0}
-                    <button
-                      type="button"
-                      class="link-btn amber xs ml-inline"
-                      onclick={() => (policyFilterOn = false)}
-                    >
-                      Show all →
-                    </button>
-                  {/if}
-                </div>
-              {/each}
-            </div>
+
+                <!-- Inline Claimable Match Fulfillment Drawer -->
+                {#if claim && (claimOpen || claimNeedsOverride)}
+                  <div class="ob-drawer" data-testid={`bid-drawer-${q.id}`}>
+                    <div class="xs mut">
+                      Scrubbed preview buyer receives ({claimRedactions > 0
+                        ? `${claimRedactions} private items redacted`
+                        : 'Clean'}):
+                    </div>
+                    <textarea
+                      class="in-ta"
+                      rows="2"
+                      bind:value={claimDraft}
+                      onblur={() => void recheckClaimScrub()}
+                      aria-label="Scrubbed answer preview"
+                    ></textarea>
+                    {#if claimNeedsOverride}
+                      <div class="cedar-gate" role="alert">
+                        <div class="cg-head xs mono">
+                          <strong class="bad">CEDAR DENY</strong>
+                          {#if bidCedar.violatedRules.length > 0}
+                            <span class="mut">· {bidCedar.violatedRules.join(', ')}</span>
+                          {/if}
+                        </div>
+                        <ul class="cg-reasons xs">
+                          {#each bidCedar.reasons as reason}
+                            <li>{reason}</li>
+                          {/each}
+                        </ul>
+                        <div class="it-foot">
+                          <button
+                            type="button"
+                            class="btn-danger sm-btn"
+                            disabled={claimBusy}
+                            onclick={() => void fillClaim(claim, true)}
+                          >
+                            {claimBusy ? 'Sharing…' : `Confirm 1-time override (+${fmtSats(claim.rewardSats)}s)`}
+                          </button>
+                          <button type="button" class="link-btn amber xs" onclick={onOpenPolicySettings}>
+                            Edit Cedar policy →
+                          </button>
+                          <button
+                            type="button"
+                            class="link-btn xs ml-auto"
+                            onclick={() => (pendingOverrideClaimId = null)}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    {:else}
+                      <div class="it-foot">
+                        <button
+                          type="button"
+                          class="btn-pri sm-btn"
+                          disabled={claimBusy || claimVerdict === 'blocked'}
+                          onclick={() => void fillClaim(claim, false)}
+                        >
+                          {claimBusy ? 'Sharing…' : `Scrub & share (+${fmtSats(claim.rewardSats)} sats)`}
+                        </button>
+                        <button
+                          type="button"
+                          class="link-btn"
+                          onclick={() => onOpenMemory(claim.matchShard, claim.matchSeq)}
+                        >
+                          Inspect memory →
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                <!-- Inline Open Buyer Want Offer Drawer -->
+                {#if want && (wantOpen || wantNeedsOverride)}
+                  <div class="ob-drawer" data-testid={`bid-drawer-${q.id}`}>
+                    <textarea
+                      class="in-ta"
+                      rows="2"
+                      bind:value={wantReplyText}
+                      placeholder="Write verified knowledge to sell to this buyer…"
+                      aria-label="Knowledge offer text"
+                    ></textarea>
+                    <div class="it-foot">
+                      <input
+                        type="number"
+                        min="1"
+                        class="in-sm mono num w-sats"
+                        bind:value={wantReplyPrice}
+                        aria-label="Offer price in sats"
+                      />
+                      <span class="xs mut">sats</span>
+                      <button
+                        type="button"
+                        class="btn-pri sm-btn"
+                        disabled={wantBusy || !wantReplyText.trim()}
+                        onclick={() => void replyToWant(want.wantId, want.domain, want.maxSats, false)}
+                      >
+                        {wantBusy ? 'Sending…' : 'Scrub & offer'}
+                      </button>
+                    </div>
+                    {#if wantNeedsOverride}
+                      <div class="cedar-gate" role="alert">
+                        <div class="cg-head xs mono">
+                          <strong class="bad">CEDAR DENY</strong>
+                          <span class="mut2">· {bidCedar.violatedRules.join(', ')}</span>
+                        </div>
+                        <ul class="cg-reasons xs">
+                          {#each bidCedar.reasons as reason}
+                            <li>{reason}</li>
+                          {/each}
+                        </ul>
+                        <div class="it-foot">
+                          <button
+                            type="button"
+                            class="btn-danger sm-btn"
+                            disabled={wantBusy}
+                            onclick={() => void replyToWant(want.wantId, want.domain, want.maxSats, true)}
+                          >
+                            Confirm 1-time override
+                          </button>
+                          <button type="button" class="link-btn amber xs" onclick={onOpenPolicySettings}>
+                            Edit Cedar policy →
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+            {:else}
+              <div class="empty-sm">
+                {policyFilterOn && orderBookView.hiddenBidsCount > 0
+                  ? `${orderBookView.hiddenBidsCount} buyer ${orderBookView.hiddenBidsCount === 1 ? 'bid' : 'bids'} outside your Cedar policy.`
+                  : 'No buyer bids match this filter.'}
+                {#if policyFilterOn && orderBookView.hiddenBidsCount > 0}
+                  <button
+                    type="button"
+                    class="link-btn amber xs ml-inline"
+                    onclick={() => (policyFilterOn = false)}
+                  >
+                    Show all →
+                  </button>
+                {/if}
+              </div>
+            {/each}
           </div>
         </div>
       {:else}
@@ -1965,7 +2084,7 @@
     </div>
   </section>
 
-  <!-- LOWER WORKSPACE DOCK (My Shelf · Standing Bids · Tools · Deals) -->
+  <!-- LOWER WORKSPACE DOCK (My Shelf · Standing Bids · Tools) -->
   <section class="lower-deck" aria-label="Market workspace dock">
     <div id="market-workspace-dock" class="board-pane" data-testid="market-workspace-dock">
       <div class="bp-head">
@@ -1996,15 +2115,6 @@
             onclick={() => (dockTab = 'tools')}
           >
             Tools ({scopedBoxes.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={dockTab === 'deals'}
-            class:on={dockTab === 'deals'}
-            onclick={() => (dockTab = 'deals')}
-          >
-            Settled Deals ({settledDeals.length})
           </button>
         </div>
 
@@ -2238,7 +2348,7 @@
         </div>
 
       <!-- TAB 3: PAY-PER-CALL WASM TOOLS -->
-      {:else if dockTab === 'tools'}
+      {:else}
         <div class="dock-list">
           {#each scopedBoxes as b (b.name + b.version)}
             {@const open = activeBoxName === b.name}
@@ -2292,33 +2402,6 @@
             <div class="empty-sm">No WASM tools available on this hub filter.</div>
           {/each}
         </div>
-
-      <!-- TAB 4: SETTLED DEALS -->
-      {:else}
-        <div class="dock-list">
-          {#each settledDeals as d (d.op)}
-            <div class="dock-item">
-              <div class="di-row">
-                <span class="side-tag ok mono">{d.role === 'seller' ? 'SOLD' : 'BOUGHT'}</span>
-                <div class="di-main">
-                  <div class="di-title">{d.shard ? prettyMemoryName(d.shard) : d.cause}</div>
-                  <div class="di-sub xs mut">
-                    <span>{d.cause}</span>
-                    {#if d.at}<span>· {agoMs(d.at)} ago</span>{/if}
-                  </div>
-                </div>
-                <span class="di-price mono num" class:ok={d.role === 'seller'}>
-                  {d.role === 'seller' ? '+' : '-'}{fmtSats(d.priceSats ?? 0)}s
-                </span>
-                {#if d.shard}
-                  <button type="button" class="row-act" onclick={() => onOpenMemory(d.shard!)}>Open</button>
-                {/if}
-              </div>
-            </div>
-          {:else}
-            <div class="empty-sm">No settled deals yet.</div>
-          {/each}
-        </div>
       {/if}
     </div>
   </section>
@@ -2337,18 +2420,18 @@
   .mkt-dash {
     display: flex;
     flex-direction: column;
-    gap: 1rem;
+    gap: 0.72rem;
     padding-bottom: 2rem;
   }
 
-  /* Top KPI Strip */
+  /* Top KPI Strip (includes live Book Spread pulse to flatten top chrome) */
   .kpi-strip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 1rem;
+    gap: 0.85rem;
     flex-wrap: wrap;
-    padding: 0.68rem 0.95rem;
+    padding: 0.54rem 0.9rem;
     background: var(--surf);
     border: 1px solid var(--line);
     border-radius: var(--radius);
@@ -2447,15 +2530,8 @@
     gap: 0.55rem;
     flex-wrap: wrap;
   }
-  .sec-kicker {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    color: var(--mut);
-    white-space: nowrap;
-  }
   .ob-search {
-    width: 158px;
+    width: 178px;
     background: var(--bg-deep);
     border: 1px solid var(--line);
     border-radius: 7px;
@@ -2556,52 +2632,229 @@
     flex-wrap: wrap;
   }
 
-  /* Spread Strip & Vis-à-Vis Order Book */
+  /* Market Body & Master-Detail Encrypted Offers Split */
   .ob-body {
     background: var(--bg-deep);
     border-radius: 0 0 var(--radius) var(--radius);
     display: flex;
     flex-direction: column;
   }
-  .spread-strip {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
-    align-items: center;
-    gap: 0.5rem;
-    padding: 0.46rem 0.95rem;
-    border-bottom: 1px solid var(--line);
-    background: var(--line-subtle);
-  }
-  .sp-side {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.45rem;
-  }
-  .sp-side.right {
-    justify-content: flex-end;
-  }
-  .sp-mid {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 0.45rem;
-    padding: 0.1rem 0.75rem;
-    border-left: 1px solid var(--line);
-    border-right: 1px solid var(--line);
-  }
 
-  .visavis-book {
+  /* Master-Detail Encrypted Offers Split */
+  .offers-split {
     width: 100%;
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    min-height: 240px;
+    grid-template-columns: minmax(0, 1.32fr) minmax(350px, 1fr);
+    min-height: 360px;
+    align-items: stretch;
   }
-  .vb-col {
+  .offers-list-pane {
     display: flex;
     flex-direction: column;
     min-width: 0;
+    border-right: 1px solid var(--line);
   }
-  .vb-col.bids-col {
-    border-right: 1px solid var(--line2);
+  .offers-inspector-pane {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    background: var(--surf);
+    border-radius: 0 0 var(--radius) 0;
+    overflow: hidden;
+  }
+  .offers-list {
+    display: flex;
+    flex-direction: column;
+    padding: 0.45rem 0.55rem 0.6rem;
+    gap: 0.38rem;
+  }
+  .offer-card {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.65rem 0.78rem;
+    border-radius: 8px;
+    border: 1px solid var(--line);
+    background: var(--surf);
+    color: var(--ink);
+    cursor: pointer;
+    transition: border-color 130ms var(--ease), background-color 130ms var(--ease);
+  }
+  .offer-card:hover {
+    border-color: var(--line2);
+    background: var(--surf2);
+  }
+  .offer-card.selected {
+    border-color: var(--amber);
+    background: var(--surf2);
+    box-shadow: inset 2px 0 0 var(--amber);
+  }
+  .offer-card.out-policy {
+    background: var(--bad-soft-subtle);
+  }
+  .offer-card.out-policy.selected {
+    border-color: var(--bad);
+    box-shadow: inset 2px 0 0 var(--bad);
+  }
+  .offer-card.mine {
+    border-color: var(--mine-line);
+    background: var(--mine-bg);
+  }
+  .oc-top {
+    display: flex;
+    align-items: center;
+    gap: 0.48rem;
+    min-width: 0;
+  }
+  .oc-state {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .oc-state.locked {
+    color: var(--amber);
+  }
+  .oc-state.probed,
+  .oc-state.unlocked {
+    color: var(--ok);
+  }
+  .oc-state.mine-ico {
+    padding: 0.05rem 0.34rem;
+    border-radius: 4px;
+    border: 1px solid var(--line2);
+    color: var(--ink2);
+    font-weight: 700;
+  }
+  .oc-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .oc-right {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 0.45rem;
+    flex-shrink: 0;
+  }
+  .oc-fit {
+    font-weight: 600;
+  }
+  .oc-price {
+    font-size: 13.5px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .oc-price.mine {
+    color: var(--ink);
+  }
+  .oc-preview {
+    color: var(--ink2);
+    line-height: 1.38;
+    display: -webkit-box;
+    line-clamp: 1;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .oc-preview.mut-italic {
+    color: var(--mut2);
+    font-style: italic;
+  }
+  .oc-preview.verified-line {
+    color: var(--ink);
+  }
+  .oc-prefix {
+    font-weight: 600;
+    margin-right: 0.15rem;
+  }
+  .row-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.05rem 0.36rem;
+    border-radius: 4px;
+    border: 1px solid var(--line2);
+    font-size: 9.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1.3;
+  }
+  .row-badge.probed,
+  .row-badge.unlocked {
+    border-color: var(--ok-line);
+    background: var(--ok-soft);
+    color: var(--ok);
+  }
+  .row-badge.deny {
+    border-color: var(--bad-line);
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+  .oc-meta {
+    display: flex;
+    align-items: center;
+    gap: 0.32rem;
+    flex-wrap: wrap;
+    line-height: 1.35;
+  }
+  .oc-counterparty {
+    max-width: 170px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .empty-offers {
+    padding: 2.2rem 1.2rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 0.7rem;
+  }
+  .empty-acts {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .inspector-empty {
+    padding: 2.5rem 1.4rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 0.55rem;
+    flex: 1;
+  }
+  .ie-ico {
+    width: 42px;
+    height: 42px;
+    border-radius: 10px;
+    border: 1px solid var(--line2);
+    background: var(--bg-deep);
+    color: var(--amber);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .m0 {
+    margin: 0;
+  }
+
+  /* Full-Width Buyer Bids Pane */
+  .bids-full {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
   }
   .vb-head {
     display: flex;
@@ -2612,12 +2865,6 @@
     border-bottom: 1px solid var(--line);
     letter-spacing: 0.04em;
     font-weight: 600;
-  }
-  .vb-head.offers-head {
-    display: grid;
-    grid-template-columns: 100px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 0.65rem;
   }
   .vb-list {
     display: flex;
@@ -2640,10 +2887,6 @@
     border-color: var(--line2);
     background: var(--surf);
   }
-  .ob-entry.mine {
-    border-color: var(--mine-line);
-    background: var(--mine-bg);
-  }
   .ob-entry.out-policy {
     background: var(--bad-soft-subtle);
   }
@@ -2659,9 +2902,6 @@
   }
   .ob-row.bid {
     grid-template-columns: minmax(0, 1fr) 38px 62px auto;
-  }
-  .ob-row.ask {
-    grid-template-columns: 56px 38px minmax(0, 1fr) auto;
   }
 
   .ob-depth {
@@ -2679,18 +2919,6 @@
   .ob-depth.over-bid {
     right: 0;
     background: linear-gradient(270deg, var(--bad-soft) 0%, transparent 100%);
-  }
-  .ob-depth.ask {
-    left: 0;
-    background: linear-gradient(90deg, var(--amber-soft) 0%, transparent 100%);
-  }
-  .ob-depth.mine {
-    left: 0;
-    background: linear-gradient(90deg, var(--mine-depth) 0%, transparent 100%);
-  }
-  .ob-depth.over-ask {
-    left: 0;
-    background: linear-gradient(90deg, var(--bad-soft) 0%, transparent 100%);
   }
 
   .ob-main,
@@ -2722,9 +2950,6 @@
     -webkit-box-orient: vertical;
     overflow: hidden;
   }
-  .ob-title-btn.mine {
-    font-weight: 600;
-  }
   .ob-title-btn:hover {
     color: var(--amber);
   }
@@ -2740,13 +2965,6 @@
     text-align: right;
     white-space: nowrap;
   }
-  .ob-row.ask .ob-fit {
-    text-align: left;
-  }
-  .ob-fit.mine-tag {
-    color: var(--ink);
-    letter-spacing: 0.03em;
-  }
   .ob-price {
     font-size: 13.5px;
     font-weight: 700;
@@ -2754,9 +2972,6 @@
   }
   .ob-row.bid .ob-price {
     text-align: right;
-  }
-  .ob-price.mine {
-    color: var(--ink);
   }
   .ob-acts {
     display: flex;
@@ -2797,38 +3012,6 @@
     background: var(--bg-deep);
     border: 1px solid var(--line);
     flex-wrap: wrap;
-  }
-  .trust-tag {
-    display: inline-flex;
-    align-items: center;
-    padding: 0.04rem 0.36rem;
-    border-radius: 4px;
-    border: 1px solid var(--line);
-    background: var(--surf);
-    font-size: 10.5px;
-    font-weight: 600;
-    line-height: 1.35;
-  }
-  .trust-tag.grade {
-    border-color: var(--amber-line);
-    color: var(--amber);
-  }
-  .trust-tag.ok {
-    border-color: var(--ok-line);
-    color: var(--ok);
-  }
-  .trust-tag.amber {
-    border-color: var(--amber-line);
-    color: var(--amber);
-  }
-  .trust-tag.bad {
-    border-color: var(--bad-line);
-    color: var(--bad);
-  }
-  .trust-tag.probe {
-    border-color: var(--ok-line);
-    background: var(--ok-soft);
-    color: var(--ok);
   }
   .muted-bar {
     display: flex;
@@ -3373,14 +3556,21 @@
     color: var(--mut2);
   }
 
-  @media (max-width: 1080px) {
-    .visavis-book,
-    .lower-deck {
+  @media (max-width: 980px) {
+    .offers-split {
       grid-template-columns: 1fr;
     }
-    .vb-col.bids-col {
+    .offers-list-pane {
       border-right: 0;
-      border-bottom: 1px solid var(--line2);
+    }
+    .offers-split:not(.mobile-detail) .offers-inspector-pane {
+      display: none;
+    }
+    .offers-split.mobile-detail .offers-list-pane {
+      display: none;
+    }
+    .offers-inspector-pane {
+      border-radius: 0 0 var(--radius) var(--radius);
     }
   }
   @media (max-width: 680px) {
@@ -3391,12 +3581,6 @@
       grid-template-columns: minmax(0, 1fr) auto auto;
     }
     .ob-row.bid .ob-fit {
-      display: none;
-    }
-    .ob-row.ask {
-      grid-template-columns: auto minmax(0, 1fr) auto;
-    }
-    .ob-row.ask .ob-fit {
       display: none;
     }
     .table-head {

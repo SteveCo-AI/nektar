@@ -77,7 +77,7 @@ function agoSec(sec: number): string {
   return `${Math.floor(h / 24)}d`
 }
 
-export function agoMs(ms: number | null | undefined): string {
+function agoMs(ms: number | null | undefined): string {
   if (!ms) return ''
   const sec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
   return agoSec(sec)

@@ -4,12 +4,16 @@ interface OrderBookFilterOptions {
   selectedHub: string
   policyFilterOn: boolean
   searchQuery: string
+  includeMyAsks?: boolean
+  extraSearchText?: (q: MarketQuoteEntry) => string
   limit?: number
 }
 
 interface OrderBookView {
   visibleBids: MarketQuoteEntry[]
   visibleOffers: MarketQuoteEntry[]
+  externalOffersCount: number
+  myAsksCount: number
   hiddenBidsCount: number
   hiddenOffersCount: number
   hiddenTotalCount: number
@@ -20,9 +24,14 @@ interface OrderBookView {
   maxBookPrice: number
 }
 
-function matchesSearch(q: MarketQuoteEntry, query: string): boolean {
+function matchesSearch(
+  q: MarketQuoteEntry,
+  query: string,
+  extraSearchText?: (entry: MarketQuoteEntry) => string
+): boolean {
   if (!query) return true
-  const haystack = `${q.title} ${q.domain} ${q.hubName} ${q.counterparty} ${(q.policyReasons ?? []).join(' ')}`.toLowerCase()
+  const extra = extraSearchText ? extraSearchText(q) : ''
+  const haystack = `${q.title} ${q.domain} ${q.hubName} ${q.counterparty} ${(q.policyReasons ?? []).join(' ')} ${extra}`.toLowerCase()
   return haystack.includes(query)
 }
 
@@ -33,29 +42,35 @@ export function computeOrderBookView(
 ): OrderBookView {
   const query = opts.searchQuery.trim().toLowerCase()
   const limit = opts.limit ?? 12
+  const includeMyAsks = opts.includeMyAsks ?? false
 
   const scopedBids = rawBids.filter((q) => {
     if (opts.selectedHub !== 'all' && q.hubUrl !== opts.selectedHub) return false
-    return matchesSearch(q, query)
+    return matchesSearch(q, query, opts.extraSearchText)
   })
 
   const scopedOffers = rawOffers.filter((q) => {
     if (opts.selectedHub !== 'all' && q.side !== 'my_ask' && q.hubUrl !== opts.selectedHub) return false
-    return matchesSearch(q, query)
+    return matchesSearch(q, query, opts.extraSearchText)
   })
 
+  const externalScoped = scopedOffers.filter((q) => q.side !== 'my_ask')
+  const myAsksScoped = scopedOffers.filter((q) => q.side === 'my_ask')
+  const myAsksCount = myAsksScoped.length
+
   const hiddenBidsCount = scopedBids.filter((q) => !q.policyMatch).length
-  const hiddenOffersCount = scopedOffers.filter((q) => q.side !== 'my_ask' && !q.policyMatch).length
+  const hiddenOffersCount = externalScoped.filter((q) => !q.policyMatch).length
   const hiddenTotalCount = hiddenBidsCount + hiddenOffersCount
 
+  const filteredExternal = opts.policyFilterOn ? externalScoped.filter((q) => q.policyMatch) : externalScoped
+  const externalOffersCount = filteredExternal.length
+
   const visibleBids = (opts.policyFilterOn ? scopedBids.filter((q) => q.policyMatch) : scopedBids).slice(0, limit)
-  const visibleOffers = (
-    opts.policyFilterOn ? scopedOffers.filter((q) => q.side === 'my_ask' || q.policyMatch) : scopedOffers
-  ).slice(0, limit)
+  const orderedOffers = includeMyAsks ? [...filteredExternal, ...myAsksScoped] : filteredExternal
+  const visibleOffers = orderedOffers.slice(0, limit)
 
   const bestBidPrice = visibleBids.length > 0 ? Math.max(...visibleBids.map((b) => b.priceSats)) : 0
-  const externalOffers = visibleOffers.filter((o) => o.side === 'ask')
-  const askPool = externalOffers.length > 0 ? externalOffers : visibleOffers
+  const askPool = filteredExternal.length > 0 ? filteredExternal : myAsksScoped
   const bestAskPrice = askPool.length > 0 ? Math.min(...askPool.map((o) => o.priceSats)) : 0
 
   let spreadLabel = '—'
@@ -78,6 +93,8 @@ export function computeOrderBookView(
   return {
     visibleBids,
     visibleOffers,
+    externalOffersCount,
+    myAsksCount,
     hiddenBidsCount,
     hiddenOffersCount,
     hiddenTotalCount,

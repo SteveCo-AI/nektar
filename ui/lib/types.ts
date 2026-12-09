@@ -153,6 +153,37 @@ type MarketBook = {
   }
 }
 
+export type OfferProbeResult = {
+  paidSats: number
+  paymentTxid?: string
+  spvVerifiedCount: number
+  truthNote?: string
+  item?: {
+    shard: string
+    seq: number
+    text: string
+    anchorTxid?: string
+    grade?: string
+  }
+}
+
+export type RecentBuyAudit = {
+  offerId?: string
+  title: string
+  shard: string
+  seq?: number
+  dealId?: string
+  paymentTxid?: string
+  priceSats: number
+  sellerHandle: string
+  sellerPub?: string
+  spvVerified?: boolean
+  nmuGrade?: string
+  previewText?: string
+  truthNote?: string
+  ratedOutcome?: 'useful' | 'misleading'
+}
+
 export type NetworkOffer = {
   id: string
   shard?: string

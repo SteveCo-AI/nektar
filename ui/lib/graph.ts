@@ -191,7 +191,7 @@ export interface FactConnections {
 export function connectionsForFact(s: State, f: FeedFragment, seals: SealRecord[]): FactConnections {
   const sKey = sealKeyForFact(f)
   const seal = sKey ? seals.find((b) => b.key === sKey) ?? null : null
-  const proofs = (s.receipts?.list ?? []).filter((r) => r.shards.includes(f.shard))
+  const proofs = (s.receipts?.list ?? []).filter((r) => Array.isArray(r.shards) && r.shards.includes(f.shard))
 
   const handoff = s.handoffs?.[f.shard]
   const agentsFromXray = new Set<string>()

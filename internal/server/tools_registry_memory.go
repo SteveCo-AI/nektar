@@ -758,6 +758,23 @@ func (tb *Toolbox) recordRecallXRay(
 		LatencyMs:   latMs,
 		Summary:     shortStr(strings.TrimSpace(in.Query), 90),
 	})
+	maxLvl := 0
+	for _, it := range items {
+		if it.Level > maxLvl {
+			maxLvl = it.Level
+		}
+	}
+	tb.emitAccessAudit(AccessAuditEntry{
+		Actor:             firstNonEmpty(strings.TrimSpace(agent), "MCP Agent"),
+		Action:            "recall",
+		Shard:             sh,
+		Seq:               items[0].Seq,
+		CallerClearance:   100,
+		RequiredClearance: maxLvl,
+		Outcome:           "allowed",
+		SPVVerified:       true,
+		Detail:            fmt.Sprintf("%d fragment(s) recalled", len(items)),
+	})
 }
 
 type BorgGroupInput struct {

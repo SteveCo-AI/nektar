@@ -196,7 +196,7 @@
           <span class="sep" aria-hidden="true">·</span>
           <span>Uptime {fmtDurationSec(snapshot.uptimeSeconds)}</span>
           <span class="sep" aria-hidden="true">·</span>
-          <span>{snapshot.network === 'main' ? 'Mainnet' : 'Testnet'}</span>
+          <span>{snapshot.network === 'main' ? 'Mainnet' : snapshot.network === 'memory' || snapshot.network === 'regtest' ? 'Local (Memory)' : 'Testnet'}</span>
         </p>
       {:else if loading}
         <p class="tel-sub">Loading node &amp; hub telemetry…</p>
@@ -455,21 +455,27 @@
                 </tr>
               </thead>
               <tbody>
-                {#each snapshot.arcEndpoints as ep (ep.url)}
+                {#if (snapshot.arcEndpoints ?? []).length === 0}
                   <tr>
-                    <td>
-                      <div class="hub-name">{ep.name}</div>
-                      <div class="hub-meta mono">{shortHost(ep.url)}</div>
-                    </td>
-                    <td>
-                      <span class="state-txt mono" class:ok={ep.healthy && !ep.breakerOpen} class:bad={!ep.healthy || ep.breakerOpen}>
-                        {ep.breakerOpen ? 'Open (Tripped)' : ep.healthy ? 'Closed · Healthy' : 'Unhealthy'}
-                      </span>
-                    </td>
-                    <td class="r mono num">{ep.latencyMs} ms</td>
-                    <td class="r mono num">{agoUnix(ep.lastBroadcastAt)}</td>
+                    <td colspan="4" class="mut sm">No external ARC broadcasters configured in {snapshot.network === 'memory' || snapshot.network === 'regtest' ? 'local memory' : snapshot.network} mode.</td>
                   </tr>
-                {/each}
+                {:else}
+                  {#each snapshot.arcEndpoints as ep (ep.url)}
+                    <tr>
+                      <td>
+                        <div class="hub-name">{ep.name}</div>
+                        <div class="hub-meta mono">{shortHost(ep.url)}</div>
+                      </td>
+                      <td>
+                        <span class="state-txt mono" class:ok={ep.healthy && !ep.breakerOpen} class:bad={!ep.healthy || ep.breakerOpen}>
+                          {ep.breakerOpen ? 'Open (Tripped)' : ep.healthy ? 'Closed · Healthy' : 'Unhealthy'}
+                        </span>
+                      </td>
+                      <td class="r mono num">{ep.latencyMs} ms</td>
+                      <td class="r mono num">{agoUnix(ep.lastBroadcastAt)}</td>
+                    </tr>
+                  {/each}
+                {/if}
               </tbody>
             </table>
           </div>
@@ -479,7 +485,7 @@
               <div class="meter-hd">
                 <span>SpendGuard daily budget</span>
                 <span class="mono num">
-                  {snapshot.metrics.spendGuardSpentSats.toLocaleString()} / {snapshot.metrics.spendGuardDailyCapSats.toLocaleString()} sats ({spendPct}%)
+                  {snapshot.metrics.spendGuardSpentSats.toLocaleString('en-US')} / {snapshot.metrics.spendGuardDailyCapSats.toLocaleString('en-US')} sats ({spendPct}%)
                 </span>
               </div>
               <div class="bar-track" aria-hidden="true">
@@ -502,7 +508,7 @@
             <dl class="kv-strip mono num">
               <div>
                 <dt>Fee balance</dt>
-                <dd class:amber={snapshot.metrics.feeBalanceSats < 5000}>{snapshot.metrics.feeBalanceSats.toLocaleString()} sats</dd>
+                <dd class:amber={snapshot.metrics.feeBalanceSats < 5000}>{snapshot.metrics.feeBalanceSats.toLocaleString('en-US')} sats</dd>
               </div>
               <div>
                 <dt>Spendable UTXOs</dt>

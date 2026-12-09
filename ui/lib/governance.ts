@@ -293,11 +293,12 @@ export function evaluateGovernanceGate(
     jurReasons.push('CH-FINMA requires multi-party quorum signature for deals >= 200 sats')
   }
 
+  const jurs = Array.isArray(gov.activeJurisdictions) ? gov.activeJurisdictions : []
   if (
     ctx.offerJurisdiction &&
     ctx.offerJurisdiction !== 'global' &&
-    !gov.activeJurisdictions.includes('global') &&
-    !gov.activeJurisdictions.includes(ctx.offerJurisdiction)
+    !jurs.includes('global') &&
+    !jurs.includes(ctx.offerJurisdiction)
   ) {
     jurViolated.push('policydag-jurisdiction-mismatch')
     jurReasons.push(`Offer jurisdiction ${getJurisdictionPack(ctx.offerJurisdiction).label} is outside active scopes`)

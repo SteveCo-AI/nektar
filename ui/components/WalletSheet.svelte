@@ -296,7 +296,7 @@
 
     <div class="sg-meter">
       <div class="sec-hd xs mono num">
-        <span class="mut">Daily SpendGuard</span>
+        <span class="mut">Agent market daily limit</span>
         <span>{fmtSats(spentToday)} / {fmtSats(dailyCap)} sats</span>
       </div>
       <div class="sg-track" aria-hidden="true">
@@ -369,7 +369,7 @@
       <dt>Endpoint</dt><dd>{endpoint}</dd>
       <dt>Confirmed</dt><dd>{connected ? `${fmtSats(confirmedSats)} sats` : 'disconnected'}</dd>
       {#if s.treasury.spendGuard}
-        <dt>Spent today</dt><dd>{fmtSats(s.treasury.spendGuard.spentToday)} / {fmtSats(s.treasury.spendGuard.maxPerDay)} sats</dd>
+        <dt>Node broadcast cap</dt><dd>{fmtSats(s.treasury.spendGuard.spentToday)} / {fmtSats(s.treasury.spendGuard.maxPerDay)} sats</dd>
       {/if}
     </dl>
   {/if}

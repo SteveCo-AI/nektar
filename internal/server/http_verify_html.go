@@ -840,8 +840,9 @@ body{font-family:'Plus Jakarta Sans',-apple-system,BlinkMacSystemFont,'Segoe UI'
 .sub{color:var(--mut);font-size:.9rem;margin:0 0 1.2rem}
 .bar{display:flex;gap:.55rem;background:var(--surf);border:1px solid var(--line2);border-radius:12px;padding:.55rem}
 .bar input{flex:1;min-width:0;background:transparent;border:0;color:var(--ink);padding:.45rem .6rem;font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.86rem;outline:none}
-.bar button{background:var(--amber);color:var(--on-amber);border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer}
+.bar button{background:var(--amber);color:var(--on-amber);border:0;border-radius:8px;padding:.5rem 1.05rem;font:inherit;font-size:.86rem;font-weight:600;cursor:pointer;white-space:nowrap}
 .bar .sec-btn{background:var(--surf2);color:var(--ink);border:1px solid var(--line2)}
+@media (max-width:540px){body{padding:0 1rem 3rem;margin:1.2rem auto}.bar{flex-wrap:wrap}.bar input{flex:1 1 100%;width:100%}.bar button{flex:1 1 auto;text-align:center}}
 .drop-hint{font-size:.82rem;color:var(--mut);margin:.55rem .2rem 0}
 .card{background:var(--surf);border:1px solid var(--line);border-radius:12px;padding:1.15rem 1.25rem;margin-top:1.15rem}
 .st{display:inline-flex;align-items:center;gap:.45rem;font-size:.86rem;font-weight:600}

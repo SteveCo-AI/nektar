@@ -14,6 +14,7 @@ export interface CedarPolicyConfig {
   piiScrubMode: PiiScrubMode
   requireAnchored: boolean
   killSwitch: boolean
+  activeJurisdictions?: string[]
 }
 
 const SANDBOX_MAX_DEAL_SATS = 50
@@ -56,10 +57,12 @@ export function generateCedarDsl(cfg: CedarPolicyConfig): string {
   const canBuy = roles.includes('buyer')
   const canSell = roles.includes('seller')
   const domains = (cfg.domains ?? []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+  const jurisdictions = (cfg.activeJurisdictions ?? []).map((j) => j.trim().toLowerCase()).filter(Boolean)
   const domainList = domains.map((d) => `"${escapeCedarString(d)}"`).join(', ')
   const lines: string[] = [
     `// Nektar AWS Cedar Policy (${cfg.policyId})`,
-    `// Sort ranking: ${cfg.sortPreference} · PII scrubber: ${cfg.piiScrubMode}`
+    `// Sort ranking: ${cfg.sortPreference} · PII scrubber: ${cfg.piiScrubMode}`,
+    ...(jurisdictions.length > 0 ? [`// Active jurisdiction packs: ${jurisdictions.join(', ')}`] : [])
   ]
 
   if (cfg.killSwitch) {

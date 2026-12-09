@@ -1043,6 +1043,40 @@
             <span class="sm">Enable experimental ZK circuits (Gear 1 PLONK &amp; Gear 2 Groth16)</span>
           </label>
           {#if zkEnabled}
+            {#if zk?.gear1Plonk}
+              <div class="zk-card" data-testid="zk-gear1-card">
+                <div class="row-hd">
+                  <span class="grp-lbl">Gear 1 · {zk.gear1Plonk.scheme} (Experimental)</span>
+                  <span class="xs mono" class:amber={zk.gear1Plonk.auditStatus !== 'audited'} class:ok={zk.gear1Plonk.auditStatus === 'audited'}>
+                    {zk.gear1Plonk.srsMode === 'dev' ? 'Dev SRS · Unaudited' : 'Universal SRS · Audited'}
+                  </span>
+                </div>
+                <div class="zk-meta xs mono num">
+                  <span>KZG SRS <code class="ink2">{shortHash(zk.gear1Plonk.srsSha256, 10, 6)}</code></span>
+                  <span class="mut2">·</span>
+                  <span class="amber">{zk.gear1Plonk.mainnetAllowed ? 'Mainnet enabled' : 'Testnet allowed · Mainnet blocked'}</span>
+                </div>
+                <p class="xs mut">Circuits: {(zk.gear1Plonk.circuits ?? []).join(' · ')}</p>
+              </div>
+            {/if}
+            {#if zk?.gear2Groth16}
+              <div class="zk-card" data-testid="zk-gear2-card">
+                <div class="row-hd">
+                  <span class="grp-lbl">Gear 2 · {zk.gear2Groth16.scheme} (Experimental)</span>
+                  <span class="xs mono num" class:amber={zk.gear2Groth16.auditStatus !== 'audited'} class:ok={zk.gear2Groth16.auditStatus === 'audited'}>
+                    {zk.gear2Groth16.ceremonyContributors} / {zk.gear2Groth16.requiredContributors} contributors · {zk.gear2Groth16.vkMode === 'dev' ? 'Dev VK' : 'Ceremony VK'}
+                  </span>
+                </div>
+                <div class="zk-meta xs mono">
+                  <span>Covenant <code class="ink2">{zk.gear2Groth16.covenantName}</code></span>
+                  <span class="mut2">·</span>
+                  <span class="amber">{zk.gear2Groth16.mainnetAllowed ? 'Mainnet enabled' : 'Unaudited · Mainnet blocked'}</span>
+                </div>
+                <p class="xs mut">
+                  Requires ≥ {zk.gear2Groth16.requiredContributors} independent Phase-2 MPC ceremony contributors and an external audit before Mainnet covenant settlement.
+                </p>
+              </div>
+            {/if}
             <label class="chk">
               <input
                 type="checkbox"

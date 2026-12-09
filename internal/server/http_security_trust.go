@@ -481,6 +481,7 @@ func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification, asOfBlock
 	} else if ver.Receipt != nil && len(ver.Receipt.Derivations) > 0 {
 		proofMode = "derivation"
 	}
+	clearanceFailed := !ver.OK && strings.Contains(strings.ToLower(ver.Reason), "clearance")
 	return &TrustReportSummary{
 		RFC9162LogSize:           logSize,
 		RFC9162Verified:          ver.OK,
@@ -490,7 +491,7 @@ func (a *App) buildReceiptTrustReport(ver *memory.ReceiptVerification, asOfBlock
 		SupersededClaimsCount:    tally.superseded,
 		ContradictedClaimsCount:  tally.contradicted,
 		ClearanceRequired:        tally.maxLevel,
-		ClearanceSatisfied:       ver.OK || ver.Verdict != "red",
+		ClearanceSatisfied:       !clearanceFailed,
 		EnvelopeScheme:           tally.scheme,
 		PremiseAncestorsVerified: len(ver.Sources),
 		ProofMode:                proofMode,
@@ -520,6 +521,7 @@ func (a *App) buildBundleTrustReport(bundle *memory.AuditBundle, ver *memory.Aud
 		keyStatus = "invalid"
 		autoState = "q_reject"
 	}
+	clearanceFailed := !ver.OK && strings.Contains(strings.ToLower(ver.Reason), "clearance")
 	return &TrustReportSummary{
 		RFC9162LogSize:           int64(len(bundle.Citations)),
 		RFC9162Verified:          ver.OK,
@@ -529,7 +531,7 @@ func (a *App) buildBundleTrustReport(bundle *memory.AuditBundle, ver *memory.Aud
 		SupersededClaimsCount:    0,
 		ContradictedClaimsCount:  0,
 		ClearanceRequired:        0,
-		ClearanceSatisfied:       ver.OK,
+		ClearanceSatisfied:       !clearanceFailed,
 		EnvelopeScheme:           scheme,
 		PremiseAncestorsVerified: ver.PremiseAncestorsVerified,
 		ProofMode:                "exact",

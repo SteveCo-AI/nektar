@@ -744,14 +744,37 @@
         return
       }
       const mutated = JSON.parse(JSON.stringify(res.bundle)) as Record<string, unknown>
-      const citations = mutated.citations as Array<Record<string, unknown>> | undefined
-      if (Array.isArray(citations) && citations.length > 0 && typeof citations[0].preview === 'string') {
-        const orig = citations[0].preview
-        citations[0].preview = orig.includes('$500') ? orig.replace('$500', '$5000') : `${orig} [tampered]`
+      const receiptObj = mutated.receipt as Record<string, unknown> | undefined
+      if (receiptObj && typeof receiptObj.answer === 'string') {
+        const origAns = receiptObj.answer
+        receiptObj.answer = origAns.includes('$500') ? origAns.replace('$500', '$5000') : `${origAns} [tampered]`
       }
       if (typeof mutated.answer === 'string') {
         const origAns = mutated.answer
         mutated.answer = origAns.includes('$500') ? origAns.replace('$500', '$5000') : `${origAns} [tampered]`
+      }
+      const citations = mutated.citations
+      if (Array.isArray(citations) && citations.length > 0 && typeof citations[0]?.preview === 'string') {
+        const orig = citations[0].preview as string
+        citations[0].preview = orig.includes('$500') ? orig.replace('$500', '$5000') : `${orig} [tampered]`
+      } else if (citations && typeof citations === 'object') {
+        const entries = Object.values(citations as Record<string, Record<string, unknown>>)
+        if (entries.length > 0 && entries[0]) {
+          if (typeof entries[0].data === 'string' && entries[0].data.length > 0) {
+            try {
+              const decoded = atob(entries[0].data)
+              entries[0].data = btoa(`${decoded} [tampered]`)
+            } catch {
+              entries[0].data = `${entries[0].data.slice(0, -1)}${entries[0].data.endsWith('A') ? 'B' : 'A'}`
+            }
+          }
+          if (typeof entries[0].hdp === 'string' && entries[0].hdp.length > 2) {
+            entries[0].hdp = `${entries[0].hdp.startsWith('0') ? '1' : '0'}${entries[0].hdp.slice(1)}`
+          }
+        }
+      }
+      if (typeof mutated.bundleHash === 'string' && mutated.bundleHash.length > 2) {
+        mutated.bundleHash = `${mutated.bundleHash.startsWith('0') ? '1' : '0'}${mutated.bundleHash.slice(1)}`
       }
       lastCleanToken = tok
       await verifyBundleObject(mutated, true)

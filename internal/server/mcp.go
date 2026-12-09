@@ -147,10 +147,7 @@ func clientSupportsMCPApps(ctx context.Context, req *mcp.CallToolRequest) bool {
 	return false
 }
 
-func recordMCPToolClientActivity(ctx context.Context, tb *Toolbox, req *mcp.CallToolRequest, toolName string) {
-	if tb == nil || tb.activity == nil {
-		return
-	}
+func recordMCPToolClientActivity(ctx context.Context, tb *Toolbox, req *mcp.CallToolRequest, toolName string) context.Context {
 	var cName, cVer string
 	if req != nil && req.Session != nil {
 		if initParams := req.Session.InitializeParams(); initParams != nil && initParams.ClientInfo != nil {
@@ -168,8 +165,14 @@ func recordMCPToolClientActivity(ctx context.Context, tb *Toolbox, req *mcp.Call
 		cName = CallerLabelFromContext(ctx)
 	}
 	if cName != "" {
-		tb.activity.Record(cName, cVer, toolName)
+		if tb != nil && tb.activity != nil {
+			tb.activity.Record(cName, cVer, toolName)
+		}
+		if CallerLabelFromContext(ctx) == "" {
+			ctx = WithCallerLabel(ctx, cName)
+		}
 	}
+	return ctx
 }
 
 func attachMCPDisplayMeta(ctx context.Context, req *mcp.CallToolRequest, name string, res any) any {
@@ -199,7 +202,7 @@ func addMCPToolWithMeta[In any](srv *mcp.Server, tb *Toolbox, name, desc string,
 		Description: desc,
 		Meta:        meta,
 	}, func(ctx context.Context, req *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
-		recordMCPToolClientActivity(ctx, tb, req, name)
+		ctx = recordMCPToolClientActivity(ctx, tb, req, name)
 		res, err := fn(ctx, in)
 		if err != nil {
 			return nil, nil, err

@@ -97,6 +97,8 @@ type MCPGroundedAnswerInput struct {
 	DerivedMemory        string     `json:"derivedMemory,omitempty" jsonschema:"Target Memory for derived vertex"`
 	CallerClearance      *int       `json:"callerClearance,omitempty" jsonschema:"Max clearance level"`
 	AllowUnanchored      *bool      `json:"allowUnanchored,omitempty" jsonschema:"Allow unsealed drafts"`
+	ProofMode            string     `json:"proofMode,omitempty" jsonschema:"exact (default)|derivation|zk_private"`
+	PinnedSnapshot       *bool      `json:"pinnedSnapshot,omitempty" jsonschema:"Pin recall to current snapshot root"`
 }
 
 type MCPVerifyInput struct {
@@ -314,6 +316,9 @@ func (tb *Toolbox) ExecRememberMECE(ctx context.Context, in MCPRememberInput) (a
 }
 
 func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAnswerInput) (any, error) {
+	if strings.EqualFold(strings.TrimSpace(in.ProofMode), "zk_private") {
+		in.PrivateMode = true
+	}
 	if len(in.Claims) == 0 && strings.TrimSpace(in.Question) != "" {
 		playRes, err := tb.RunPlaygroundLocalWithGates(ctx, in.Question, in.Scope, in.Memory, playgroundGateOpts{
 			callerClearance: in.CallerClearance,
@@ -322,6 +327,11 @@ func (tb *Toolbox) ExecGroundedAnswerMECE(ctx context.Context, in MCPGroundedAns
 		if err != nil || playRes == nil {
 			return playRes, err
 		}
+		if pm := strings.TrimSpace(in.ProofMode); pm != "" {
+			playRes.ProofMode = pm
+		}
+		playRes.PinnedSnapshot = in.PinnedSnapshot
+		tb.emitGroundedAudit(ctx, in.Memory, in.CallerClearance, playRes)
 		if playRes.Grounded && playRes.ReceiptToken != "" && (in.PersistDerived || strings.TrimSpace(in.DerivedMemory) != "") {
 			targetMem := firstNonEmpty(strings.TrimSpace(in.DerivedMemory), strings.TrimSpace(in.Memory), "default")
 			remRes, rErr := tb.ExecRemember(ctx, RememberToolInput{

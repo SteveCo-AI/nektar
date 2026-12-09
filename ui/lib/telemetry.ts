@@ -97,7 +97,7 @@ export function evaluateAlertRules(snap: TelemetrySnapshot): EvaluatedAlertRule[
       status: m.feeBalanceSats < 5000 ? 'firing' : 'ok',
       expr: 'nektar_fee_balance_sats < 5000',
       forWindow: '30m',
-      currentValue: `${m.feeBalanceSats.toLocaleString()}s`,
+      currentValue: `${m.feeBalanceSats.toLocaleString('en-US')}s`,
       thresholdLabel: '≥ 5,000s',
       summary: 'Wallet fee balance below 5,000 sats — top up the node funding address.',
       category: 'wallet'
@@ -185,8 +185,8 @@ export function evaluateAlertRules(snap: TelemetrySnapshot): EvaluatedAlertRule[
       status: m.sponsorReserveFloorSats > 0 && sponsorMargin < 1.15 ? 'firing' : 'ok',
       expr: 'nektar_sponsor_balance_sats < (nektar_sponsor_reserve_floor_sats * 1.15)',
       forWindow: '10m',
-      currentValue: `${m.sponsorBalanceSats.toLocaleString()}s`,
-      thresholdLabel: `≥ ${Math.ceil(m.sponsorReserveFloorSats * 1.15).toLocaleString()}s`,
+      currentValue: `${m.sponsorBalanceSats.toLocaleString('en-US')}s`,
+      thresholdLabel: `≥ ${Math.ceil(m.sponsorReserveFloorSats * 1.15).toLocaleString('en-US')}s`,
       summary: 'Hub treasury wallet is within 15% of the protected sponsor reserve floor.',
       category: 'hubs'
     },

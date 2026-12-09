@@ -235,11 +235,15 @@ export function evaluateFourPointTrust(payload: VerifyReceiptPayload): TrustChec
   // 4. Privacy locks respected
   let clearanceStatus: TrustCheckStatus = 'pass'
   const reqTier = clearanceTierForLevel(trust?.clearanceRequired ?? 0)
+  const invalidEncoding = Boolean(isRed && payload.reason && /invalid receipt|encoding|malformed|decode/i.test(payload.reason))
   let clearanceSummary =
     trust?.proofMode === 'zk_private' || trust?.zkClearanceHidden
       ? 'Private ZK proof verified with exact visibility lock hidden.'
       : `All cited memories stay within ${reqTier.label} visibility.`
-  if (trust?.clearanceSatisfied === false) {
+  if (invalidEncoding) {
+    clearanceStatus = 'fail'
+    clearanceSummary = 'Receipt could not be decoded; privacy lock check skipped.'
+  } else if (trust?.clearanceSatisfied === false) {
     clearanceStatus = 'fail'
     clearanceSummary = `Blocked: references ${reqTier.label} memory above caller access.`
   } else if (payload.zkAttestation && !payload.zkAttestation.policyAllowed) {

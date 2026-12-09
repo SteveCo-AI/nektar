@@ -161,7 +161,8 @@
           callerClearance: runClearance,
           allowUnanchored: runAllowUnanchored,
           proofMode: runProofMode,
-          pinnedSnapshot: runPinnedSnapshot
+          pinnedSnapshot: runPinnedSnapshot,
+          ...(runProofMode === 'zk_private' ? { privateMode: true } : {})
         }
         if (scopedMemory) rpcArgs.memory = scopedMemory
         const rpc = await mcpJsonRpc<{

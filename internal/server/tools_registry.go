@@ -44,6 +44,7 @@ type Toolbox struct {
 	sessionAudit    *bstack.SessionAuditWriter
 	workflowMu      sync.RWMutex
 	workflowAliveFn func() bool
+	onAccessAudit   func(AccessAuditEntry)
 }
 
 func NewToolbox(mem *memory.Service, mkt *market.Engine, broker *market.Broker, disc *discovery.Service, hubNode *hub.Node, profile string) *Toolbox {
@@ -77,6 +78,64 @@ func (tb *Toolbox) SetDataDir(dir string) {
 	tb.workflowMu.Lock()
 	tb.dataDir = dir
 	tb.workflowMu.Unlock()
+}
+
+// SetAccessAuditHook registers an App-level access audit sink for MCP/REST recall and grounding reads.
+func (tb *Toolbox) SetAccessAuditHook(fn func(AccessAuditEntry)) {
+	tb.workflowMu.Lock()
+	tb.onAccessAudit = fn
+	tb.workflowMu.Unlock()
+}
+
+func (tb *Toolbox) emitAccessAudit(entry AccessAuditEntry) {
+	if tb == nil {
+		return
+	}
+	tb.workflowMu.RLock()
+	fn := tb.onAccessAudit
+	tb.workflowMu.RUnlock()
+	if fn != nil {
+		fn(entry)
+	}
+}
+
+func (tb *Toolbox) emitGroundedAudit(ctx context.Context, memoryName string, callerClearance *int, res *PlaygroundResult) {
+	if tb == nil || res == nil {
+		return
+	}
+	actor := firstNonEmpty(strings.TrimSpace(CallerLabelFromContext(ctx)), "MCP Agent")
+	callerClr := 100
+	if callerClearance != nil {
+		callerClr = *callerClearance
+	}
+	shard := firstNonEmpty(strings.TrimSpace(memoryName), "all")
+	var seq int64
+	reqClr := 0
+	if len(res.RecalledFragments) > 0 {
+		shard = res.RecalledFragments[0].Shard
+		seq = res.RecalledFragments[0].Seq
+		reqClr = res.RecalledFragments[0].Level
+	}
+	outcome := "allowed"
+	detail := fmt.Sprintf("%d fragment(s) grounded", len(res.RecalledFragments))
+	if res.HiddenByClearance > 0 && len(res.RecalledFragments) == 0 {
+		outcome = "blocked_clearance"
+		detail = fmt.Sprintf("%d fragment(s) hidden above L%d", res.HiddenByClearance, callerClr)
+	} else if res.BlockedUnanchored > 0 && len(res.RecalledFragments) == 0 {
+		outcome = "blocked_spv"
+		detail = fmt.Sprintf("%d unsealed draft(s) blocked", res.BlockedUnanchored)
+	}
+	tb.emitAccessAudit(AccessAuditEntry{
+		Actor:             actor,
+		Action:            "groundedAnswer",
+		Shard:             shard,
+		Seq:               seq,
+		CallerClearance:   callerClr,
+		RequiredClearance: reqClr,
+		Outcome:           outcome,
+		SPVVerified:       res.Grounded && res.BlockedUnanchored == 0,
+		Detail:            detail,
+	})
 }
 
 // SetSessionAudit attaches the verifiable LightBSV blogs SessionAuditWriter.

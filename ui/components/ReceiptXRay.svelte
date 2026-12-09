@@ -124,26 +124,32 @@
         : 'Gear 1 · BN254 PLONK (Experimental)'
   )
 
+  const isInvalidToken = $derived(
+    Boolean(activeData.reason && /invalid receipt|encoding|malformed|decode/i.test(activeData.reason))
+  )
+
   const okHeadline = $derived(
     isBox
       ? activeData.verdict === 'green'
         ? 'Verified · Sandboxed tool output'
         : 'Verification failed'
-      : trust?.keyStatus === 'revoked'
-        ? 'Rejected · Signing key revoked'
-        : trust?.clearanceSatisfied === false
-          ? 'Blocked · Private memory lock'
-          : zkAtt && !zkAtt.policyAllowed
-            ? 'Blocked by safety rule'
-            : activeData.verdict === 'green'
-              ? trust?.verifiedAsOfBlock
-                ? `Verified as of Block #${trust.verifiedAsOfBlock.toLocaleString()}`
-                : 'Verified · Matches saved memories'
-              : activeData.verdict === 'amber'
-                ? hasBroadcastAnchor
-                  ? 'Signed · Confirming on-chain'
-                  : 'Saved locally · Not yet sealed'
-                : 'Integrity check failed'
+      : isInvalidToken
+        ? 'Invalid receipt token'
+        : trust?.keyStatus === 'revoked'
+          ? 'Rejected · Signing key revoked'
+          : trust?.clearanceSatisfied === false
+            ? 'Blocked · Private memory lock'
+            : zkAtt && !zkAtt.policyAllowed
+              ? 'Blocked by safety rule'
+              : activeData.verdict === 'green'
+                ? trust?.verifiedAsOfBlock
+                  ? `Verified as of Block #${trust.verifiedAsOfBlock.toLocaleString()}`
+                  : 'Verified · Matches saved memories'
+                : activeData.verdict === 'amber'
+                  ? hasBroadcastAnchor
+                    ? 'Signed · Confirming on-chain'
+                    : 'Saved locally · Not yet sealed'
+                  : 'Integrity check failed'
   )
 
   type Segment = { verified: boolean; text: string; sourceIndex?: number }
@@ -391,7 +397,12 @@
 
   <div class="act-bar">
     {#if effectiveToken && !isBox}
-      <button type="button" class="act-pri" disabled={exporting} onclick={() => void exportBundle()}>
+      <button
+        type="button"
+        class="act-pri"
+        disabled={exporting || activeData.ok === false || activeData.verdict === 'red'}
+        onclick={() => void exportBundle()}
+      >
         {exporting ? 'Exporting…' : 'Download .receipt.json'}
       </button>
     {/if}

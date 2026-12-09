@@ -192,7 +192,11 @@
         onToast(r.data.error ?? 'Could not retract memory', true)
         return
       }
-      onToast(`Retracted at Block #${r.data.retractedAtBlock ?? 'latest'} · historical proofs stay verifiable`)
+      onToast(
+        r.data.retractedAtBlock
+          ? `Marked outdated at Block #${r.data.retractedAtBlock.toLocaleString('en-US')} · historical proofs stay verifiable`
+          : 'Marked outdated · historical proofs stay verifiable'
+      )
       await onRefresh()
     } finally {
       retractBusy = false
@@ -1582,7 +1586,7 @@
             </button>
             <span class="mut2 xs" aria-hidden="true">·</span>
           {:else}
-            <span class="xs mut mono">Marked outdated at Block #{fact.retractedAtBlock ?? 'latest'} · old proofs stay valid</span>
+            <span class="xs mut mono">Marked outdated{#if fact.retractedAtBlock} at Block #{fact.retractedAtBlock.toLocaleString('en-US')}{/if} · old proofs stay valid</span>
             <span class="mut2 xs" aria-hidden="true">·</span>
           {/if}
           {#if !shredConfirm}
@@ -2544,11 +2548,11 @@
   }
   .link-pop {
     position: absolute;
-    right: 0;
+    left: 0;
     top: calc(100% + 6px);
     z-index: 30;
-    min-width: 310px;
-    max-width: min(380px, 90vw);
+    min-width: 280px;
+    max-width: min(360px, calc(100vw - 2rem));
     background: var(--surf);
     border: 1px solid var(--line2);
     border-radius: 10px;

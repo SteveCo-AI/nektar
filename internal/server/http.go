@@ -371,6 +371,9 @@ func NewApp(mem *memory.Service, mkt *market.Engine, cfg Config) (*App, error) {
 			app.auth104 = aSrv
 		}
 	}
+	if tb != nil {
+		tb.SetAccessAuditHook(app.recordAccessAudit)
+	}
 	if tb != nil && tb.activity != nil {
 		tb.activity.SetOnActivity(func(_ string, _ bool) {
 			app.BroadcastDashboardEvent("dock_activity")

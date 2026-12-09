@@ -283,7 +283,8 @@ func validateCustomMangleRule(id string, unit *parse.SourceUnit) error {
 		if len(cl.Premises) == 0 {
 			return fmt.Errorf("ontology: mangleRule %q must have premises (bare EDB facts forbidden)", id)
 		}
-		if IsReservedSystemPredicate(cl.Head.Predicate.Symbol) {
+		headSym := strings.ToLower(strings.TrimSpace(cl.Head.Predicate.Symbol))
+		if headSym != "ontology_conflict" && headSym != "deontic_violation" && IsReservedSystemPredicate(headSym) {
 			return fmt.Errorf("ontology: mangleRule %q cannot derive reserved system predicate %q", id, cl.Head.Predicate.Symbol)
 		}
 	}

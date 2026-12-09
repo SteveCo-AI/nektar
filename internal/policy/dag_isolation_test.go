@@ -25,7 +25,11 @@ func TestPolicyDAGMerkleProofsAndStructuralIsolation(t *testing.T) {
 		t.Fatalf("VerifyPolicyDAGProof failed: %v", err)
 	}
 	// Wrong expected PolicyDAG root MUST fail closed!
-	if err := VerifyPolicyDAGProof(proof, "00"+dag.RootHex()[2:], pHigh, "read", res); err == nil {
+	wrongRoot := "00" + dag.RootHex()[2:]
+	if dag.RootHex()[:2] == "00" {
+		wrongRoot = "ff" + dag.RootHex()[2:]
+	}
+	if err := VerifyPolicyDAGProof(proof, wrongRoot, pHigh, "read", res); err == nil {
 		t.Fatal("expected VerifyPolicyDAGProof to reject wrong PolicyDAG root")
 	}
 

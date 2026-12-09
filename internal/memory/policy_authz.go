@@ -185,10 +185,17 @@ func (s *Service) checkDeonticActionProhibited(
 	if err != nil {
 		return true, "deontic_eval_error"
 	}
-	prefixExact := fmt.Sprintf("prohibited(%s, %s,", strconv.Quote(pID), strconv.Quote(action))
-	prefixWildcard := fmt.Sprintf("prohibited(%s, \"*\",", strconv.Quote(pID))
+	wantPID := strconv.Quote(pID)
+	wantAct := strconv.Quote(action)
 	for atomStr := range derived {
-		if strings.HasPrefix(atomStr, prefixExact) || strings.HasPrefix(atomStr, prefixWildcard) {
+		if !strings.HasPrefix(atomStr, "prohibited(") {
+			continue
+		}
+		atom, ok := reasoning.ParseGroundFact(atomStr)
+		if !ok || atom.Predicate.Symbol != "prohibited" || len(atom.Args) < 2 {
+			continue
+		}
+		if atom.Args[0].String() == wantPID && (atom.Args[1].String() == wantAct || atom.Args[1].String() == `"*"`) {
 			return true, atomStr
 		}
 	}

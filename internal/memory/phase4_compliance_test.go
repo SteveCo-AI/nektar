@@ -109,7 +109,7 @@ func TestPhase4OWL2RLAxiomsTBoxWitnessModalIsolationAndOfflineNegation(t *testin
 		Subject:   "person:bob",
 		Predicate: "rdf:type",
 		Object:    "SuspendedActor",
-		Modality:  &core.Modality{Kind: "hypothetical", Qualifier: "counterfactual"},
+		Modality:  &core.Modality{Kind: "epistemic", Qualifier: "counterfactual"},
 	}).ToMangleAtoms()
 	if err != nil {
 		t.Fatalf("ToMangleAtoms(hypothetical): %v", err)
@@ -154,7 +154,7 @@ func TestPhase4OWL2RLAxiomsTBoxWitnessModalIsolationAndOfflineNegation(t *testin
 	if len(bundle.NegationSnapshots["family"]) != 1 {
 		t.Fatalf("expected 1 SPV-complete NegationSnapshot batch for shard family, got %d", len(bundle.NegationSnapshots["family"]))
 	}
-	ver, err := VerifyAuditBundle(ctx, bundle, AuditVerifyOptions{Tracker: svc.Chain().ChainTracker()})
+	ver, err := VerifyAuditBundle(ctx, bundle, AuditVerifyOptions{Tracker: svc.Chain().Tracker()})
 	if err != nil || !ver.OK || ver.Verdict != "green" {
 		t.Fatalf("VerifyAuditBundle(valid negation snapshot) failed: ver=%+v err=%v", ver, err)
 	}
@@ -163,7 +163,7 @@ func TestPhase4OWL2RLAxiomsTBoxWitnessModalIsolationAndOfflineNegation(t *testin
 	stripped := *bundle
 	stripped.NegationSnapshots = nil
 	stripped.BundleHash, _ = computeAuditBundleHash(stripped)
-	verStripped, err := VerifyAuditBundle(ctx, &stripped, AuditVerifyOptions{Tracker: svc.Chain().ChainTracker()})
+	verStripped, err := VerifyAuditBundle(ctx, &stripped, AuditVerifyOptions{Tracker: svc.Chain().Tracker()})
 	if err != nil || verStripped.OK || verStripped.Verdict != "red" {
 		t.Fatalf("expected stripped NegationSnapshots to fail closed offline, got ver=%+v err=%v", verStripped, err)
 	}
@@ -184,7 +184,7 @@ func TestPhase4OWL2RLAxiomsTBoxWitnessModalIsolationAndOfflineNegation(t *testin
 	if err != nil {
 		t.Fatalf("ExportAuditBundleWithOpts(after counter-fact): %v", err)
 	}
-	verAfter, err := VerifyAuditBundle(ctx, bundleAfter, AuditVerifyOptions{Tracker: svc.Chain().ChainTracker()})
+	verAfter, err := VerifyAuditBundle(ctx, bundleAfter, AuditVerifyOptions{Tracker: svc.Chain().Tracker()})
 	if err != nil || verAfter.OK || verAfter.Verdict != "red" {
 		t.Fatalf("expected offline VerifyAuditBundle to detect falsified negation in batch 1, got %+v err=%v", verAfter, err)
 	}

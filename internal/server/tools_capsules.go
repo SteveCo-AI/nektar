@@ -567,6 +567,9 @@ func (tb *Toolbox) ExecSellCapsule(ctx context.Context, in SellCapsuleInput) (an
 	}
 	if in.Active != nil && !*in.Active {
 		_ = tb.mem.DB().SetSellListingActive(repo, false)
+		if tb.broker != nil {
+			_ = tb.broker.RetireSellListing(ctx, repo)
+		}
 	}
 
 	out := map[string]any{

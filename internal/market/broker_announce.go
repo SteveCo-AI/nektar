@@ -123,6 +123,7 @@ func (b *Broker) ArmSell(ctx context.Context, in SellInput) (ArmSellResult, erro
 	if _, annErr := b.AnnounceSelf(ctx); annErr != nil {
 		log.Printf("market: announce self after arming %s: %v", listing.Shard, annErr)
 	}
+	b.SyncCatalogOffer(ctx, listing.Shard)
 
 	blocked, evalErr := b.evaluateArmSellReadiness(ctx, listing, hasAnyFrag, hasUndistilled, in.AllowRaw)
 	if evalErr != nil {
@@ -557,6 +558,20 @@ func (b *Broker) AnnounceSelf(ctx context.Context) (int, error) {
 
 	boxCount, _ := b.PublishBoxAds(ctx)
 
+	if len(hosts) > 0 && b.mem.Chain() != nil && b.mem.Chain().BalanceSats() >= 100 { //nolint:contextcheck // external non-ctx dependency
+		for _, l := range listings {
+			if !l.Active {
+				continue
+			}
+			b.mu.RLock()
+			already := b.catalogOffers[strings.ToLower(strings.TrimSpace(l.Shard))] != ""
+			b.mu.RUnlock()
+			if !already {
+				b.SyncCatalogOffer(ctx, l.Shard)
+			}
+		}
+	}
+
 	// Paper 009/013: skip on-chain bfinger directory transitions for anonymous NAT-only buyers
 	// with no handle, PublicURL, active SellListings, or Hub role.
 	if handle == "" && pubURL == "" && len(sellDoms) == 0 && !isHub {
@@ -655,4 +670,162 @@ func (b *Broker) summarizeListingNMU(ctx context.Context, l store.SellListing, h
 		avg = uint64(nmu.MaxUnitCount)
 	}
 	return bestGrade, uint32(avg), count, ontID
+}
+
+// SyncCatalogOffer publishes (or refreshes/retires) a browseable KindOffer catalog carrier on
+// connected LightBSV Hubs whenever an operator listing is published, updated, paused, or joined.
+func (b *Broker) SyncCatalogOffer(ctx context.Context, shard string) {
+	cleanShard := strings.TrimSpace(shard)
+	if cleanShard == "" || b == nil || b.disc == nil || b.mem == nil || b.mem.DB() == nil || b.engine == nil || b.engine.signer == nil {
+		return
+	}
+	lowerShard := strings.ToLower(cleanShard)
+	listing, _ := b.mem.DB().GetSellListing(cleanShard) //nolint:contextcheck // external non-ctx dependency
+
+	b.mu.Lock()
+	oldOfferID := b.catalogOffers[lowerShard]
+	if oldOfferID != "" {
+		delete(b.catalogOffers, lowerShard)
+	}
+	pubURL := b.cfg.PublicURL
+	office := b.cfg.BboxOffice
+	b.mu.Unlock()
+
+	netName := "testnet"
+	if b.mem.Chain() != nil && b.mem.Chain().Network() != "" {
+		netName = b.mem.Chain().Network()
+	}
+	hosts := b.disc.ActiveHosts() //nolint:contextcheck // external non-ctx dependency
+	canSubmit := len(hosts) > 0 && b.mem.Chain() != nil && b.mem.Chain().BalanceSats() >= 100 //nolint:contextcheck // external non-ctx dependency
+
+	var doms []string
+	if listing != nil && len(listing.Domains) > 0 {
+		doms = append([]string(nil), listing.Domains...)
+	} else {
+		doms = []string{"general"}
+	}
+
+	if oldOfferID != "" && canSubmit {
+		ret := bstack.RetirementAd{
+			TargetID: oldOfferID,
+			Target:   string(bstack.KindOffer),
+			Pub:      b.PubHex(),
+			Net:      netName,
+			Domains:  doms,
+			Exp:      time.Now().Add(24 * time.Hour).UnixMilli(),
+		}
+		if sig, sErr := bstack.SignArtifactWithSigner(b.engine.signer, ret); sErr == nil {
+			if payload, pErr := bstack.NewRetirementPayload(bstack.SignedRetirement{Retirement: ret, Sig: sig}); pErr == nil {
+				_, _ = b.disc.BuildAndSubmitMarketAd(ctx, b.engine.signer, payload, hosts, topicsForMarketAd(netName, doms, ""))
+			}
+		}
+	}
+
+	if listing == nil || !listing.Active || !canSubmit {
+		return
+	}
+
+	price := listing.PriceSats
+	if price == 0 {
+		price = listing.QueryPriceSats
+	}
+	if price == 0 {
+		return
+	}
+
+	frags, rErr := b.recallListingFragments(ctx, listing.Shard)
+	if rErr != nil || len(frags) == 0 {
+		return
+	}
+	var bond announceBondInfo
+	if bRec, _, bErr := LoadActiveBond(b.mem.DB()); bErr == nil && bRec != nil && !bRec.State.Seized { //nolint:contextcheck // external non-ctx dependency
+		bond = announceBondInfo{active: true, sats: bRec.Satoshis}
+	}
+	var bestFrag *memory.RecalledFragment
+	nowUnix := time.Now().Unix()
+	for i := range frags {
+		eval := b.mem.EvaluateSellableFragment(ctx, frags[i], listing, bond.active, "", nowUnix)
+		if !eval.Allowed {
+			continue
+		}
+		if bestFrag == nil || frags[i].Seq > bestFrag.Seq {
+			bestFrag = &frags[i]
+		}
+	}
+	if bestFrag == nil {
+		return
+	}
+
+	leafHex := strings.ToLower(strings.TrimSpace(bestFrag.Leaf))
+	if len(leafHex) != 64 {
+		leafHex = strings.ToLower(strings.TrimSpace(bestFrag.HDP))
+	}
+	if len(leafHex) != 64 {
+		h := sha256.Sum256([]byte(bestFrag.Text))
+		leafHex = hex.EncodeToString(h[:])
+	}
+
+	bestGrade, avgUnits, _, ontID := b.summarizeListingNMU(ctx, *listing, bond.active, "")
+	if len(ontID) != 64 {
+		ontID = ""
+	}
+	grade := string(nmu.NormalizeGrade(string(bestGrade)))
+	if grade == "" {
+		grade = string(nmu.GradeC)
+	}
+	units := max(uint32(1), avgUnits)
+	satsPer1k := nmu.ComputeSatsPer1kUnits(price, units)
+	rawDesc := listing.PreviewSample
+	if strings.TrimSpace(rawDesc) == "" {
+		rawDesc = listing.Description
+	}
+	safeDesc, _ := SanitizePublicListingText(rawDesc, 240)
+	for len(safeDesc) > 260 {
+		r := []rune(safeDesc)
+		if len(r) <= 1 {
+			safeDesc = ""
+			break
+		}
+		safeDesc = string(r[:len(r)-1])
+	}
+
+	pubPrefix := b.PubHex()
+	if len(pubPrefix) > 8 {
+		pubPrefix = pubPrefix[:8]
+	}
+	off := bstack.OfferAd{
+		OfferID:        fmt.Sprintf("cat-%s-%x", pubPrefix, time.Now().UnixNano()),
+		WantID:         "catalog:" + listing.Shard,
+		Pub:            b.PubHex(),
+		Net:            netName,
+		Domains:        doms,
+		PriceSats:      price,
+		Grade:          grade,
+		UnitCount:      units,
+		SatsPer1kUnits: satsPer1k,
+		FreshnessClass: string(nmu.NormalizeFreshness(listing.FreshnessClass)),
+		UsageRights:    string(nmu.EffectiveRights(nmu.UsageRights(listing.UsageRights))),
+		PricingMode:    string(nmu.ModeSpot),
+		Shard:          listing.Shard,
+		Leaf:           leafHex,
+		OntologyID:     ontID,
+		SellerURL:      pubURL,
+		BboxOffice:     office,
+		Description:    safeDesc,
+		Exp:            time.Now().Add(24 * time.Hour).UnixMilli(),
+	}
+	sig, err := bstack.SignArtifactWithSigner(b.engine.signer, off)
+	if err != nil {
+		return
+	}
+	payload, err := bstack.NewOfferPayload(bstack.SignedOffer{Offer: off, Sig: sig})
+	if err != nil {
+		return
+	}
+	topics := topicsForMarketAd(netName, doms, ontID)
+	if subN, sErr := b.disc.BuildAndSubmitMarketAd(ctx, b.engine.signer, payload, hosts, topics); sErr == nil && subN > 0 {
+		b.mu.Lock()
+		b.catalogOffers[lowerShard] = off.OfferID
+		b.mu.Unlock()
+	}
 }

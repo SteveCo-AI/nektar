@@ -164,6 +164,9 @@ func (b *Broker) dispatchVerifiedOffer(ctx context.Context, body []byte, myNet s
 	if so.Offer.BuyerPub != "" && so.Offer.BuyerPub != b.PubHex() {
 		return
 	}
+	if strings.HasPrefix(so.Offer.WantID, "catalog:") {
+		return
+	}
 	summary := strings.TrimSpace(so.Offer.Description)
 	if summary == "" {
 		summary = so.Offer.Shard

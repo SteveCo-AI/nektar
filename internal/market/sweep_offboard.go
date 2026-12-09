@@ -338,7 +338,12 @@ func (b *Broker) RetireSellListing(ctx context.Context, shard string) int {
 	}
 
 	var offerIDs []string
+	lowerShard := strings.ToLower(cleanShard)
 	b.mu.Lock()
+	if catID := b.catalogOffers[lowerShard]; catID != "" {
+		offerIDs = append(offerIDs, catID)
+		delete(b.catalogOffers, lowerShard)
+	}
 	for id, ps := range b.pendingSales {
 		if ps != nil && strings.EqualFold(ps.Shard, cleanShard) && !ps.Settled {
 			offerIDs = append(offerIDs, id)

@@ -74,6 +74,7 @@ type Broker struct {
 	wantDomainStickyUntil map[string]int64
 	lastPendingSweepUnix  int64
 	pendingSales          map[string]*pendingSale
+	catalogOffers         map[string]string // lower(shard) -> published Hub catalog OfferID
 	pendingConfirmations map[string]*pendingConfirmEntry // txid -> over-cap payment waiting for settleDepth
 	offerInbox           map[string]chan bstack.OfferAd
 	bboxReplies          map[string]chan PurchaseResponse
@@ -250,6 +251,7 @@ func NewBroker(mem *memory.Service, engine *Engine, disc *discovery.Service, cfg
 		wantDomains:           make(map[string]int),
 		wantDomainStickyUntil: make(map[string]int64),
 		pendingSales:          make(map[string]*pendingSale),
+		catalogOffers:         make(map[string]string),
 		pendingConfirmations:  make(map[string]*pendingConfirmEntry),
 		offerInbox:            make(map[string]chan bstack.OfferAd),
 		bboxReplies:           make(map[string]chan PurchaseResponse),

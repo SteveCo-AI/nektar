@@ -469,6 +469,13 @@ func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		if a.broker != nil {
+			if active {
+				a.broker.SyncCatalogOffer(r.Context(), shard)
+			} else {
+				a.broker.RetireSellListing(r.Context(), shard)
+			}
+		}
 		a.triggerAsyncAnnounce()
 		a.BroadcastDashboardEvent("listing_updated")
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "shard": shard, "active": active})
@@ -520,6 +527,13 @@ func (a *App) handlePatchSellListing(w http.ResponseWriter, r *http.Request) {
 	if err := a.mem.DB().SaveSellListing(*cur); err != nil { //nolint:contextcheck // store.DB.SaveSellListing has no context parameter
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	if a.broker != nil {
+		if cur.Active {
+			a.broker.SyncCatalogOffer(r.Context(), shard)
+		} else {
+			a.broker.RetireSellListing(r.Context(), shard)
+		}
 	}
 	a.triggerAsyncAnnounce()
 	a.BroadcastDashboardEvent("listing_updated")

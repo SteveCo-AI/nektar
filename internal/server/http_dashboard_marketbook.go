@@ -633,6 +633,8 @@ func (a *App) buildNetworkOffers(ctx context.Context, peers []discovery.PeerInfo
 		}
 	}
 	offers = append(offers, hubOffers...)
+	remoteOffers := a.collectRemoteHubNetworkOffers(ctx, selfPub, hubNameByURL, seen)
+	offers = append(offers, remoteOffers...)
 	return a.enrichOffersWithTrustAndFilterMuted(offers)
 }
 
@@ -804,6 +806,86 @@ func (a *App) collectLocalHubNetworkOffers(ctx context.Context, selfPub string, 
 			SellerPub:      off.Pub,
 			HubURL:         origin,
 			HubName:        "Local Hub",
+			PriceSats:      off.PriceSats,
+			SatsPer1kUnits: off.SatsPer1kUnits,
+			Grade:          strings.ToUpper(strings.TrimSpace(off.Grade)),
+			UnitCount:      off.UnitCount,
+			FreshnessClass: strings.TrimSpace(off.FreshnessClass),
+			SubjectVersion: strings.TrimSpace(off.SubjectVersion),
+			UsageRights:    strings.TrimSpace(off.UsageRights),
+			OntologyID:     strings.TrimSpace(off.OntologyID),
+			EnabledModes:   modes,
+			HasBond:        verifiedBond >= reputation.DefaultMinBondSats,
+			BondSats:       verifiedBond,
+			SettlementMode: settleMode,
+			Records:        max(1, int(off.UnitCount)),
+			Sealed:         true,
+			UpdatedAt:      now,
+		})
+	}
+	return offers
+}
+
+func (a *App) collectRemoteHubNetworkOffers(ctx context.Context, selfPub string, hubNameByURL map[string]string, seen map[string]bool) []NetworkOffer {
+	if a.disc == nil {
+		return nil
+	}
+	items := a.disc.LookupCatalogOffers(ctx, nil)
+	if len(items) == 0 {
+		return nil
+	}
+	offers := make([]NetworkOffer, 0, len(items))
+	now := time.Now().Unix()
+	for _, item := range items {
+		off := item.Offer
+		if strings.EqualFold(off.Pub, selfPub) || off.PriceSats == 0 {
+			continue
+		}
+		id := firstNonEmpty(off.OfferID, fmt.Sprintf("hub-%s-%s", shortStr(off.Pub, 8), off.Shard))
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		dom := "general"
+		doms := append([]string{}, off.Domains...)
+		if len(doms) > 0 && strings.TrimSpace(doms[0]) != "" {
+			dom = strings.TrimSpace(doms[0])
+		} else {
+			doms = []string{dom}
+		}
+		summary := core.SanitizeUntrustedText(off.Description, market.MaxPublicPreviewChars)
+		if summary == "" {
+			summary = fmt.Sprintf("Anchored %s capsule from %s.", dom, shortStr(off.Pub, 12))
+		}
+		handle := shortStr(off.Pub, 14)
+		if peer, ok := a.disc.ResolveHandle(off.Pub); ok {
+			handle = firstNonEmpty(peer.Handle, peer.ClaimedHandle, handle)
+		}
+		settleMode := "brc29"
+		if len(off.SaleOffer) > 0 {
+			settleMode = "escrow"
+		}
+		modes := []string{"spot"}
+		if off.PricingMode != "" {
+			modes = []string{off.PricingMode}
+		}
+		var verifiedBond uint64
+		if a.mem != nil && a.mem.Chain() != nil {
+			verifiedBond = market.VerifyOfferBondSats(ctx, off, a.mem.Chain())
+		}
+		hubURL := strings.TrimSpace(item.HostURL)
+		offers = append(offers, NetworkOffer{
+			ID:             id,
+			Shard:          off.Shard,
+			Title:          core.SanitizeUntrustedText(strings.ReplaceAll(off.Shard, "-", " "), market.MaxPublicPreviewChars),
+			Summary:        summary,
+			PreviewSample:  summary,
+			Domain:         dom,
+			Domains:        doms,
+			SellerHandle:   handle,
+			SellerPub:      off.Pub,
+			HubURL:         hubURL,
+			HubName:        firstNonEmpty(hubNameByURL[hubURL], hostShortName(hubURL), "Hub"),
 			PriceSats:      off.PriceSats,
 			SatsPer1kUnits: off.SatsPer1kUnits,
 			Grade:          strings.ToUpper(strings.TrimSpace(off.Grade)),
@@ -1423,9 +1505,13 @@ func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	postBounty := false
+	doms := append([]string{}, target.Domains...)
+	if len(doms) == 0 && target.Domain != "" {
+		doms = []string{target.Domain}
+	}
 	res, err := a.toolbox.ExecBuyCapsule(r.Context(), BuyCapsuleInput{
-		Question:    target.Title,
-		Domains:     []string{target.Domain},
+		Question:    firstNonEmpty(target.PreviewSample, target.Summary, target.Title),
+		Domains:     doms,
 		MaxSats:     target.PriceSats,
 		TargetShard: "bought-" + target.Domain,
 		PostBounty:  &postBounty,
@@ -1433,6 +1519,17 @@ func (a *App) handleMarketAcquire(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
+	}
+	if resMap, isMap := res.(map[string]any); isMap {
+		if okVal, hasOK := resMap["ok"].(bool); hasOK && !okVal {
+			errMsg, _ := resMap["error"].(string)
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"ok":     false,
+				"error":  firstNonEmpty(errMsg, "purchase did not settle on connected hubs"),
+				"result": res,
+			})
+			return
+		}
 	}
 	a.BroadcastDashboardEvent("deal_settled")
 	resp := map[string]any{

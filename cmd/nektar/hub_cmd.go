@@ -154,15 +154,6 @@ func loadOverlayEnvGetter(base func(string) string) func(string) string {
 	}
 }
 
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
 func normalizeOverlayNetwork(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "test", "testnet":
@@ -187,9 +178,9 @@ func parseHubRunOptsWithEnv(args []string, getenv func(string) string) hubRunOpt
 		getenv = os.Getenv
 	}
 	listenHost := strings.TrimSpace(getenv("OVERLAY_LISTEN"))
-	listenPort := firstNonEmpty(getenv("NEKTAR_HUB_PORT"), getenv("OVERLAY_PORT"), getenv("PORT"), "18421")
+	listenPort := firstNonEmptyCLI(getenv("NEKTAR_HUB_PORT"), getenv("OVERLAY_PORT"), getenv("PORT"), "18421")
 	defaultAddr := net.JoinHostPort(listenHost, listenPort)
-	defaultNet := normalizeOverlayNetwork(firstNonEmpty(getenv("NEKTAR_NETWORK"), getenv("OVERLAY_CHAIN_NETWORK"), "main"))
+	defaultNet := normalizeOverlayNetwork(firstNonEmptyCLI(getenv("NEKTAR_NETWORK"), getenv("OVERLAY_CHAIN_NETWORK"), "main"))
 
 	fs := flag.NewFlagSet("hub run", flag.ExitOnError)
 	addr := fs.String("listen", defaultAddr, "Bare-origin overlay host HTTP listen address")

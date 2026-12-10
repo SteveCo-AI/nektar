@@ -772,7 +772,7 @@ func runHookVerifyReceipt(in hookVerifyInput) error {
 	if json.Unmarshal(in.StdinBytes, &hookEnv) == nil && hookEnv.StopHookActive {
 		return nil
 	}
-	text := firstNonEmptyString(hookEnv.LastAssistantMessage, hookEnv.Response, hookEnv.AssistantResponse, hookEnv.LLMResponse)
+	text := firstNonEmptyCLI(hookEnv.LastAssistantMessage, hookEnv.Response, hookEnv.AssistantResponse, hookEnv.LLMResponse)
 	if text == "" {
 		text = string(in.StdinBytes)
 	}
@@ -824,15 +824,6 @@ func runHookVerifyReceipt(in hookVerifyInput) error {
 		_, _ = io.WriteString(in.Stdout, string(b)+"\n")
 	}
 	return nil
-}
-
-func firstNonEmptyString(vals ...string) string {
-	for _, v := range vals {
-		if s := strings.TrimSpace(v); s != "" {
-			return s
-		}
-	}
-	return ""
 }
 
 func parseHookOutcomeStdin(explicitExit bool, code int, outNote, client string) (int, string, string) {

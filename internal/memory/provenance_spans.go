@@ -153,23 +153,22 @@ func scanWordTokens(s string) []wordToken {
 	return out
 }
 
-func hasDigit(s string) bool {
-	for _, r := range s {
-		if unicode.IsDigit(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func isSignificantToken(norm string) bool {
 	if norm == "" || spanStopwords[norm] {
 		return false
 	}
-	if hasDigit(norm) {
+	// Two UTF-8 code points occupy at most eight bytes.
+	if len(norm) > 8 {
 		return true
 	}
-	return len([]rune(norm)) >= 3
+	count := 0
+	for _, r := range norm {
+		count++
+		if count == 3 || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func buildSourceTokenSet(text string) map[string]bool {
